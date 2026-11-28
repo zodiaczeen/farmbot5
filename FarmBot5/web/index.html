@@ -376,6 +376,17 @@
           </div>
         </div>
         <div class="panel">
+          <h2>Phone alerts (Discord / Telegram / Webhook)</h2>
+          <p class="small-note">Receive instant push alerts on your phone when storages hit 100% full, standby mode activates, walls upgrade, or a worker pauses on an error.</p>
+          <form id="webhookForm" class="stack">
+            <input id="webhookUrl" type="url" placeholder="https://discord.com/api/webhooks/... (leave blank to disable)">
+            <div class="actions">
+              <button type="submit">Save webhook</button>
+              <button id="testWebhookBtn" class="secondary" type="button">Send test alert</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
           <h2>Environment health check</h2>
           <div id="diagChecklist" class="diag-list"></div>
         </div>

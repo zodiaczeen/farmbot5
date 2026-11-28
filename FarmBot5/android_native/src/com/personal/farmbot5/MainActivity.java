@@ -62,6 +62,7 @@ public class MainActivity extends Activity {
     private LinearLayout topBar;
     private TextView statusLabel;
     private WebView webView;
+    private LinearLayout offlineOverlay;
     private ScrollView setupView;
     private EditText urlInput;
     private TextView setupError;
@@ -100,10 +101,13 @@ public class MainActivity extends Activity {
 
         buildTopBar();
         buildWebView();
+        buildOfflineOverlay();
         buildSetupView();
 
         FrameLayout contentStack = new FrameLayout(this);
         contentStack.addView(webView, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        contentStack.addView(offlineOverlay, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         contentStack.addView(setupView, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -160,6 +164,7 @@ public class MainActivity extends Activity {
                     : cleanBase;
                 currentUrl = cleanBase;
                 pageHadError = false;
+                offlineOverlay.setVisibility(View.GONE);
                 setupView.setVisibility(View.GONE);
                 statusLabel.setText("  •  Auto-pairing...");
                 statusLabel.setTextColor(PURPLE_LIGHT);
@@ -211,6 +216,7 @@ public class MainActivity extends Activity {
         reloadBtn.setOnClickListener(v -> {
             if (!currentUrl.isEmpty()) {
                 pageHadError = false;
+                offlineOverlay.setVisibility(View.GONE);
                 statusLabel.setText("  •  Reconnecting...");
                 statusLabel.setTextColor(PURPLE_LIGHT);
                 webView.loadUrl(currentUrl);
@@ -267,6 +273,7 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
                 if (!pageHadError) {
+                    offlineOverlay.setVisibility(View.GONE);
                     statusLabel.setText("  •  Connected");
                     statusLabel.setTextColor(STATUS_GREEN);
                 }
@@ -276,7 +283,8 @@ public class MainActivity extends Activity {
             public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (request != null && request.isForMainFrame()) {
                     pageHadError = true;
-                    statusLabel.setText("  •  Offline (auto-retrying)");
+                    offlineOverlay.setVisibility(View.VISIBLE);
+                    statusLabel.setText("  •  Offline (check Tailscale VPN)");
                     statusLabel.setTextColor(STATUS_RED);
                     view.postDelayed(() -> {
                         if (pageHadError && !currentUrl.isEmpty() && setupView.getVisibility() != View.VISIBLE) {
@@ -470,7 +478,75 @@ public class MainActivity extends Activity {
         setupView.addView(outer);
     }
 
+    private void buildOfflineOverlay() {
+        offlineOverlay = new LinearLayout(this);
+        offlineOverlay.setOrientation(LinearLayout.VERTICAL);
+        offlineOverlay.setGravity(Gravity.CENTER);
+        offlineOverlay.setBackgroundColor(BG_DARK);
+        offlineOverlay.setPadding(dp(24), dp(24), dp(24), dp(24));
+        offlineOverlay.setVisibility(View.GONE);
+
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundedBox(PANEL_BG, PANEL_LINE, 16));
+        card.setPadding(dp(22), dp(22), dp(22), dp(22));
+
+        TextView title = new TextView(this);
+        title.setText("Cannot reach PC");
+        title.setTextColor(TEXT_WHITE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(title);
+
+        TextView body = new TextView(this);
+        body.setText("Check that Tailscale VPN is connected on your phone and FarmBot 5 is running on your PC.\n\nAuto-retrying every 5 seconds...");
+        body.setTextColor(TEXT_MUTED);
+        body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        body.setPadding(0, dp(10), 0, dp(18));
+        card.addView(body);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        Button tsBtn = makeCompactButton("Open Tailscale", PURPLE_DEEP, 0);
+        tsBtn.setOnClickListener(v -> openTailscaleApp());
+        LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tsLp.setMarginEnd(dp(10));
+        btnRow.addView(tsBtn, tsLp);
+
+        Button retryBtn = makeCompactButton("Retry Now", BG_DARK, PANEL_LINE);
+        retryBtn.setOnClickListener(v -> {
+            if (!currentUrl.isEmpty()) {
+                pageHadError = false;
+                offlineOverlay.setVisibility(View.GONE);
+                statusLabel.setText("  •  Reconnecting...");
+                statusLabel.setTextColor(PURPLE_LIGHT);
+                webView.loadUrl(currentUrl);
+            }
+        });
+        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        btnRow.addView(retryBtn, rLp);
+
+        card.addView(btnRow);
+        offlineOverlay.addView(card, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void openTailscaleApp() {
+        try {
+            Intent intent = getPackageManager().getLaunchIntentForPackage("com.tailscale.ipn");
+            if (intent != null) {
+                startActivity(intent);
+            } else {
+                Toast.makeText(this, "Tailscale app not installed", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not open Tailscale", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void showSetup(String errorMsg) {
+        offlineOverlay.setVisibility(View.GONE);
         if (errorMsg != null && !errorMsg.isEmpty()) {
             setupError.setText(errorMsg);
             setupError.setVisibility(View.VISIBLE);
@@ -485,6 +561,7 @@ public class MainActivity extends Activity {
     private void openDashboard(String url) {
         currentUrl = url;
         pageHadError = false;
+        offlineOverlay.setVisibility(View.GONE);
         setupView.setVisibility(View.GONE);
         statusLabel.setText("  •  Connecting...");
         statusLabel.setTextColor(PURPLE_LIGHT);

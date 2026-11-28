@@ -31,7 +31,7 @@ def default_profile(config, limits, serial):
     return dict(minimum_gold=minimums.get('gold'), minimum_elixir=minimums.get('elixir'),
                 minimum_loot=config.get('minimum_combined_loot', 1000000), battle_seconds=60,
                 storage_interval=config.get('storage_check_interval', 5), max_searches=config.get('max_searches',30),
-                cycles=0, wall_count=3, mode='run', recovery=True, wall_enabled=True,
+                cycles=0, wall_count=3, mode='run', recovery=True, wall_enabled=True, standby_full=False,
                 troop_points=[point], hero_point=point[:], siege_point=point[:],
                 improved_heroes=True, hero_confidence=.89, hero_abilities=True,
                 hero_refs=[], spells=[])
@@ -65,7 +65,8 @@ def validate_profile(p):
             ('max_searches',1,100,False),('cycles',0,1000000,False),('wall_count',0,100,False)]:
         p[key]=checked_int(p[key],lo,hi,key,nullable)
     if p['mode'] not in MODES: raise ValueError('Unknown mode')
-    for key in ('recovery','wall_enabled','improved_heroes','hero_abilities'):
+    p.setdefault('standby_full', False)
+    for key in ('recovery','wall_enabled','improved_heroes','hero_abilities','standby_full'):
         if type(p[key]) is not bool: raise ValueError('Invalid option: '+key)
     if not .85 <= float(p['hero_confidence']) <= .98: raise ValueError('Hero confidence must be 0.85–0.98')
     p['hero_confidence']=float(p['hero_confidence'])

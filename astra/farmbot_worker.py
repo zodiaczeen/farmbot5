@@ -285,10 +285,11 @@ class ProfileBot(engine.Bot):
                 action=reward_action(frame)
             return frame,action
 
-        if action[0]=='items_okay':
-            for _ in range(4):
-                if not action or action[0]!='items_okay':break
-                self.device.tap(*action[1],reason='dismiss verified Items Delivered OKAY popup',delay=1.5)
+        if action[0] in ('items_okay', 'items_next'):
+            for _ in range(8):
+                if not action or action[0] not in ('items_okay', 'items_next'):break
+                reason = 'dismiss verified Items Delivered OKAY popup' if action[0]=='items_okay' else 'advance verified Items Delivered carousel'
+                self.device.tap(*action[1],reason=reason,delay=1.2)
                 frame=super().snapshot('reward_after_items_okay');action=reward_action(frame)
             if not action:
                 self.reward_blocked=False

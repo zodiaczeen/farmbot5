@@ -862,6 +862,7 @@ const SETTINGS_GROUPS = [
     title: 'Worker Behaviour & Safety',
     fields: [
       ['wall_enabled', 'Allow automatic wall upgrades', 'bool', null],
+      ['standby_full', 'Standby until builder free (overnight auto-resume)', 'bool', null],
       ['recovery', 'Automatic battle & connection recovery', 'bool', null],
       ['improved_heroes', 'Pet-independent hero recognition', 'bool', null],
       ['hero_abilities', 'Activate verified hero abilities', 'bool', null],
@@ -1729,6 +1730,7 @@ async function loadDiagnostics(forceProbe = false) {
     $('toggleRemoteBtn').textContent = d.remote_desktop ? 'Disable remote desktop' : 'Enable remote desktop';
     $('remoteStatusLine').textContent =
       `Remote desktop: ${d.remote_desktop ? 'ENABLED' : 'Disabled'} · Tailscale CLI: ${d.tailscale_installed ? 'Installed' : 'Not detected in PATH'} · Engine root: ${d.root}`;
+    if ($('webhookUrl')) $('webhookUrl').value = d.webhook_url || '';
 
     const rows = [
       ['Worker Python', d.python.ok ? 'Verified' : (d.python.error || 'Missing packages'), d.python.ok],
@@ -1783,6 +1785,18 @@ $('pythonForm').addEventListener('submit', async (e) => {
   const res = await post('/api/diagnostics/python', { python: $('pythonPath').value.trim() }, 'Worker Python updated');
   if (res) loadDiagnostics(false);
 });
+if ($('webhookForm')) {
+  $('webhookForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const res = await post('/api/webhook', { url: $('webhookUrl').value.trim() }, 'Webhook alert URL saved');
+    if (res) loadDiagnostics(false);
+  });
+}
+if ($('testWebhookBtn')) {
+  $('testWebhookBtn').addEventListener('click', async () => {
+    await post('/api/webhook/test', {}, 'Test alert sent to your webhook!');
+  });
+}
 $('toggleRemoteBtn').addEventListener('click', async () => {
   const next = !(data && data.remote_desktop);
   const ok = await openModal({

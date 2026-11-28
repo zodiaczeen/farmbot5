@@ -541,6 +541,120 @@ class LiveAuditFixedTests(unittest.TestCase):
         pt = control(im, 'plus1')
         self.assertTrue(950 <= pt[0] <= 1030 and 795 <= pt[1] <= 865, f'Unexpected plus1 pt: {pt}')
 
+    def test_18_attack_cooldown_detected_and_waits_cleanly(self):
+        import numpy as np
+        home = cv2.imread(str(ROOT / 'audit/emulator-5554-live.png'))
+        self.assertIsNotNone(home)
+        self.assertIsNone(self.vision.attack_cooldown(home))
+
+        # Build realistic 1920x1080 battle card with gray 'Attack available in: 1m 10s' button
+        frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+        frame[725:860, 60:530] = (175, 175, 175)
+        cv2.putText(frame, 'Attack available in:', (95, 780), cv2.FONT_HERSHEY_SIMPLEX, 1.15, (255, 255, 255), 3)
+        cv2.putText(frame, '1m 10s', (210, 832), cv2.FONT_HERSHEY_SIMPLEX, 1.15, (255, 255, 255), 3)
+        detected = self.vision.attack_cooldown(frame)
+        self.assertIsNotNone(detected)
+        self.assertIn('attack', detected.lower())
+
+        # Verify start_search waits on cooldown without throwing timeout
+        bot = Bot.__new__(Bot)
+        bot.vision = MagicMock()
+        bot.vision.require_home = MagicMock()
+        bot.vision.attack_cooldown.side_effect = ['Attack available in: 1m 10s', None]
+        bot.vision.matchmaking_unavailable.return_value = None
+        bot.vision.match.return_value = None
+        bot.tap_match = MagicMock()
+        bot.status = MagicMock()
+        bot._sleep = MagicMock()
+        bot.scout = MagicMock(return_value=True)
+        bot.snapshot = MagicMock(side_effect=[home, frame, 'menu_ready', 'scout_ready'])
+        bot.match_any = MagicMock(side_effect=['battle_btn', None, 'find_btn', 'find_btn'])
+        bot.start_search()
+        states = [c.args[0] for c in bot.status.call_args_list]
+        self.assertIn('waiting_attack_cooldown', states)
+        bot._sleep.assert_any_call(20)
+
+    def test_19_items_delivered_carousel_next_and_close_x(self):
+        from reward_recovery import reward_action
+
+        home = cv2.imread(str(ROOT / 'audit/emulator-5554-live.png'))
+        tpl_title = cv2.imread(str(ROOT / 'astra/templates/reward_items_delivered_title.png'))
+        tpl_okay = cv2.imread(str(ROOT / 'astra/templates/reward_items_okay.png'))
+        self.assertIsNotNone(home)
+        self.assertIsNotNone(tpl_title)
+        self.assertIsNotNone(tpl_okay)
+
+        # Slide 1: Items Delivered modal with blue 'NEXT' link (no OKAY pill)
+        slide1 = (home.astype('float32') * 0.4).astype('uint8')
+        slide1[252:828, 485:1435] = 255
+        slide1[272:304, 840:1080] = cv2.resize(tpl_title, (240, 32))
+        cv2.putText(slide1, 'NEXT', (900, 765), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (235, 130, 20), 4)
+        hit1 = reward_action(slide1)
+        self.assertIsNotNone(hit1)
+        self.assertEqual(hit1[0], 'items_next')
+
+        # Slide 2: Items Delivered modal with top-right dark 'X' close button only
+        slide2 = (home.astype('float32') * 0.4).astype('uint8')
+        slide2[252:828, 485:1435] = 255
+        slide2[272:304, 840:1080] = cv2.resize(tpl_title, (240, 32))
+        cv2.line(slide2, (1375, 270), (1405, 300), (40, 40, 40), 5)
+        cv2.line(slide2, (1405, 270), (1375, 300), (40, 40, 40), 5)
+        hit2 = reward_action(slide2)
+        self.assertIsNotNone(hit2)
+        self.assertEqual(hit2[0], 'items_next')
+
+        # Slide 3: Final OKAY slide
+        slide3 = (home.astype('float32') * 0.4).astype('uint8')
+        slide3[252:828, 485:1435] = 255
+        slide3[272:304, 840:1080] = cv2.resize(tpl_title, (240, 32))
+        slide3[710:794, 865:1055] = cv2.resize(tpl_okay, (190, 84))
+
+        bot = ProfileBot.__new__(ProfileBot)
+        bot.reward_blocked = False
+        bot.device = MagicMock()
+        bot.log = MagicMock()
+        with patch.object(Bot, 'snapshot', side_effect=[slide3, home]):
+            out = bot.handle_reward(slide1)
+        self.assertEqual(bot.device.tap.call_count, 2)
+        self.assertIs(out, home)
+
+    def test_20_standby_full_profile_validation_and_overnight_loop(self):
+        import json
+        from farmbot_core import default_profile, validate_profile
+        from astra_bot import Storage
+
+        cfg = json.loads((ROOT / 'astra/config.json').read_text(encoding='utf-8'))
+        limits = json.loads((ROOT / 'astra/wall_limits.json').read_text(encoding='utf-8'))
+        prof = default_profile(cfg, limits, 'emulator-5554')
+        self.assertIn('standby_full', prof)
+        self.assertFalse(prof['standby_full'])
+
+        # Backward compatibility: legacy profile dict without standby_full still validates
+        legacy = dict(prof)
+        legacy.pop('standby_full')
+        self.assertFalse(validate_profile(legacy)['standby_full'])
+        prof['standby_full'] = True
+        self.assertTrue(validate_profile(prof)['standby_full'])
+
+        # Bot.run enters standby_waiting_builder when full & 0 builders with standby_full=True
+        bot = Bot.__new__(Bot)
+        bot.mode = 'run'
+        bot.instance = {'serial': 'emulator-5554', 'name': 'test'}
+        bot.config = {'storage_check_interval': 5, 'standby_poll_seconds': 1200, 'farmbot_profile': {'standby_full': True}}
+        bot.profile = {'standby_full': True}
+        bot.exclusive = MagicMock()
+        bot.device = MagicMock()
+        bot.log = MagicMock()
+        bot.status = MagicMock()
+        full_st = Storage(29_500_000, 29_500_000, 29_500_000, 29_500_000, 0, 50)
+        bot.home_storage = MagicMock(return_value=full_st)
+        bot._sleep = MagicMock(side_effect=StopRequested())
+        with self.assertRaises(StopRequested):
+            bot.run(0)
+        states = [c.args[0] for c in bot.status.call_args_list]
+        self.assertIn('standby_waiting_builder', states)
+        bot._sleep.assert_called_once_with(1200)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

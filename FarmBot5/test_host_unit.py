@@ -257,6 +257,52 @@ class HostStep2Tests(unittest.TestCase):
             st, _, _ = dispatch(self.ctrl, 'POST', '/api/input', {'kind': 'click', 'x': 0.5, 'y': 0.5}, headers=self.auth)
             self.assertEqual(st, 200)
 
+    def test_webhook_alerts_and_ldplayer_auto_start(self):
+        # Reject invalid scheme
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/webhook', {'url': 'ftp://bad.example'}, headers=self.auth)
+        self.assertEqual(st, 400)
+
+        # Save valid Discord webhook URL and confirm persistence across remote_desktop & token rotation
+        discord_url = 'https://discord.com/api/webhooks/123456/abcdef'
+        st, body, _ = dispatch(self.ctrl, 'POST', '/api/webhook', {'url': discord_url}, headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)['webhook_configured'])
+        self.ctrl.set_remote_desktop(True)
+        self.ctrl.revoke_token()
+        saved = json.loads(self.ctrl.settings_path.read_text(encoding='utf-8'))
+        self.assertEqual(saved['webhook_url'], discord_url)
+
+        # Payload formatting: Discord vs generic
+        self.assertIn('content', self.ctrl._build_webhook_payload(discord_url, 'Title', 'Body'))
+        self.assertIn('text', self.ctrl._build_webhook_payload('https://example.com/hook', 'Title', 'Body'))
+
+        # State event notification triggers send_webhook_alert
+        with patch.object(self.ctrl, 'send_webhook_alert') as mock_send:
+            self.ctrl._notify_state_event(self.s0, 'stopped_full_no_builder', {})
+            self.ctrl._notify_state_event(self.s0, 'standby_waiting_builder', {})
+            self.ctrl._notify_state_event(self.s0, 'wall_batch_upgraded', {'count': 4, 'resource': 'elixir', 'cost': 16000000})
+            self.assertEqual(mock_send.call_count, 3)
+
+        # LDPlayer auto-start launches ldconsole.exe when ADB device is offline and waits until online
+        fake_adb = self.root / 'adb.exe'
+        fake_ld = self.root / 'ldconsole.exe'
+        fake_adb.write_text('stub', encoding='utf-8')
+        fake_ld.write_text('stub', encoding='utf-8')
+        self.ctrl.cfg['adb'] = str(fake_adb)
+        self.ctrl.ldconsole = str(fake_ld)
+        run_results = [
+            SimpleNamespace(returncode=1, stdout=''),
+            SimpleNamespace(returncode=0, stdout='device\n'),
+        ]
+        with patch('host.subprocess.run', side_effect=run_results), \
+             patch('host.subprocess.Popen') as mock_popen, \
+             patch('host.time.sleep'):
+            ok = self.ctrl._ensure_ldplayer_running(self.s0)
+        self.assertTrue(ok)
+        mock_popen.assert_called_once()
+        cmd = mock_popen.call_args.args[0]
+        self.assertEqual(cmd[:3], [str(fake_ld), 'launch', '--index'])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

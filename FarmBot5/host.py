@@ -133,6 +133,7 @@ HEALTHY_STATES = {
     'wall_upgraded', 'wall_batch_upgraded', 'cycle_complete',
     'wall_session_started', 'finished', 'inspection_complete',
     'resuming_after_human', 'waiting_internet', 'game_reconnecting',
+    'waiting_attack_cooldown', 'standby_waiting_builder',
 }
 
 PARENT_ASSETS = (
@@ -387,7 +388,9 @@ class Controller:
         settings = load_json(self.settings_path, {})
         self.token = settings.get('token') or secrets.token_urlsafe(32)
         self.remote = bool(settings.get('remote_desktop', False))
-        self.write(self.settings_path, {'token': self.token, 'remote_desktop': self.remote})
+        self.webhook_url = str(settings.get('webhook_url', '') or '').strip()
+        self._webhook_last_sent = {}
+        self._save_host_settings()
 
         self.screen_lock = threading.Lock()
         self.last_screen = {}
@@ -508,6 +511,7 @@ class Controller:
                                 st['reason'] = event['reason']
                             elif new_state in HEALTHY_STATES:
                                 st.pop('reason', None)
+                            self._notify_state_event(s, new_state, event)
         finally:
             try:
                 p.stdout.close()
@@ -542,6 +546,7 @@ class Controller:
                     return
                 p = self.validate(self.profile(s))
                 # Preflight worker Python compatibility for real astra workers (imports astra_bot/cv2).
+                is_real_worker = False
                 worker_script = self.root / 'farmbot_worker.py'
                 if worker_script.is_file():
                     try:
@@ -549,6 +554,7 @@ class Controller:
                     except OSError:
                         head = ''
                     if 'astra_bot' in head or 'import cv2' in head:
+                        is_real_worker = True
                         if self._python_probe_cache is None or self._python_probe_cache.get('path') != self.python:
                             self._python_probe_cache = probe_python(self.python)
                         if not self._python_probe_cache.get('ok'):
@@ -556,6 +562,8 @@ class Controller:
                                 f'Worker Python incompatible ({self.python}): '
                                 + (self._python_probe_cache.get('error') or 'missing cv2/dependencies')
                             )
+                if is_real_worker:
+                    self._ensure_ldplayer_running(s)
                 self.write(self.profile_path(s), p)
                 for n in ('stop', 'pause'):
                     (c / n).unlink(missing_ok=True)
@@ -1007,7 +1015,171 @@ class Controller:
                 'tailscale_installed': bool(tailscale_bin),
                 'tailscale_url': detect_tailscale_url() if tailscale_bin else '',
                 'remote_desktop': self.remote,
+                'webhook_url': self.webhook_url,
+                'webhook_configured': bool(self.webhook_url),
             }
+
+    def _save_host_settings(self):
+        self.write(
+            self.settings_path,
+            {
+                'token': self.token,
+                'remote_desktop': self.remote,
+                'webhook_url': self.webhook_url,
+            },
+        )
+
+    def set_webhook(self, url):
+        clean = str(url or '').strip()
+        if clean:
+            if len(clean) > 512 or not (clean.startswith('https://') or clean.startswith('http://')):
+                raise ValueError('Webhook URL must start with https:// or http://')
+        with self.lock:
+            self.webhook_url = clean
+            self._save_host_settings()
+            return {'ok': True, 'webhook_url': self.webhook_url, 'webhook_configured': bool(self.webhook_url)}
+
+    @staticmethod
+    def _build_webhook_payload(url, title, message):
+        lower = url.lower()
+        if 'discord.com/api/webhooks' in lower or 'discordapp.com/api/webhooks' in lower:
+            return {'content': f'**{title}**\n{message}'}
+        return {'text': f'{title}\n{message}', 'title': title, 'message': message}
+
+    def send_webhook_alert(self, event_key, title, message, serial=None, force=False, sync=False):
+        with self.lock:
+            url = self.webhook_url
+            if not url:
+                if sync:
+                    raise ValueError('Save a webhook URL first before sending a test alert.')
+                return False
+            now = time.monotonic()
+            k = (serial or '*', event_key)
+            if not force and now - self._webhook_last_sent.get(k, 0.0) < 60.0:
+                return False
+            self._webhook_last_sent[k] = now
+
+        payload = json.dumps(self._build_webhook_payload(url, title, message)).encode('utf-8')
+
+        def _dispatch():
+            from urllib.request import Request, urlopen
+            req = Request(
+                url,
+                data=payload,
+                headers={'Content-Type': 'application/json', 'User-Agent': 'FarmBot5/5.2'},
+                method='POST',
+            )
+            with urlopen(req, timeout=8) as resp:
+                resp.read()
+
+        if sync:
+            try:
+                _dispatch()
+                return True
+            except Exception as exc:
+                raise ValueError(f'Webhook delivery failed: {exc}') from exc
+
+        def _bg():
+            try:
+                _dispatch()
+            except Exception as exc:
+                if serial and serial in self.logs:
+                    with self.lock:
+                        self.logs[serial].append(f'Webhook alert failed ({event_key}): {exc}')
+
+        threading.Thread(target=_bg, daemon=True).start()
+        return True
+
+    def _notify_state_event(self, serial, state, event):
+        if not self.webhook_url:
+            return
+        acct = self.names.get(serial) or serial
+        if state == 'stopped_full_no_builder':
+            self.send_webhook_alert(
+                state,
+                f'FarmBot 5 · {acct} Storages Full',
+                f'{acct} ({serial}) stopped because Gold & Elixir storages are full with 0 free builders.',
+                serial=serial,
+            )
+        elif state == 'standby_waiting_builder':
+            self.send_webhook_alert(
+                state,
+                f'FarmBot 5 · {acct} Standby Mode',
+                f'{acct} ({serial}) storages are full with 0 builders. Waiting in overnight standby and checking every 20m.',
+                serial=serial,
+            )
+        elif state == 'paused_error':
+            err = str(event.get('error') or event.get('reason') or 'Unknown error')[:220]
+            self.send_webhook_alert(
+                state,
+                f'FarmBot 5 · {acct} Paused on Error',
+                f'{acct} ({serial}) paused: {err}',
+                serial=serial,
+            )
+        elif state == 'wall_batch_upgraded':
+            count = event.get('count', 1)
+            res = event.get('resource', 'resource')
+            cost = event.get('cost', 0)
+            self.send_webhook_alert(
+                state,
+                f'FarmBot 5 · {acct} Walls Upgraded',
+                f'{acct} ({serial}) upgraded {count} wall(s) using {res} (cost: {cost:,}).',
+                serial=serial,
+            )
+
+    def _ensure_ldplayer_running(self, serial):
+        """Auto-launch closed LDPlayer instance via ldconsole.exe if ADB device is offline."""
+        adb = self.cfg.get('adb') or 'adb'
+        if not (Path(adb).is_file() or shutil.which(adb)):
+            return False
+        try:
+            st = subprocess.run(
+                [adb, '-s', serial, 'get-state'],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if st.returncode == 0 and st.stdout.strip() == 'device':
+                return True
+        except Exception:
+            pass
+        if not self.ldconsole or not Path(self.ldconsole).is_file():
+            self.ldconsole = find_ldconsole()
+        if not self.ldconsole:
+            return False
+        try:
+            port = int(str(serial).split('-')[-1])
+            idx = max(0, (port - 5554) // 2)
+        except (ValueError, IndexError):
+            return False
+        self.logs[serial].append(f'LDPlayer {serial} offline; auto-launching instance {idx} via ldconsole.exe')
+        try:
+            subprocess.Popen(
+                [self.ldconsole, 'launch', '--index', str(idx)],
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except OSError as exc:
+            self.logs[serial].append(f'LDPlayer auto-launch failed: {exc}')
+            return False
+        deadline = time.monotonic() + 28.0
+        while time.monotonic() < deadline:
+            time.sleep(2.0)
+            try:
+                st = subprocess.run(
+                    [adb, '-s', serial, 'get-state'],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if st.returncode == 0 and st.stdout.strip() == 'device':
+                    self.logs[serial].append(f'LDPlayer {serial} came online via auto-launch')
+                    return True
+            except Exception:
+                pass
+        self.logs[serial].append(f'LDPlayer {serial} still booting; starting worker with ADB startup recovery')
+        return False
 
     def set_python(self, path_str, force=False):
         with self.lock:
@@ -1026,14 +1198,14 @@ class Controller:
     def set_remote_desktop(self, enabled):
         with self.lock:
             self.remote = bool(enabled)
-            self.write(self.settings_path, {'token': self.token, 'remote_desktop': self.remote})
+            self._save_host_settings()
             return {'remote_desktop': self.remote}
 
     def revoke_token(self):
         with self.lock:
             token = secrets.token_urlsafe(32)
-            self.write(self.settings_path, {'token': token, 'remote_desktop': self.remote})
             self.token = token
+            self._save_host_settings()
             for connection, closed in self.stream_sessions.items():
                 closed.set()
                 try:
@@ -2076,6 +2248,19 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(403, {'error': 'Desktop access can only be toggled locally on the PC'})
                     return
                 self.send(200, c.set_remote_desktop(bool(b.get('enabled'))))
+                return
+            if path == '/api/webhook':
+                self.send(200, c.set_webhook(b.get('url', '')))
+                return
+            if path == '/api/webhook/test':
+                c.send_webhook_alert(
+                    'test',
+                    'FarmBot 5 · Test Alert',
+                    'Phone webhook alerts are connected and working!',
+                    force=True,
+                    sync=True,
+                )
+                self.send(200, {'ok': True})
                 return
             if path == '/api/webrtc/offer':
                 target = str(b.get('target', 'monitor:0'))

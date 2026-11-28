@@ -223,6 +223,23 @@ class Vision:
         from filter_navigation import verified_dialog
         return verified_dialog(image)
 
+    def attack_cooldown(self, image):
+        """Detect the gray 'Attack available in: ...' cooldown button on the Multiplayer Battle card."""
+        if self.match(image, 'find_match_current', (0, 650, 600, 950), 0.90):
+            return None
+        crop = self.crop(image, (50, 720, 540, 865))
+        hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+        gray_ratio = float(np.mean((hsv[:, :, 1] <= 42) & (hsv[:, :, 2] >= 115) & (hsv[:, :, 2] <= 232)))
+        if gray_ratio < 0.25:
+            return None
+        white = 255 - cv2.inRange(crop, (195, 195, 195), (255, 255, 255))
+        white = cv2.copyMakeBorder(white, 10, 10, 10, 10, cv2.BORDER_CONSTANT, value=255)
+        enlarged = cv2.resize(white, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        text = pytesseract.image_to_string(enlarged, config='--psm 6', timeout=8).strip()
+        if re.search(r'attack\s*avail', text, re.I):
+            return text
+        return None
+
     @staticmethod
     def same_list_position(before, after):
         # Compare bright label glyphs only, ignoring most animated scenery and timers.

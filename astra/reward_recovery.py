@@ -66,6 +66,42 @@ def _items_delivered_okay(frame, im, hsv):
         pos = match(region, okay_tpl, [base_s * f for f in (0.94, 0.98, 1.0, 1.04, 1.08)], (0, 0, 1, 1), 0.82)
         if pos:
             return 'items_okay', (round((pos[0] + rx) * w / iw), round((pos[1] + ry) * h / ih))
+    # Multi-item Supercell Store carousel: blue 'NEXT' link in lower-center white area.
+    nx1, ny1, nx2, ny2 = round(iw * 0.40), round(ih * 0.64), round(iw * 0.60), round(ih * 0.78)
+    next_blue = cv2.inRange(hsv[ny1:ny2, nx1:nx2], (98, 95, 120), (128, 255, 255))
+    ys, xs = np.where(next_blue > 0)
+    if len(xs) >= 30:
+        bx1, bx2 = int(xs.min()), int(xs.max())
+        by1, by2 = int(ys.min()), int(ys.max())
+        bw, bh = bx2 - bx1 + 1, by2 - by1 + 1
+        if 14 <= bw <= 160 and 7 <= bh <= 48 and bw / max(1, bh) >= 1.4:
+            try:
+                import re as _re
+                import pytesseract as _pt
+                pad = 8
+                crop = next_blue[max(0, by1 - pad):min(next_blue.shape[0], by2 + pad + 1),
+                                 max(0, bx1 - pad):min(next_blue.shape[1], bx2 + pad + 1)]
+                ocr_im = cv2.resize(255 - crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+                txt = _pt.image_to_string(ocr_im, config='--psm 7', timeout=5).strip()
+                if _re.search(r'next', txt, _re.I):
+                    cx = round((nx1 + (bx1 + bx2) / 2) * w / iw)
+                    cy = round((ny1 + (by1 + by2) / 2) * h / ih)
+                    return 'items_next', (cx, cy)
+            except Exception:
+                pass
+    # Fallback inside verified 'Items Delivered' white modal: top-right dark close 'x' button.
+    xx1, xy1, xx2, xy2 = round(iw * 0.69), round(ih * 0.235), round(iw * 0.745), round(ih * 0.305)
+    x_roi = im[xy1:xy2, xx1:xx2]
+    x_gray = cv2.cvtColor(x_roi, cv2.COLOR_BGR2GRAY)
+    white_bg = float(np.mean(x_gray >= 215))
+    if white_bg >= 0.60:
+        dark = (x_gray < 120).astype(np.uint8) * 255
+        _, _, xcomps, _ = cv2.connectedComponentsWithStats(dark)
+        for cx0, cy0, cw, ch, carea in xcomps[1:]:
+            if 6 <= cw <= 34 and 6 <= ch <= 34 and 0.65 <= cw / max(1, ch) <= 1.5 and carea >= 14:
+                cx = round((xx1 + cx0 + cw / 2) * w / iw)
+                cy = round((xy1 + cy0 + ch / 2) * h / ih)
+                return 'items_next', (cx, cy)
     return None
 
 

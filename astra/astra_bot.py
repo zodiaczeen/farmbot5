@@ -654,7 +654,31 @@ class Bot:
         self.vision.require_home(image)
         self.tap_match(self.match_any(image, ['home_battle', 'attack.png'], (0, 850, 250, 1080)), 'open battle menu')
         box = (0, 650, 600, 950)
-        menu = self.wait_for(lambda f: self.match_any(f, ['find_match_current', 'findmatch.png'], box), 'Find a Match')
+        sleep_fn = getattr(self, '_interruptible_sleep', self._sleep)
+        menu = None
+        cooldown_waits = 0
+        deadline = time.monotonic() + 25
+        while time.monotonic() < deadline:
+            frame = self.snapshot()
+            if self.match_any(frame, ['find_match_current', 'findmatch.png'], box):
+                menu = frame
+                break
+            cooldown_text = self.vision.attack_cooldown(frame)
+            if cooldown_text and cooldown_waits < 6:
+                cooldown_waits += 1
+                self.status(
+                    'waiting_attack_cooldown',
+                    wait_step=cooldown_waits,
+                    reason='Battle cooldown timer active; waiting 20s',
+                    label=cooldown_text,
+                )
+                sleep_fn(20)
+                deadline = time.monotonic() + 25
+                continue
+            sleep_fn(1)
+        if menu is None:
+            self.snapshot('timeout')
+            raise GuardFailure('Timed out waiting for Find a Match')
         self.tap_match(self.match_any(menu, ['find_match_current', 'findmatch.png'], box), 'find multiplayer match', 2)
         # Some versions show the army/shield confirmation before scouting.
         deadline = time.monotonic() + 40
@@ -1014,6 +1038,23 @@ class Bot:
                     potential_gold = potential_elixir = 0
             decision = decide(storage)
             if decision.action == 'stop':
+                standby = bool(
+                    self.config.get('farmbot_profile', {}).get('standby_full', False)
+                    or getattr(self, 'profile', {}).get('standby_full', False)
+                )
+                if self.mode == 'run' and standby:
+                    self.status(
+                        'standby_waiting_builder',
+                        completed_cycles=completed,
+                        storage=asdict(storage),
+                        reason='Storages full with 0 builders; checking again in 20m',
+                    )
+                    sleep_fn = getattr(self, '_interruptible_sleep', self._sleep)
+                    sleep_fn(int(self.config.get('standby_poll_seconds', 1200)))
+                    storage = self.home_storage()
+                    since_check = 0
+                    potential_gold = potential_elixir = 0
+                    continue
                 self.status('stopped_full_no_builder', completed_cycles=completed)
                 return
             if decision.action == 'upgrade_wall':
