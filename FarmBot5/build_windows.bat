@@ -13,8 +13,18 @@ if not exist ".venv\Scripts\python.exe" (
 .venv\Scripts\python.exe -m pip install PySide6 pyinstaller || exit /b 1
 .venv\Scripts\python.exe -m PyInstaller --noconfirm --clean FarmBot5.spec || exit /b 1
 
-copy /y host.py dist\FarmBot5\host.py >nul || exit /b 1
+for %%F in (host.py mini_qr.py fast_capture.py fast_touch.py h264_streamer.py webrtc_media.py webrtc_source.py) do (
+  copy /y "%%F" "dist\FarmBot5\%%F" >nul || exit /b 1
+)
 xcopy /e /i /y web dist\FarmBot5\web >nul || exit /b 1
+for %%F in (go2rtc.exe ffmpeg.exe) do (
+  if exist "bin\%%F" (
+    if not exist "dist\FarmBot5\bin" (
+      mkdir "dist\FarmBot5\bin" || exit /b 1
+    )
+    copy /y "bin\%%F" "dist\FarmBot5\bin\%%F" >nul || exit /b 1
+  )
+)
 
 echo Build output: dist\FarmBot5\FarmBot5.exe
 

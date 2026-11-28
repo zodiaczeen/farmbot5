@@ -25,6 +25,10 @@ from wall_budget import exhausted, load_wall_limits
 ROOT = Path(__file__).resolve().parent
 
 
+def device_file_id(serial):
+    return serial.replace(':', '_')
+
+
 class Device:
     def __init__(self, adb, serial, allow_input, logger):
         self.adb = adb
@@ -85,7 +89,7 @@ class Bot:
         self.log = logger
         self.device = Device(config['adb'], instance['serial'], mode in ('run', 'calibrate', 'inspect-wall', 'test-wall'), logger)
         self.vision = Vision(config['tesseract'])
-        self.capture_dir = ROOT / 'captures' / instance['serial']
+        self.capture_dir = ROOT / 'captures' / device_file_id(instance['serial'])
         self.capture_dir.mkdir(parents=True, exist_ok=True)
         self.state = 'starting'
         self.lock = None
@@ -112,11 +116,12 @@ class Bot:
                 handle.close()
                 return None
 
+        lock_name = device_file_id(self.instance['serial']) + '.lock'
         global_dir = Path(tempfile.gettempdir()) / 'farmbot_device_locks'
-        global_handle = acquire(global_dir / (self.instance['serial'] + '.lock'))
+        global_handle = acquire(global_dir / lock_name)
         if global_handle is None:
             raise GuardFailure('Another FarmBot/Astra worker already owns this device')
-        local_handle = acquire(ROOT / 'logs' / (self.instance['serial'] + '.lock'))
+        local_handle = acquire(ROOT / 'logs' / lock_name)
         if local_handle is None:
             global_handle.close()
             raise GuardFailure('Another Astra worker already owns this device')
@@ -146,7 +151,7 @@ class Bot:
         self.state = state
         payload = dict(time=datetime.now().isoformat(), serial=self.instance['serial'], state=state, **details)
         self.log.info('STATE %s', json.dumps(payload))
-        path = ROOT / 'logs' / (self.instance['serial'] + '_status.json')
+        path = ROOT / 'logs' / (device_file_id(self.instance['serial']) + '_status.json')
         temporary = path.with_name(f'{path.stem}.{os.getpid()}.tmp')
         try:
             temporary.write_text(json.dumps(payload, indent=2), encoding='utf-8')
@@ -1055,7 +1060,19 @@ class Bot:
                                 self.status('wall_session_deferred', reason='Live candidate unaffordable; farming until storage refills', storage=asdict(storage))
                             break
                         remaining -= int(upgraded)
-                        storage = self.home_storage(live_capacities=False)
+                        try:
+                            storage = self.home_storage(live_capacities=False)
+                        except (RuntimeError, subprocess.SubprocessError, OSError) as exc:
+                            if (getattr(self, 'transaction_pending', False)
+                                    or not getattr(self, 'profile', {}).get('recovery', True)):
+                                raise
+                            self.log.warning('Storage refresh after verified wall upgrade: %s', exc)
+                            # Use regular storage recovery while retaining this session's budget.
+                            self.wall_session = False
+                            try:
+                                storage = self.home_storage(live_capacities=False)
+                            finally:
+                                self.wall_session = True
                         since_check = 0
                         potential_gold = potential_elixir = 0
                     else:

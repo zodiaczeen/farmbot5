@@ -1,5 +1,14 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+from pathlib import Path
+
+bin_dir = Path(SPECPATH) / 'bin'
+media_binaries = [
+    (str(bin_dir / name), 'bin')
+    for name in ('go2rtc.exe', 'ffmpeg.exe')
+    if (bin_dir / name).is_file()
+]
+
 a = Analysis(
     ['desktop.py'],
     pathex=[],
@@ -10,8 +19,10 @@ a = Analysis(
         ('fast_capture.py', '.'),
         ('fast_touch.py', '.'),
         ('h264_streamer.py', '.'),
+        ('webrtc_media.py', '.'),
+        ('webrtc_source.py', '.'),
         ('web', 'web'),
-    ],
+    ] + media_binaries,
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

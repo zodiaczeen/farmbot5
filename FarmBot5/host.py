@@ -368,6 +368,7 @@ class Controller:
             self.python = discover_worker_python(self.root)
 
         self.lock = threading.RLock()
+        self.stream_sessions = {}
         self.procs = {}
         self.run_meta = {}
         self.logs = {s: collections.deque(maxlen=1500) for s in self.serials}
@@ -593,6 +594,71 @@ class Controller:
                     self.logs[s].append('EMERGENCY FORCE STOP triggered via FarmBot 5')
             else:
                 raise ValueError('Unknown action')
+
+    def action_all(self, action):
+        started = []
+        resumed = []
+        errors = []
+        with self.lock:
+            if action not in ('start', 'resume'):
+                for serial in self.serials:
+                    try:
+                        self.action(serial, action)
+                    except Exception as exc:
+                        errors.append(f'{serial}: {exc}')
+                if errors:
+                    raise ValueError('; '.join(errors))
+                return
+
+            running = []
+            stopped = []
+            for serial in self.serials:
+                controls = self.ctl(serial)
+                if (controls / 'purchase_pending').exists():
+                    raise ValueError(f'{serial}: Unverified wall purchase pending; inspect and clear first.')
+                if self.running(serial):
+                    if (controls / 'stop').exists():
+                        raise ValueError(f'{serial}: Worker is stopping; wait until it exits.')
+                    running.append(serial)
+                else:
+                    stopped.append(serial)
+                self.validate(self.profile(serial))
+
+            try:
+                targets = stopped + running if action == 'resume' else stopped
+                for serial in targets:
+                    previous = self.procs.get(serial)
+                    restore_pause = (serial in running and (self.ctl(serial) / 'pause').exists())
+                    try:
+                        self.action(serial, action)
+                    finally:
+                        process = self.procs.get(serial)
+                        if process is not previous:
+                            started.append((serial, process))
+                        elif restore_pause:
+                            resumed.append(serial)
+                return
+            except Exception as exc:
+                errors.append(f'{serial}: {exc}')
+                for serial in resumed:
+                    try:
+                        self.action(serial, 'pause')
+                    except OSError as exc:
+                        errors.append(f'{serial}: Could not restore pause: {exc}')
+                for serial, _ in started:
+                    try:
+                        self.action(serial, 'stop')
+                    except OSError as exc:
+                        errors.append(f'{serial}: Could not request stop: {exc}')
+
+        # Give newly started workers time to stop at a safe boundary.
+        deadline = time.monotonic() + 3
+        for serial, process in started:
+            try:
+                process.wait(timeout=max(0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                errors.append(f'{serial}: Worker has yet to exit; check its status')
+        raise ValueError('; '.join(errors))
 
     def clear_pending(self, s, confirm=False):
         with self.lock:
@@ -965,9 +1031,16 @@ class Controller:
 
     def revoke_token(self):
         with self.lock:
-            self.token = secrets.token_urlsafe(32)
-            self.write(self.settings_path, {'token': self.token, 'remote_desktop': self.remote})
-            return {'token': self.token}
+            token = secrets.token_urlsafe(32)
+            self.write(self.settings_path, {'token': token, 'remote_desktop': self.remote})
+            self.token = token
+            for connection, closed in self.stream_sessions.items():
+                closed.set()
+                try:
+                    connection.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            return {'token': token}
 
     def open_folder(self, kind, serial=None):
         if kind == 'logs':
@@ -1747,11 +1820,27 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/health':
                 self.send(200, {'ok': True, 'version': '5.2'})
                 return
+            if path == '/ws/stream':
+                with c.lock:
+                    authenticated = self.auth()
+                    if authenticated:
+                        closed = threading.Event()
+                        c.stream_sessions[self.connection] = closed
+                if not authenticated:
+                    self.send(401, {'error': 'Pair with PC'})
+                    return
+                try:
+                    self._handle_ws_stream(q, closed)
+                except OSError:
+                    if not closed.is_set():
+                        raise
+                finally:
+                    closed.set()
+                    with c.lock:
+                        c.stream_sessions.pop(self.connection, None)
+                return
             if not self.auth():
                 self.send(401, {'error': 'Pair with PC'})
-                return
-            if path == '/ws/stream':
-                self._handle_ws_stream(q)
                 return
             if path == '/api/screens':
                 self.send(200, c.list_screens())
@@ -1938,24 +2027,7 @@ class Handler(BaseHTTPRequestHandler):
                 s = b['serial']
                 action = b['action']
                 if s == 'all':
-                    with c.lock:
-                        if action in ('start', 'resume'):
-                            # Preflight all targets before starting any worker so Start both never leaves a half-started error.
-                            for serial in c.serials:
-                                ctl_dir = c.ctl(serial)
-                                if (ctl_dir / 'purchase_pending').exists():
-                                    raise ValueError(f'{serial}: Unverified wall purchase pending; inspect and clear first.')
-                                if c.running(serial) and (ctl_dir / 'stop').exists():
-                                    raise ValueError(f'{serial}: Worker is stopping; wait until it exits.')
-                                c.validate(c.profile(serial))
-                        errors = []
-                        for serial in c.serials:
-                            try:
-                                c.action(serial, action)
-                            except Exception as exc:
-                                errors.append(f'{serial}: {exc}')
-                        if errors:
-                            raise ValueError('; '.join(errors))
+                    c.action_all(action)
                 else:
                     c.action(s, action)
                 self.send(200, {'ok': True})
@@ -2058,7 +2130,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.send(500, {'error': str(e)})
 
-    def _handle_ws_stream(self, q):
+    def _handle_ws_stream(self, q, closed):
         """Upgrade HTTP connection to RFC 6455 WebSocket for low-latency OSLink live video + touch control."""
         c = self.server.ctrl
         key = (self.headers.get('Sec-WebSocket-Key') or '').strip()
@@ -2089,7 +2161,6 @@ class Handler(BaseHTTPRequestHandler):
             'fps': max(5, min(60, int(q.get('fps', ['30'])[0]))),
             'codec': req_codec,
             'gen': 0,
-            'alive': True,
         }
         import queue
         ack = threading.Event()
@@ -2103,12 +2174,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.connection.sendall(frame)
 
         def input_worker():
-            while state['alive']:
+            while not closed.is_set():
                 try:
                     tgt, payload = in_queue.get(timeout=0.3)
                 except queue.Empty:
                     continue
-                if tgt is None:
+                if tgt is None or closed.is_set():
                     break
                 try:
                     c.dispatch_stream_input(tgt, payload)
@@ -2120,7 +2191,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def reader():
             try:
-                while state['alive']:
+                while not closed.is_set():
                     opcode, data = _ws_read_frame(self.connection)
                     if opcode is None or opcode == 0x8:
                         break
@@ -2158,7 +2229,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             finally:
-                state['alive'] = False
+                closed.set()
                 ack.set()
                 try:
                     in_queue.put_nowait((None, None))
@@ -2173,7 +2244,7 @@ class Handler(BaseHTTPRequestHandler):
         # Lightweight control-only mode (used alongside native WebRTC <video> for <1ms touch/mouse!)
         if q.get('mode', [''])[0].lower() == 'control':
             t_reader.join()
-            state['alive'] = False
+            closed.set()
             return
 
         # Primary OSLink path: zero-latency H.264 Annex-B (~10 KB/frame -> true 30 FPS 1080p over Tailscale!)
@@ -2193,7 +2264,7 @@ class Handler(BaseHTTPRequestHandler):
                 '360': (640, 360, 480),
             }
             try:
-                while state['alive']:
+                while not closed.is_set():
                     my_gen = state['gen']
                     w, h, kbps = presets.get(state['quality'], (1920, 1080, 2600))
                     fps = state['fps']
@@ -2209,7 +2280,7 @@ class Handler(BaseHTTPRequestHandler):
                         use_a = True
                         cap_interval = 1.0 / float(min(60, fps))
                         next_cap = time.monotonic()
-                        while state['alive'] and state['gen'] == my_gen:
+                        while not closed.is_set() and state['gen'] == my_gen:
                             try:
                                 reuse = buf_a if use_a else buf_b
                                 frame = c.fast_stream_bgra(state['target'], reuse=reuse)
@@ -2238,11 +2309,11 @@ class Handler(BaseHTTPRequestHandler):
                     def send_packets(encoder=enc):
                         try:
                             for pkt in encoder.iter_packets():
-                                if not state['alive'] or state['gen'] != my_gen:
+                                if closed.is_set() or state['gen'] != my_gen:
                                     break
                                 ws_send(pkt, opcode=0x2)
                         except OSError:
-                            state['alive'] = False
+                            closed.set()
 
                     t_cap = threading.Thread(target=capture_loop, daemon=True)
                     t_out = threading.Thread(target=send_packets, daemon=True)
@@ -2253,7 +2324,7 @@ class Handler(BaseHTTPRequestHandler):
                         interval = 1.0 / float(fps)
                         next_tick = time.monotonic()
                         last_err_sent = 0.0
-                        while state['alive'] and state['gen'] == my_gen:
+                        while not closed.is_set() and state['gen'] == my_gen:
                             err = slot['err']
                             frame = slot['frame']
                             if err and frame is None:
@@ -2263,7 +2334,7 @@ class Handler(BaseHTTPRequestHandler):
                                     try:
                                         ws_send(json.dumps({'type': 'error', 'error': err}), opcode=0x1)
                                     except OSError:
-                                        state['alive'] = False
+                                        closed.set()
                                         break
                                 time.sleep(0.2)
                                 next_tick = time.monotonic()
@@ -2284,14 +2355,14 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             finally:
-                state['alive'] = False
+                closed.set()
             return
 
         # Fallback JPEG mode for browsers without WebCodecs
         try:
-            while state['alive']:
+            while not closed.is_set():
                 ack.wait(timeout=0.35)
-                if not state['alive']:
+                if closed.is_set():
                     break
                 ack.clear()
                 t0 = time.monotonic()
@@ -2314,7 +2385,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
         finally:
-            state['alive'] = False
+            closed.set()
 
 
 def serve(ctrl, port=8765):

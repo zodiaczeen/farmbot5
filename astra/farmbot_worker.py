@@ -1,6 +1,7 @@
 """Separate FarmBot profile worker. Reuses v2.2 without editing its source."""
 import argparse
 import logging
+import subprocess
 import time
 import os
 from pathlib import Path
@@ -608,15 +609,16 @@ class ProfileBot(engine.Bot):
                     continue
                 # If Clash of Clans crashed back to Android home screen, relaunch it automatically.
                 try:
-                    pid_out=self.device.command('shell','pidof','com.supercell.clashofclans')
-                    if isinstance(pid_out,str) and not pid_out.strip():
+                    # pidof returns 1 for an absent process. Keep other failures visible to ADB.
+                    pid_out=self.device.command('shell','pidof com.supercell.clashofclans || [ "$?" -eq 1 ]')
+                    if not pid_out.strip():
                         self.log.warning('Clash of Clans not running; relaunching automatically')
                         super().status('game_reconnecting',attempt=attempt,kind='app_relaunch',reason='Clash of Clans closed; relaunching')
                         self.device.command('shell','monkey','-p','com.supercell.clashofclans','-c','android.intent.category.LAUNCHER','1')
                         self._interruptible_sleep(8)
                         continue
-                except Exception:
-                    pass
+                except (GuardFailure, OSError, subprocess.SubprocessError) as exc:
+                    self.log.warning('Game relaunch check failed: %s', exc)
                 self.status('battle_recovery_wait',attempts=attempt,reason='Rechecking current game state; no blind input')
                 self._interruptible_sleep(10)
             else:self._interruptible_sleep(1)

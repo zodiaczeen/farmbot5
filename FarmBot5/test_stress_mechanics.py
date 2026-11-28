@@ -10,6 +10,7 @@ Covers:
 """
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -33,6 +34,62 @@ from policy import GuardFailure, Storage
 
 
 class CoreMechanicsStressTests(unittest.TestCase):
+    def test_wall_refresh_recovers_without_repeating_a_verified_upgrade(self):
+        bot = MagicMock()
+        bot.mode = 'run'
+        bot.transaction_pending = False
+        bot.profile = {'recovery': True}
+        bot.config = {'max_wall_upgrades_per_cycle': 2}
+        bot.instance = {'serial': 'emulator-5554'}
+        full = Storage(30_000_000, 1_000_000, 30_000_000, 30_000_000, 1, 100)
+        usable = Storage(5_000_000, 1_000_000, 30_000_000, 30_000_000, 1, 100)
+        observed = []
+        balances = iter((full, None, full, usable, usable))
+
+        def storage(live_capacities=True):
+            balance = next(balances)
+            if balance is None:
+                raise subprocess.TimeoutExpired(['adb'], 30)
+            if not live_capacities:
+                observed.append(bot.wall_session)
+            return balance
+
+        limits = []
+
+        def upgrade(_):
+            limits.append(bot.wall_batch_limit)
+            return 1
+
+        bot.home_storage.side_effect = storage
+        bot.upgrade_wall.side_effect = upgrade
+        bot.find_opponent.return_value = True
+        with patch('astra_bot.exhausted', return_value=False):
+            astra_bot.Bot.run(bot, 1)
+        self.assertEqual(limits, [2, 1])
+        self.assertEqual(observed, [False, True])
+        self.assertFalse(bot.wall_session)
+
+    def test_only_absent_game_process_triggers_relaunch(self):
+        for process in (b'', b'123\n', GuardFailure('ADB shell: device offline')):
+            with self.subTest(process=process):
+                bot = ProfileBot.__new__(ProfileBot)
+                bot.profile = {'recovery': True}
+                bot.transaction_pending = False
+                bot.log = MagicMock()
+                bot.device = MagicMock()
+                bot.device.command.side_effect = [process, b'']
+                bot.snapshot = MagicMock()
+                bot.status = MagicMock()
+                bot.observe_game = MagicMock(return_value=('unknown', None))
+                bot._wait_for_internet = MagicMock(return_value=False)
+                bot._interruptible_sleep = MagicMock(side_effect=[None] * 5 + [StopRequested()])
+                with patch.object(astra_bot.Bot, 'status'), self.assertRaises(StopRequested):
+                    bot.recover_battle(None, 'search')
+                probe = bot.device.command.call_args_list[0].args
+                self.assertIn('pidof com.supercell.clashofclans', probe[1])
+                command_names = [call.args[1] for call in bot.device.command.call_args_list]
+                self.assertEqual('monkey' in command_names, process == b'')
+
     def test_wall_session_connection_lost_before_purchase_does_not_hang_or_leave_pending(self):
         """Verify what happens when connection_lost fires during wall selection BEFORE confirm_wall."""
         b = ProfileBot.__new__(ProfileBot)

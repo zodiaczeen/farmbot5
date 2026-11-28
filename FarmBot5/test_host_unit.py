@@ -5,6 +5,8 @@ import email.parser
 import io
 import json
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -85,6 +87,37 @@ class HostStep2Tests(unittest.TestCase):
         info = probe_python(found)
         self.assertTrue(info['ok'], info)
         self.assertTrue(info['packages']['cv2'])
+
+    def test_start_all_stops_new_worker_if_second_launch_fails(self):
+        real_popen = subprocess.Popen
+
+        def launch(args, **kwargs):
+            if self.s1 in args:
+                raise OSError('Second launch failed')
+            return real_popen(args, **kwargs)
+
+        with patch('host.subprocess.Popen', side_effect=launch):
+            status, body, _ = dispatch(self.ctrl, 'POST', '/api/action',
+                                       {'serial': 'all', 'action': 'start'}, headers=self.auth)
+        self.assertEqual(status, 400)
+        self.assertIn(b'Second launch failed', body)
+        self.assertFalse(self.ctrl.running(self.s0))
+        self.assertFalse(self.ctrl.running(self.s1))
+        self.assertTrue((self.ctrl.ctl(self.s0) / 'stop').exists())
+
+    def test_rotate_token_closes_registered_stream(self):
+        def stream(handler, query, closed):
+            self.assertIs(self.ctrl.stream_sessions[handler.connection], closed)
+            self.ctrl.revoke_token()
+            self.assertTrue(closed.is_set())
+            handler.send(200)
+
+        with patch.object(Handler, '_handle_ws_stream', new=stream), \
+                patch.object(_MockSocket, 'shutdown', create=True) as shutdown:
+            self.assertEqual(dispatch(self.ctrl, 'GET', '/ws/stream', headers=self.auth)[0], 200)
+            shutdown.assert_called_once_with(socket.SHUT_RDWR)
+        self.assertFalse(self.ctrl.stream_sessions)
+        self.assertEqual(dispatch(self.ctrl, 'GET', '/api/status', headers=self.auth)[0], 401)
 
     def test_auth_cookie_bearer_and_proxy_origin(self):
         st, _, _ = dispatch(self.ctrl, 'GET', '/api/status')
