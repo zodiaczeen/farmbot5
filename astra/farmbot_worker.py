@@ -370,6 +370,7 @@ class ProfileBot(engine.Bot):
                 if not self.vision.home(frame):
                     self.log.info('Storage precheck: not home; scanning current game state')
                     self.reconcile()
+            self.maybe_collect_resources()
         return super()._home_storage_once(live_capacities)
 
     def _receipt_path(self):
@@ -460,10 +461,76 @@ class ProfileBot(engine.Bot):
         self.stats_result_seen=self.record_stats(('battle',self.stats_battle),delta)
         if self.stats_result_seen and loot is not None:
             self._save_result_receipt(loot,bonus)
+            self._record_highlight(evidence,loot,bonus)
         # GUI247 error-only captures
         if loot is None or bonus is None or not self.stats_result_seen:
             from capture_policy import save_error_frame
             save_error_frame(self,evidence,'loot_results_unverified')
+
+    def _record_highlight(self,frame,loot,bonus):
+        """Keep top-5 biggest loot raids per account as compact JPEGs (<500 KB total)."""
+        try:
+            import cv2
+            if frame is None or not hasattr(frame,'shape'): return
+            gold,elixir,dark=int(loot[0]),int(loot[1]),int(loot[2])
+            total=gold+elixir
+            if total<500000: return
+            serial=self.instance['serial']
+            hdir=ROOT/'best_raids'/serial
+            hdir.mkdir(parents=True,exist_ok=True)
+            index_path=hdir/'highlights.json'
+            entries=load_json(index_path,[]) if index_path.exists() else []
+            if len(entries)>=5 and total<=min(int(e.get('total',0)) for e in entries):
+                return
+            fname=f'raid_{int(time.time())}_{total}.jpg'
+            thumb=cv2.resize(frame,(960,540),interpolation=cv2.INTER_AREA)
+            cv2.imwrite(str(hdir/fname),thumb,[int(cv2.IMWRITE_JPEG_QUALITY),78])
+            entries.append({
+                'file':fname,
+                'time':round(time.time(),2),
+                'gold':gold,'elixir':elixir,'dark_elixir':dark,
+                'total':total,
+                'bonus_gold':int(bonus[0]) if bonus else 0,
+                'bonus_elixir':int(bonus[1]) if bonus else 0,
+            })
+            entries.sort(key=lambda e:int(e.get('total',0)),reverse=True)
+            keep,evict=entries[:5],entries[5:]
+            for old in evict:
+                try:(hdir/old['file']).unlink()
+                except OSError:pass
+            atomic_json(index_path,keep)
+        except Exception as exc:
+            self.log.debug('Best-raid highlight skipped: %s',exc)
+
+    def maybe_collect_resources(self):
+        """Optionally tap verified bright resource collector bubbles on home every 30m."""
+        if not self.profile.get('auto_collect'): return
+        now=time.monotonic()
+        if now-getattr(self,'_last_collect_at',-float('inf'))<1800: return
+        try:
+            import cv2, numpy as np
+            frame=self.snapshot()
+            if not self.vision.home(frame): return
+            roi=frame[190:720,340:1580]
+            hsv=cv2.cvtColor(roi,cv2.COLOR_BGR2HSV)
+            # Bright yellow (gold) or vivid magenta (elixir) collector bubble icons
+            gold_m=cv2.inRange(hsv,(20,175,200),(34,255,255))
+            elix_m=cv2.inRange(hsv,(142,140,185),(168,255,255))
+            mask=cv2.bitwise_or(gold_m,elix_m)
+            _,_,stats,centroids=cv2.connectedComponentsWithStats(mask)
+            taps=0
+            for i in range(1,len(stats)):
+                x,y,w,h,area=stats[i]
+                if not (18<=w<=54 and 18<=h<=54 and 0.7<=w/max(1,h)<=1.4 and area>=200): continue
+                cx,cy=int(centroids[i][0])+340,int(centroids[i][1])+190
+                self.device.tap(cx,cy,'collect home resource bubble',0.35)
+                taps+=1
+                if taps>=6: break
+                if not self.vision.home(self.snapshot()): break
+            self._last_collect_at=now
+            if taps: self.log.info('Auto-collected %d resource bubble(s)',taps)
+        except Exception as exc:
+            self.log.debug('Auto-collect skipped: %s',exc)
 
     def observe_game(self,frame):
         """Classify the current frame; an unavailable detector must not mask later states."""
@@ -705,9 +772,28 @@ class ProfileBot(engine.Bot):
         self.snapshot('after_heroes')
         if self.cast_spells(): return
         self.status('battle_wait',seconds=self.config['battle_seconds'])
+        early_end=bool(self.profile.get('early_end_battle',False))
+        last_rem=None
+        last_rem_at=time.monotonic()
         while time.monotonic()<deadline:
-            if self.result(self.snapshot()): return
-            self._interruptible_sleep(min(3,max(0,deadline-time.monotonic())))
+            frame=self.snapshot()
+            if self.result(frame): return
+            if early_end and self.combat_start is not None and (time.monotonic()-self.combat_start)>=12.0:
+                rem=self.read_battle_remaining_loot(frame)
+                if rem is not None:
+                    if rem[0]+rem[1]<=80000:
+                        self.log.info('Smart early-end battle: remaining loot low (%s)',rem)
+                        self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],reason='Remaining loot below 80k')
+                        return
+                    if rem==last_rem:
+                        if time.monotonic()-last_rem_at>=9.0:
+                            self.log.info('Smart early-end battle: loot stalled for 9s at %s',rem)
+                            self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],reason='Loot unchanged for 9s')
+                            return
+                    else:
+                        last_rem=rem
+                        last_rem_at=time.monotonic()
+            self._interruptible_sleep(min(2.5 if early_end else 3,max(0,deadline-time.monotonic())))
 
     def cast_spells(self):
         import cv2

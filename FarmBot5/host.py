@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 530
-APK_VERSION_NAME = '5.3.0'
+APK_VERSION_CODE = 540
+APK_VERSION_NAME = '5.4.0'
 
 
 def _fc():
@@ -136,6 +136,7 @@ HEALTHY_STATES = {
     'wall_session_started', 'finished', 'inspection_complete',
     'resuming_after_human', 'waiting_internet', 'game_reconnecting',
     'waiting_attack_cooldown', 'standby_waiting_builder',
+    'quiet_hours_wait', 'human_break_wait', 'early_end_battle',
 }
 
 PARENT_ASSETS = (
@@ -391,10 +392,12 @@ class Controller:
         self.token = settings.get('token') or secrets.token_urlsafe(32)
         self.remote = bool(settings.get('remote_desktop', False))
         self.webhook_url = str(settings.get('webhook_url', '') or '').strip()
+        self.watchdog_enabled = bool(settings.get('watchdog_enabled', False))
         self._webhook_last_sent = {}
         self.alerts = collections.deque(maxlen=100)
         self._alert_seq = 0
         self._alert_last_sent = {}
+        self._watchdog_misses = {}
         self._save_host_settings()
 
         self.screen_lock = threading.Lock()
@@ -416,6 +419,7 @@ class Controller:
         self._python_probe_cache = None
         self.ldconsole = find_ldconsole()
         self._refresh_ld_titles()
+        threading.Thread(target=self._watchdog_loop, daemon=True).start()
 
     def remote_desktop_enabled(self):
         return bool(self.remote)
@@ -804,6 +808,7 @@ class Controller:
                     'pending': pending,
                     'pending_note': pending_note,
                     'has_capture': s in self.captures,
+                    'eta_full_minutes': self._estimate_eta_full_minutes(self.states[s].get('storage'), stats),
                 })
             period_info = None
             if archive:
@@ -1022,6 +1027,9 @@ class Controller:
                 'remote_desktop': self.remote,
                 'webhook_url': self.webhook_url,
                 'webhook_configured': bool(self.webhook_url),
+                'windows_autostart': self.get_windows_autostart(),
+                'watchdog_enabled': self.watchdog_enabled,
+                'system_health': self.system_health(),
             }
 
     def _save_host_settings(self):
@@ -1031,6 +1039,7 @@ class Controller:
                 'token': self.token,
                 'remote_desktop': self.remote,
                 'webhook_url': self.webhook_url,
+                'watchdog_enabled': self.watchdog_enabled,
             },
         )
 
@@ -1095,7 +1104,7 @@ class Controller:
         threading.Thread(target=_bg, daemon=True).start()
         return True
 
-    def push_alert(self, event_key, title, message, serial=None, force=False):
+    def push_alert(self, event_key, title, message, serial=None, force=False, capture=None):
         """Record an alert for native Android APK notifications (and optional webhook)."""
         with self.lock:
             now = time.monotonic()
@@ -1111,6 +1120,7 @@ class Controller:
                 'serial': serial or '',
                 'title': title,
                 'message': message,
+                'capture': capture or '',
             }
             self.alerts.append(item)
         if self.webhook_url:
@@ -1144,11 +1154,19 @@ class Controller:
             )
         elif state == 'paused_error':
             err = str(event.get('error') or event.get('reason') or 'Unknown error')[:220]
+            cap_file = ''
+            try:
+                caps = self.list_captures(serial, limit=1)
+                if caps and (time.time() - caps[0].get('mtime', 0)) <= 120:
+                    cap_file = caps[0]['file']
+            except Exception:
+                pass
             self.push_alert(
                 state,
                 f'FarmBot 5 · {acct} Paused on Error',
                 f'{acct} ({serial}) paused: {err}',
                 serial=serial,
+                capture=cap_file,
             )
         elif state == 'wall_batch_upgraded':
             count = event.get('count', 1)
@@ -1214,6 +1232,206 @@ class Controller:
                 pass
         self.logs[serial].append(f'LDPlayer {serial} still booting; starting worker with ADB startup recovery')
         return False
+
+    @staticmethod
+    def _estimate_eta_full_minutes(storage, stats):
+        """Estimate minutes until both Gold & Elixir storages reach capacity."""
+        if not isinstance(storage, dict) or not isinstance(stats, dict):
+            return None
+        rt = float(stats.get('runtime_seconds') or 0)
+        if rt < 120:
+            return None
+        g = int(storage.get('gold') or 0)
+        e = int(storage.get('elixir') or 0)
+        gc = int(storage.get('gold_capacity') or 0)
+        ec = int(storage.get('elixir_capacity') or 0)
+        if gc <= 0 or ec <= 0:
+            return None
+        rem_g = max(0, gc - g)
+        rem_e = max(0, ec - e)
+        if rem_g == 0 and rem_e == 0:
+            return 0
+        g_rate = (float(stats.get('loot_gold') or 0) + float(stats.get('bonus_gold') or 0)) / (rt / 60.0)
+        e_rate = (float(stats.get('loot_elixir') or 0) + float(stats.get('bonus_elixir') or 0)) / (rt / 60.0)
+        mins = []
+        if rem_g > 0 and g_rate > 1000:
+            mins.append(rem_g / g_rate)
+        if rem_e > 0 and e_rate > 1000:
+            mins.append(rem_e / e_rate)
+        if not mins:
+            return None
+        return min(9999, max(1, int(round(max(mins)))))
+
+    @staticmethod
+    def get_windows_autostart():
+        if os.name != 'nt':
+            return False
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Software\Microsoft\Windows\CurrentVersion\Run', 0, winreg.KEY_READ) as key:
+                val, _ = winreg.QueryValueEx(key, 'FarmBot5')
+                return bool(val)
+        except OSError:
+            return False
+
+    def set_windows_autostart(self, enabled):
+        if os.name != 'nt':
+            raise ValueError('Windows auto-start is only supported on Windows')
+        import winreg
+        run_path = r'Software\Microsoft\Windows\CurrentVersion\Run'
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, run_path, 0, winreg.KEY_SET_VALUE) as key:
+            if enabled:
+                exe = HERE / 'FarmBot5.exe'
+                if exe.is_file():
+                    cmd = f'"{exe}"'
+                else:
+                    cmd = f'"{self.python}" "{HERE / "host.py"}" --root "{self.root}"'
+                winreg.SetValueEx(key, 'FarmBot5', 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(key, 'FarmBot5')
+                except FileNotFoundError:
+                    pass
+        return {'ok': True, 'windows_autostart': bool(enabled)}
+
+    def set_watchdog(self, enabled):
+        with self.lock:
+            self.watchdog_enabled = bool(enabled)
+            self._save_host_settings()
+            return {'ok': True, 'watchdog_enabled': self.watchdog_enabled}
+
+    @staticmethod
+    def system_health():
+        """Return lightweight PC RAM & LDPlayer memory stats using stdlib only."""
+        info = {'ram_total_gb': 0.0, 'ram_used_gb': 0.0, 'ram_percent': 0, 'ldplayer_mb': 0, 'ldplayer_procs': 0}
+        if os.name == 'nt':
+            try:
+                import ctypes
+                class MEMORYSTATUSEX(ctypes.Structure):
+                    _fields_ = [
+                        ('dwLength', ctypes.c_ulong),
+                        ('dwMemoryLoad', ctypes.c_ulong),
+                        ('ullTotalPhys', ctypes.c_ulonglong),
+                        ('ullAvailPhys', ctypes.c_ulonglong),
+                        ('ullTotalPageFile', ctypes.c_ulonglong),
+                        ('ullAvailPageFile', ctypes.c_ulonglong),
+                        ('ullTotalVirtual', ctypes.c_ulonglong),
+                        ('ullAvailVirtual', ctypes.c_ulonglong),
+                        ('ullAvailExtendedVirtual', ctypes.c_ulonglong),
+                    ]
+                ms = MEMORYSTATUSEX()
+                ms.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+                if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                    tot = ms.ullTotalPhys / (1024 ** 3)
+                    used = (ms.ullTotalPhys - ms.ullAvailPhys) / (1024 ** 3)
+                    info['ram_total_gb'] = round(tot, 1)
+                    info['ram_used_gb'] = round(used, 1)
+                    info['ram_percent'] = int(ms.dwMemoryLoad)
+            except Exception:
+                pass
+            try:
+                out = subprocess.check_output(
+                    ['tasklist', '/FI', 'IMAGENAME eq dnplayer.exe', '/FO', 'CSV', '/NH'],
+                    text=True,
+                    timeout=4,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                total_kb = 0
+                cnt = 0
+                for row in csv.reader(io.StringIO(out)):
+                    if len(row) >= 5 and row[0].lower() == 'dnplayer.exe':
+                        kb_str = ''.join(ch for ch in row[4] if ch.isdigit())
+                        if kb_str:
+                            total_kb += int(kb_str)
+                            cnt += 1
+                info['ldplayer_mb'] = int(round(total_kb / 1024.0))
+                info['ldplayer_procs'] = cnt
+            except Exception:
+                pass
+        return info
+
+    def _watchdog_loop(self):
+        """Optional LDPlayer freeze watchdog (runs quietly every 90s when enabled)."""
+        while True:
+            time.sleep(90)
+            if not self.watchdog_enabled or not self.ldconsole:
+                continue
+            adb = self.cfg.get('adb') or 'adb'
+            if not (Path(adb).is_file() or shutil.which(adb)):
+                continue
+            for s in list(self.serials):
+                if not self.running(s) or (self.ctl(s) / 'purchase_pending').exists():
+                    self._watchdog_misses[s] = 0
+                    continue
+                try:
+                    st = subprocess.run(
+                        [adb, '-s', s, 'get-state'],
+                        capture_output=True,
+                        text=True,
+                        timeout=4,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    ok = st.returncode == 0 and st.stdout.strip() == 'device'
+                except Exception:
+                    ok = False
+                if ok:
+                    self._watchdog_misses[s] = 0
+                    continue
+                self._watchdog_misses[s] = self._watchdog_misses.get(s, 0) + 1
+                if self._watchdog_misses[s] >= 2:
+                    self._watchdog_misses[s] = 0
+                    try:
+                        port = int(str(s).split('-')[-1])
+                        idx = max(0, (port - 5554) // 2)
+                        with self.lock:
+                            self.logs[s].append(f'Watchdog: {s} unresponsive for 3m; rebooting LDPlayer instance {idx}')
+                        self.push_alert(
+                            'watchdog_reboot',
+                            f'FarmBot 5 · Watchdog Reboot ({self.names.get(s) or s})',
+                            f'{s} was unresponsive for 3 minutes; automatically rebooting LDPlayer instance {idx}.',
+                            serial=s,
+                        )
+                        subprocess.Popen([self.ldconsole, 'reboot', '--index', str(idx)], creationflags=CREATE_NO_WINDOW)
+                    except Exception:
+                        pass
+
+    def list_highlights(self, serial):
+        s = self.check(serial)
+        hpath = self.root / 'best_raids' / s / 'highlights.json'
+        if not hpath.is_file():
+            return []
+        try:
+            items = self.load(hpath, [])
+            return items if isinstance(items, list) else []
+        except Exception:
+            return []
+
+    def read_highlight_file(self, serial, filename):
+        s = self.check(serial)
+        if not isinstance(filename, str) or not filename or '/' in filename or '\\' in filename or '..' in filename:
+            raise ValueError('Invalid highlight filename')
+        if not filename.lower().endswith(('.jpg', '.jpeg', '.png')):
+            raise ValueError('Unsupported highlight file type')
+        hdir = (self.root / 'best_raids' / s).resolve()
+        target = (hdir / filename).resolve()
+        if target.parent != hdir or not target.is_file():
+            raise ValueError('Highlight image not found')
+        mime = 'image/png' if filename.lower().endswith('.png') else 'image/jpeg'
+        return target.read_bytes(), mime
+
+    def pc_action(self, kind):
+        if os.name != 'nt':
+            raise ValueError('PC quick-actions are only supported on Windows')
+        if kind == 'lock':
+            subprocess.Popen(['rundll32.exe', 'user32.dll,LockWorkStation'], creationflags=CREATE_NO_WINDOW)
+            return {'ok': True, 'action': 'lock'}
+        if kind == 'sleep':
+            with self.lock:
+                if any(self.running(s) for s in self.serials):
+                    raise ValueError('Stop all running workers before putting the PC to sleep.')
+            subprocess.Popen(['rundll32.exe', 'powrprof.dll,SetSuspendState', '0,1,0'], creationflags=CREATE_NO_WINDOW)
+            return {'ok': True, 'action': 'sleep'}
+        raise ValueError('Unknown PC action (use lock or sleep)')
 
     def set_python(self, path_str, force=False):
         with self.lock:
@@ -2181,6 +2399,19 @@ class Handler(BaseHTTPRequestHandler):
                 since = q.get('since', ['0'])[0]
                 self.send(200, c.get_alerts(since=since))
                 return
+            if path == '/api/system-health':
+                self.send(200, c.system_health())
+                return
+            if path == '/api/highlights':
+                serial = q.get('serial', [c.serials[0]])[0]
+                self.send(200, {'serial': serial, 'highlights': c.list_highlights(serial)})
+                return
+            if path == '/api/highlight-image':
+                serial = q.get('serial', [''])[0]
+                fname = q.get('file', [''])[0]
+                data, mime = c.read_highlight_file(serial, fname)
+                self.send(200, data, mime, {'Cache-Control': 'private, max-age=300'})
+                return
             if path == '/api/apk/version':
                 apk_path = HERE / 'FarmBot5.apk'
                 if not apk_path.is_file():
@@ -2321,6 +2552,18 @@ class Handler(BaseHTTPRequestHandler):
                     force=True,
                 )
                 self.send(200, {'ok': True, 'alert': item})
+                return
+            if path == '/api/autostart':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Windows auto-start can only be changed locally on the PC'})
+                    return
+                self.send(200, c.set_windows_autostart(bool(b.get('enabled'))))
+                return
+            if path == '/api/watchdog':
+                self.send(200, c.set_watchdog(bool(b.get('enabled'))))
+                return
+            if path == '/api/pc-action':
+                self.send(200, c.pc_action(str(b.get('action', ''))))
                 return
             if path == '/api/webhook':
                 self.send(200, c.set_webhook(b.get('url', '')))

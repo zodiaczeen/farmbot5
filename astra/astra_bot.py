@@ -80,6 +80,26 @@ class Device:
         time.sleep(1)
 
 
+def in_quiet_window(start_hhmm: str, end_hhmm: str, now_dt=None) -> bool:
+    """Return True if now_dt (local time) falls within [start_hhmm, end_hhmm)."""
+    s = str(start_hhmm or '').strip()
+    e = str(end_hhmm or '').strip()
+    if not s or not e or s == e:
+        return False
+    try:
+        sh, sm = (int(x) for x in s.split(':'))
+        eh, em = (int(x) for x in e.split(':'))
+    except ValueError:
+        return False
+    now_dt = now_dt or datetime.now()
+    cur = now_dt.hour * 60 + now_dt.minute
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m < end_m:
+        return start_m <= cur < end_m
+    return cur >= start_m or cur < end_m
+
+
 class Bot:
     def __init__(self, config, instance, mode, logger):
         from vision import Vision
@@ -719,9 +739,44 @@ class Bot:
             raise GuardFailure("Normal loot reader (boosted title not detected): {}".format(error)) from error
         return gold, elixir
 
+    def read_dark_elixir(self, image):
+        """Best-effort Dark Elixir reader during scouting; never blocks normal loot checks."""
+        try:
+            from loot_color import anchor, read_golden
+            location = anchor(image)
+            if location is not None:
+                _, _, dark = read_golden(image, self.vision.digits, location)
+                if dark is not None and 0 <= dark <= 1000000:
+                    return int(dark)
+        except Exception:
+            pass
+        try:
+            return int(self.vision.ui_number(image, (95, 255, 280, 308), 1000000))
+        except Exception:
+            return None
+
+    def read_battle_remaining_loot(self, image):
+        """Best-effort reader for remaining opponent Gold & Elixir during active battle."""
+        try:
+            from loot_color import anchor, read_golden
+            location = anchor(image)
+            if location is not None:
+                gold, elixir, _ = read_golden(image, self.vision.digits, location)
+                return int(gold), int(elixir)
+        except Exception:
+            pass
+        try:
+            gold = self.vision.ui_number(image, (95, 135, 280, 185), 100000000)
+            elixir = self.vision.ui_number(image, (95, 196, 280, 248), 100000000)
+            return int(gold), int(elixir)
+        except Exception:
+            return None
+
     def find_opponent(self, resource, resume=False):
         if not resume:
             self.start_search()
+        prof = getattr(self, 'profile', None) or self.config.get('farmbot_profile', {})
+        min_de = prof.get('minimum_dark_elixir')
         for attempt in range(self.config['max_searches']):
             self.wait_for(lambda f: self.scout(f), 'opponent', timeout=30)
             image = self.snapshot('scout')
@@ -732,7 +787,12 @@ class Bot:
                 if (gold, elixir) != self.read_loot(image):
                     raise GuardFailure('Loot changed between frames')
                 accepted = accept_loot(gold, elixir, resource, self.config['minimum_combined_loot'])
-                self.status('scouting', gold=gold, elixir=elixir, accepted=accepted, attempt=attempt + 1)
+                dark = None
+                if not accepted and min_de:
+                    dark = self.read_dark_elixir(image)
+                    if dark is not None and dark >= int(min_de):
+                        accepted = True
+                self.status('scouting', gold=gold, elixir=elixir, dark_elixir=dark, accepted=accepted, attempt=attempt + 1)
             except GuardFailure as error:
                 self.log.warning('Skipping unreadable base: %s', error)
                 # Preserve one diagnostic native frame per 10 minutes per worker.
@@ -1024,6 +1084,7 @@ class Bot:
         interval = self.config.get('storage_check_interval', 10)
         since_check = 0
         potential_gold = potential_elixir = 0
+        last_break_at = time.monotonic()
         while True:
             if cycles and completed >= cycles:
                 self.status('finished', completed_cycles=completed)
@@ -1036,6 +1097,33 @@ class Bot:
                     storage = resumed
                     since_check = 0
                     potential_gold = potential_elixir = 0
+            # Scheduled Quiet Hours & Human-Like Breaks (run mode only).
+            if self.mode == 'run':
+                prof = getattr(self, 'profile', None) or self.config.get('farmbot_profile', {})
+                q_start = prof.get('quiet_start', '')
+                q_end = prof.get('quiet_end', '')
+                sleep_fn = getattr(self, '_interruptible_sleep', self._sleep)
+                if in_quiet_window(q_start, q_end):
+                    self.status('quiet_hours_wait', quiet_start=q_start, quiet_end=q_end,
+                                reason=f'Scheduled quiet hours ({q_start}-{q_end}); waiting to resume')
+                    while in_quiet_window(q_start, q_end):
+                        sleep_fn(60)
+                    storage = self.home_storage()
+                    since_check = 0
+                    potential_gold = potential_elixir = 0
+                    last_break_at = time.monotonic()
+                    continue
+                brk_every = int(prof.get('break_every_minutes', 0) or 0)
+                brk_dur = int(prof.get('break_duration_minutes', 15) or 15)
+                if brk_every > 0 and (time.monotonic() - last_break_at) >= brk_every * 60:
+                    self.status('human_break_wait', minutes=brk_dur,
+                                reason=f'Scheduled {brk_dur}m human-like break')
+                    sleep_fn(brk_dur * 60)
+                    last_break_at = time.monotonic()
+                    storage = self.home_storage()
+                    since_check = 0
+                    potential_gold = potential_elixir = 0
+                    continue
             decision = decide(storage)
             if decision.action == 'stop':
                 standby = bool(

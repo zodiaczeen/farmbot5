@@ -195,6 +195,13 @@
           <canvas id="lootChart" width="1100" height="220"></canvas>
         </div>
         <div id="stats" class="analytics-grid"></div>
+        <div class="panel">
+          <div class="heading">
+            <h2>Best-raid highlights (Top 5 per account)</h2>
+            <button id="refreshHighlightsBtn" class="secondary small-btn" type="button">Refresh highlights</button>
+          </div>
+          <div id="highlightsGrid" class="badge-row" style="gap:12px;flex-wrap:wrap;"></div>
+        </div>
       </section>
 
       <!-- OSLINK LIVE CONSOLE (BOTH MONITORS + BOTH LDPLAYER INSTANCES) -->
@@ -359,8 +366,14 @@
             <p class="small-note">Host binds to <code>127.0.0.1:8765</code>. Use Tailscale private HTTPS (<code>tailscale serve --bg 8765</code>) for remote Android access.</p>
             <div class="actions">
               <button id="toggleRemoteBtn" class="secondary" type="button">Toggle remote desktop</button>
+              <button id="toggleAutostartBtn" class="secondary" type="button">Start with Windows</button>
+              <button id="toggleWatchdogBtn" class="secondary" type="button">LDPlayer watchdog</button>
               <button id="rotateTokenBtn" class="danger-outline" type="button">Rotate pairing key</button>
               <button id="openRootFolder" class="secondary" type="button">Open engine folder</button>
+            </div>
+            <div class="actions" style="margin-top:8px;">
+              <button id="lockPcBtn" class="secondary small-btn" type="button">Lock PC</button>
+              <button id="sleepPcBtn" class="danger-outline small-btn" type="button">Sleep PC (idle only)</button>
             </div>
             <p id="remoteStatusLine" class="hint-line"></p>
             <div id="pairQrBox" class="qr-card" hidden>

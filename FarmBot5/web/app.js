@@ -402,7 +402,10 @@ function renderOverview() {
     q('elixirBar').max = storage.elixir_capacity || 1;
     q('elixirBar').value = storage.elixir || 0;
 
-    q('builders').textContent = storage.free_builders != null ? num(storage.free_builders) : '—';
+    const etaStr = a.eta_full_minutes == null
+      ? ''
+      : (a.eta_full_minutes === 0 ? ' · Full' : ` · Full ~${a.eta_full_minutes}m`);
+    q('builders').textContent = (storage.free_builders != null ? num(storage.free_builders) : '—') + etaStr;
 
     const nowMs = Date.now();
     if (!a.running && nowMs - lastOverviewLiveTick > 4500) {
@@ -863,9 +866,21 @@ const SETTINGS_GROUPS = [
     fields: [
       ['wall_enabled', 'Allow automatic wall upgrades', 'bool', null],
       ['standby_full', 'Standby until builder free (overnight auto-resume)', 'bool', null],
+      ['early_end_battle', 'Smart early-end battle (+30–50% loot/h)', 'bool', null],
+      ['auto_collect', 'Auto-collect home resource bubbles (every 30m)', 'bool', null],
       ['recovery', 'Automatic battle & connection recovery', 'bool', null],
       ['improved_heroes', 'Pet-independent hero recognition', 'bool', null],
       ['hero_abilities', 'Activate verified hero abilities', 'bool', null],
+    ],
+  },
+  {
+    title: 'Dark Elixir, Quiet Hours & Human Breaks',
+    fields: [
+      ['minimum_dark_elixir', 'Min Dark Elixir override (optional)', 'number', '100'],
+      ['quiet_start', 'Quiet hours start (HH:MM, optional)', 'text', null],
+      ['quiet_end', 'Quiet hours end (HH:MM, optional)', 'text', null],
+      ['break_every_minutes', 'Take break every N min (0 = off)', 'number', '5'],
+      ['break_duration_minutes', 'Break duration (minutes)', 'number', '1'],
     ],
   },
 ];
@@ -900,6 +915,10 @@ function loadSettings() {
             ${modes.map((m) => `<option value="${esc(m)}" ${p[key] === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
           </select>
         </label>`;
+      } else if (kind === 'text') {
+        html += `<label>${esc(label)}
+          <input type="text" name="${esc(key)}" value="${esc(p[key] ?? '')}" placeholder="e.g. 22:00">
+        </label>`;
       } else {
         html += `<label>${esc(label)}
           <input type="number" step="${esc(step)}" name="${esc(key)}" value="${esc(p[key] ?? '')}">
@@ -922,7 +941,7 @@ $('settings').addEventListener('submit', async (e) => {
     for (const [key, , kind] of group.fields) {
       const input = f[key];
       if (kind === 'bool') profile[key] = input.checked;
-      else if (kind === 'mode') profile[key] = input.value;
+      else if (kind === 'mode' || kind === 'text') profile[key] = input.value.trim();
       else profile[key] = input.value === '' ? null : Number(input.value);
     }
   }
@@ -1728,11 +1747,22 @@ async function loadDiagnostics(forceProbe = false) {
     $('pythonBadges').innerHTML = verBadge + pkgHtml;
 
     $('toggleRemoteBtn').textContent = d.remote_desktop ? 'Disable remote desktop' : 'Enable remote desktop';
+    if ($('toggleAutostartBtn')) {
+      $('toggleAutostartBtn').textContent = d.windows_autostart ? 'Windows auto-start: ON' : 'Windows auto-start: OFF';
+      $('toggleAutostartBtn').dataset.enabled = d.windows_autostart ? '1' : '0';
+    }
+    if ($('toggleWatchdogBtn')) {
+      $('toggleWatchdogBtn').textContent = d.watchdog_enabled ? 'LDPlayer watchdog: ON' : 'LDPlayer watchdog: OFF';
+      $('toggleWatchdogBtn').dataset.enabled = d.watchdog_enabled ? '1' : '0';
+    }
     $('remoteStatusLine').textContent =
       `Remote desktop: ${d.remote_desktop ? 'ENABLED' : 'Disabled'} · Tailscale CLI: ${d.tailscale_installed ? 'Installed' : 'Not detected in PATH'} · Engine root: ${d.root}`;
     if ($('webhookUrl')) $('webhookUrl').value = d.webhook_url || '';
 
+    const sh = d.system_health || {};
     const rows = [
+      ['PC RAM usage', sh.ram_total_gb ? `${sh.ram_used_gb} / ${sh.ram_total_gb} GB (${sh.ram_percent}%)` : 'N/A', (sh.ram_percent || 0) < 90],
+      ['LDPlayer RAM', sh.ldplayer_procs ? `${sh.ldplayer_mb} MB (${sh.ldplayer_procs} proc)` : 'Not running', (sh.ldplayer_mb || 0) < 6000],
       ['Worker Python', d.python.ok ? 'Verified' : (d.python.error || 'Missing packages'), d.python.ok],
       ['ADB binary', d.adb.found ? d.adb.path : 'Missing', d.adb.found],
       ['Tesseract OCR', d.tesseract.found ? d.tesseract.path : 'Missing', d.tesseract.found],
@@ -1801,6 +1831,62 @@ if ($('testWebhookBtn')) {
   $('testWebhookBtn').addEventListener('click', async () => {
     await post('/api/webhook/test', {}, 'Test alert sent to your webhook!');
   });
+}
+if ($('toggleAutostartBtn')) {
+  $('toggleAutostartBtn').addEventListener('click', async () => {
+    const next = $('toggleAutostartBtn').dataset.enabled !== '1';
+    const res = await post('/api/autostart', { enabled: next }, next ? 'FarmBot 5 will start with Windows' : 'Windows auto-start disabled');
+    if (res) loadDiagnostics(false);
+  });
+}
+if ($('toggleWatchdogBtn')) {
+  $('toggleWatchdogBtn').addEventListener('click', async () => {
+    const next = $('toggleWatchdogBtn').dataset.enabled !== '1';
+    const res = await post('/api/watchdog', { enabled: next }, next ? 'LDPlayer freeze watchdog enabled' : 'LDPlayer watchdog disabled');
+    if (res) loadDiagnostics(false);
+  });
+}
+if ($('lockPcBtn')) {
+  $('lockPcBtn').addEventListener('click', async () => {
+    await post('/api/pc-action', { action: 'lock' }, 'PC screen locked');
+  });
+}
+if ($('sleepPcBtn')) {
+  $('sleepPcBtn').addEventListener('click', async () => {
+    const ok = await openModal({
+      title: 'Sleep PC',
+      message: 'Put your PC to sleep now? (Only allowed when all workers are stopped.)',
+      confirmText: 'Sleep PC',
+      danger: true,
+    });
+    if (!ok) return;
+    await post('/api/pc-action', { action: 'sleep' }, 'PC entering sleep mode...');
+  });
+}
+
+async function loadHighlights() {
+  const grid = $('highlightsGrid');
+  if (!grid || !data || !data.accounts) return;
+  const cards = [];
+  for (const a of data.accounts) {
+    try {
+      const res = await api(`/api/highlights?serial=${encodeURIComponent(a.serial)}`);
+      for (const h of (res.highlights || [])) {
+        const imgUrl = `/api/highlight-image?serial=${encodeURIComponent(a.serial)}&file=${encodeURIComponent(h.file)}`;
+        cards.push(`<a href="${imgUrl}" target="_blank" style="display:block;width:240px;background:#161024;border:1px solid #342849;border-radius:10px;overflow:hidden;text-decoration:none;color:#f7f3ff;">
+          <img src="${imgUrl}" style="width:100%;height:135px;object-fit:cover;display:block;" loading="lazy">
+          <div style="padding:8px;font-size:12px;">
+            <b>${esc(a.name)}</b> · ${compact(h.total)} total<br>
+            <span style="color:#f5c542;">${compact(h.gold)} G</span> · <span style="color:#e07be0;">${compact(h.elixir)} E</span> · ${compact(h.dark_elixir)} DE
+          </div>
+        </a>`);
+      }
+    } catch (_) {}
+  }
+  grid.innerHTML = cards.length ? cards.join('') : '<span class="small-note">No 500k+ loot raid highlights saved yet — they appear automatically after big raids!</span>';
+}
+if ($('refreshHighlightsBtn')) {
+  $('refreshHighlightsBtn').addEventListener('click', loadHighlights);
 }
 $('toggleRemoteBtn').addEventListener('click', async () => {
   const next = !(data && data.remote_desktop);

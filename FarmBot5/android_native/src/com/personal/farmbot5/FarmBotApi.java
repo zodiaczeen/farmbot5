@@ -2,15 +2,19 @@ package com.personal.farmbot5;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.BufferedReader;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.util.Locale;
 
 public class FarmBotApi {
@@ -131,7 +135,13 @@ public class FarmBotApi {
                     JSONObject stats = a.optJSONObject("stats");
                     int walls = stats != null ? stats.optInt("walls", 0) : 0;
                     String wallStr = walls > 0 ? " · " + walls + "W" : "";
-                    String formatted = name + ": " + st + resStr + wallStr;
+                    String etaStr = "";
+                    if (!a.isNull("eta_full_minutes")) {
+                        int eta = a.optInt("eta_full_minutes", -1);
+                        if (eta == 0) etaStr = " · Full";
+                        else if (eta > 0) etaStr = " · ~" + eta + "m";
+                    }
+                    String formatted = name + ": " + st + resStr + wallStr + etaStr;
                     if (i < 2) lines[i] = formatted;
                 }
             }
@@ -202,6 +212,33 @@ public class FarmBotApi {
                 while ((line = br.readLine()) != null) sb.append(line);
             }
             return new JSONObject(sb.toString());
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    public static Bitmap fetchCaptureBitmap(Context ctx, String serial, String file) {
+        if (serial == null || serial.isEmpty() || file == null || file.isEmpty()) return null;
+        String base = getCleanBaseUrl(ctx);
+        String cookie = getCookie(ctx);
+        if (base.isEmpty() || !cookie.contains("fb_session=")) return null;
+        HttpURLConnection conn = null;
+        try {
+            String q = base + "/api/capture-file?serial=" + URLEncoder.encode(serial, "UTF-8")
+                + "&file=" + URLEncoder.encode(file, "UTF-8");
+            conn = (HttpURLConnection) new URL(q).openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(6000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Cookie", cookie);
+            if (conn.getResponseCode() != 200) return null;
+            BitmapFactory.Options opts = new BitmapFactory.Options();
+            opts.inSampleSize = 2;
+            try (InputStream is = conn.getInputStream()) {
+                return BitmapFactory.decodeStream(is, null, opts);
+            }
         } catch (Exception ignored) {
             return null;
         } finally {

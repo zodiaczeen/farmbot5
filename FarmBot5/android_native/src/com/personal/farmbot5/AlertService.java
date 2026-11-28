@@ -255,7 +255,9 @@ public class AlertService extends Service {
                     if (id > maxSeen) maxSeen = id;
                     String title = item.optString("title", "FarmBot 5 Alert");
                     String msg = item.optString("message", "");
-                    postAlertNotification(id, title, msg);
+                    String serial = item.optString("serial", "");
+                    String capture = item.optString("capture", "");
+                    postAlertNotification(id, title, msg, serial, capture);
                 }
             }
             if (maxSeen > lastId) {
@@ -266,7 +268,7 @@ public class AlertService extends Service {
         }
     }
 
-    private void postAlertNotification(int alertId, String title, String message) {
+    private void postAlertNotification(int alertId, String title, String message, String serial, String capture) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
 
@@ -277,15 +279,26 @@ public class AlertService extends Service {
             : PendingIntent.FLAG_UPDATE_CURRENT;
         PendingIntent pi = PendingIntent.getActivity(this, 2000 + (alertId % 500), openIntent, piFlags);
 
+        android.graphics.Bitmap bmp = (capture != null && !capture.isEmpty())
+            ? FarmBotApi.fetchCaptureBitmap(this, serial, capture)
+            : null;
+
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
             ? new Notification.Builder(this, CHANNEL_ALERTS)
             : new Notification.Builder(this);
         b.setSmallIcon(R.drawable.ic_tile)
             .setContentTitle(title)
             .setContentText(message)
-            .setStyle(new Notification.BigTextStyle().bigText(message))
             .setAutoCancel(true)
             .setContentIntent(pi);
+        if (bmp != null) {
+            b.setLargeIcon(bmp)
+                .setStyle(new Notification.BigPictureStyle()
+                    .bigPicture(bmp)
+                    .setSummaryText(message));
+        } else {
+            b.setStyle(new Notification.BigTextStyle().bigText(message));
+        }
         if (Build.VERSION.SDK_INT < 26) {
             b.setDefaults(Notification.DEFAULT_ALL);
             b.setPriority(Notification.PRIORITY_HIGH);

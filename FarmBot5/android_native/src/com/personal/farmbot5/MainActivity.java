@@ -52,7 +52,7 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 530;
+    private static final int APP_VERSION_CODE = 540;
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
     private static final int PANEL_BG = Color.parseColor("#1A1526");
@@ -222,7 +222,7 @@ public class MainActivity extends Activity {
         topBar.setPadding(dp(12), dp(8), dp(12), dp(8));
 
         TextView brand = new TextView(this);
-        brand.setText("FarmBot 5.3");
+        brand.setText("FarmBot 5.4");
         brand.setTextColor(TEXT_WHITE);
         brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         brand.setTypeface(Typeface.DEFAULT_BOLD);

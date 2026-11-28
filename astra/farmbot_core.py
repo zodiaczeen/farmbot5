@@ -32,6 +32,8 @@ def default_profile(config, limits, serial):
                 minimum_loot=config.get('minimum_combined_loot', 1000000), battle_seconds=60,
                 storage_interval=config.get('storage_check_interval', 5), max_searches=config.get('max_searches',30),
                 cycles=0, wall_count=3, mode='run', recovery=True, wall_enabled=True, standby_full=False,
+                early_end_battle=False, minimum_dark_elixir=None, auto_collect=False,
+                quiet_start='', quiet_end='', break_every_minutes=0, break_duration_minutes=15,
                 troop_points=[point], hero_point=point[:], siege_point=point[:],
                 improved_heroes=True, hero_confidence=.89, hero_abilities=True,
                 hero_refs=[], spells=[])
@@ -66,8 +68,23 @@ def validate_profile(p):
         p[key]=checked_int(p[key],lo,hi,key,nullable)
     if p['mode'] not in MODES: raise ValueError('Unknown mode')
     p.setdefault('standby_full', False)
-    for key in ('recovery','wall_enabled','improved_heroes','hero_abilities','standby_full'):
+    p.setdefault('early_end_battle', False)
+    p.setdefault('auto_collect', False)
+    p.setdefault('minimum_dark_elixir', None)
+    p.setdefault('quiet_start', '')
+    p.setdefault('quiet_end', '')
+    p.setdefault('break_every_minutes', 0)
+    p.setdefault('break_duration_minutes', 15)
+    for key in ('recovery','wall_enabled','improved_heroes','hero_abilities','standby_full','early_end_battle','auto_collect'):
         if type(p[key]) is not bool: raise ValueError('Invalid option: '+key)
+    p['minimum_dark_elixir'] = checked_int(p['minimum_dark_elixir'], 1, 10**6, 'minimum_dark_elixir', nullable=True)
+    p['break_every_minutes'] = checked_int(p['break_every_minutes'], 0, 720, 'break_every_minutes')
+    p['break_duration_minutes'] = checked_int(p['break_duration_minutes'], 1, 180, 'break_duration_minutes')
+    for qk in ('quiet_start', 'quiet_end'):
+        qv = str(p.get(qk, '') or '').strip()
+        if qv and not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', qv):
+            raise ValueError(qk + ': use 24-hour HH:MM format (e.g. 22:00) or leave blank')
+        p[qk] = qv
     if not .85 <= float(p['hero_confidence']) <= .98: raise ValueError('Hero confidence must be 0.85–0.98')
     p['hero_confidence']=float(p['hero_confidence'])
     if not 1<=len(p['troop_points'])<=12: raise ValueError('Choose 1–12 troop points')

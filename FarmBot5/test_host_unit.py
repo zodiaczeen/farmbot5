@@ -313,6 +313,44 @@ class HostStep2Tests(unittest.TestCase):
         cmd = mock_popen.call_args.args[0]
         self.assertEqual(cmd[:3], [str(fake_ld), 'launch', '--index'])
 
+    def test_v54_eta_health_watchdog_highlights_and_quiet_window(self):
+        import datetime as _dt
+        astra_dir = str(Path(__file__).resolve().parent.parent / 'astra')
+        if astra_dir not in sys.path:
+            sys.path.insert(0, astra_dir)
+        from astra_bot import in_quiet_window
+        from farmbot_core import default_profile, validate_profile
+
+        # Quiet window handles daytime and overnight ranges
+        self.assertTrue(in_quiet_window('22:00', '06:00', _dt.datetime(2026, 1, 1, 23, 30)))
+        self.assertTrue(in_quiet_window('22:00', '06:00', _dt.datetime(2026, 1, 1, 5, 59)))
+        self.assertFalse(in_quiet_window('22:00', '06:00', _dt.datetime(2026, 1, 1, 12, 0)))
+
+        # New profile fields validate and remain backward compatible
+        p = default_profile(self.ctrl.cfg, self.ctrl.limits, self.s0)
+        p.update(early_end_battle=True, auto_collect=True, minimum_dark_elixir=8000, quiet_start='23:00', quiet_end='06:00', break_every_minutes=120, break_duration_minutes=15)
+        vp = validate_profile(p)
+        self.assertTrue(vp['early_end_battle'])
+        self.assertEqual(vp['minimum_dark_elixir'], 8000)
+
+        # ETA to full calculation
+        eta = self.ctrl._estimate_eta_full_minutes(
+            {'gold': 20_000_000, 'elixir': 25_000_000, 'gold_capacity': 30_000_000, 'elixir_capacity': 30_000_000},
+            {'runtime_seconds': 3600, 'loot_gold': 10_000_000, 'bonus_gold': 0, 'loot_elixir': 10_000_000, 'bonus_elixir': 0},
+        )
+        self.assertEqual(eta, 60)
+
+        # System health & watchdog toggle & highlights endpoint
+        st, body, _ = dispatch(self.ctrl, 'GET', '/api/system-health', headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertIn('ram_percent', json.loads(body))
+        st, body, _ = dispatch(self.ctrl, 'POST', '/api/watchdog', {'enabled': True}, headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(json.loads(body)['watchdog_enabled'])
+        st, body, _ = dispatch(self.ctrl, 'GET', f'/api/highlights?serial={self.s0}', headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(json.loads(body)['highlights'], [])
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)
