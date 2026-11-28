@@ -130,13 +130,14 @@ class Bot:
         data = self.device.png()
         image = self.vision.frame(data)
         # GUI247 error-only captures
-        from capture_policy import keep_capture
+        from capture_policy import keep_capture, prune_capture_dir
         if keep_capture(label):
             filename = '{}_{}.png'.format(datetime.now().strftime('%Y%m%d_%H%M%S_%f'), label)
             path = self.capture_dir / filename
             try:
                 path.write_bytes(data)
                 self.log.info('CAPTURE %s', path)
+                prune_capture_dir(self.capture_dir)
             except OSError as exc:
                 self.log.warning('Error capture not saved: %s', exc)
         return image

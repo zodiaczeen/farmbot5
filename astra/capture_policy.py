@@ -15,6 +15,36 @@ def keep_capture(label):
     return label in ERROR_LABELS or bool(re.search(r'(?:^|_)(?:error|failed|failure|timeout|unverified|retry)(?:_|$)', label))
 
 
+MAX_CAPTURES_PER_DEVICE = 30
+
+
+def prune_capture_dir(directory, max_files=MAX_CAPTURES_PER_DEVICE):
+    """Keep only the newest `max_files` generated PNG captures in `directory`."""
+    directory = Path(directory)
+    if not directory.is_dir() or directory.is_symlink() or max_files <= 0:
+        return 0
+    matched = []
+    for path in directory.iterdir():
+        if path.is_symlink() or not path.is_file():
+            continue
+        if STANDARD.fullmatch(path.name) or LEGACY.fullmatch(path.name):
+            try:
+                matched.append((path.stat().st_mtime, path))
+            except OSError:
+                continue
+    if len(matched) <= max_files:
+        return 0
+    matched.sort(key=lambda item: item[0], reverse=True)
+    removed = 0
+    for _, old_path in matched[max_files:]:
+        try:
+            old_path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def save_error_frame(bot, frame, label):
     """Best effort; missing disk space must not block game navigation."""
     try:
@@ -22,6 +52,7 @@ def save_error_frame(bot, frame, label):
         path = bot.capture_dir / (datetime.now().strftime('%Y%m%d_%H%M%S_%f') + '_' + label + '.png')
         if cv2.imwrite(str(path), frame):
             bot.log.info('CAPTURE %s', path)
+            prune_capture_dir(bot.capture_dir)
         else:
             bot.log.warning('Error capture not saved: %s', path)
     except Exception as exc:
