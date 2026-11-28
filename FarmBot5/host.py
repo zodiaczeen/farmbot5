@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 540
-APK_VERSION_NAME = '5.4.0'
+APK_VERSION_CODE = 541
+APK_VERSION_NAME = '5.4.1'
 
 
 def _fc():

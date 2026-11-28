@@ -52,7 +52,7 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 540;
+    private static final int APP_VERSION_CODE = 541;
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
     private static final int PANEL_BG = Color.parseColor("#1A1526");

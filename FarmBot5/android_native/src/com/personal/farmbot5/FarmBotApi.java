@@ -15,6 +15,8 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLEncoder;
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 
 public class FarmBotApi {
@@ -26,8 +28,10 @@ public class FarmBotApi {
     public static final String KEY_SUMMARY_LINE1 = "summary_line1";
     public static final String KEY_SUMMARY_LINE2 = "summary_line2";
     public static final String KEY_SUMMARY_STATUS = "summary_status";
+    public static final String KEY_SUMMARY_UPDATED = "summary_updated";
     public static final String KEY_ANY_RUNNING = "summary_any_running";
     public static final String KEY_ALL_PAUSED = "summary_all_paused";
+    public static final String KEY_WIDGET_ACCOUNTS = "widget_accounts_json";
 
     public static class StatusSnapshot {
         public boolean online;
@@ -38,6 +42,8 @@ public class FarmBotApi {
         public String badge;
         public String line1;
         public String line2;
+        public String updatedTime;
+        public String widgetAccountsJson;
     }
 
     public static String getCleanBaseUrl(Context ctx) {
@@ -60,9 +66,34 @@ public class FarmBotApi {
             return String.format(Locale.US, "%.1fM", n / 1_000_000.0);
         }
         if (n >= 1_000L) {
-            return String.format(Locale.US, "%.0fK", n / 1_000.0);
+            return String.format(Locale.US, "%.1fK", n / 1_000.0);
         }
         return String.valueOf(n);
+    }
+
+    private static String prettyState(String raw, boolean isRun, boolean isPaused, boolean isPending) {
+        if (isPending) return "Verify";
+        if (isPaused) return "Paused";
+        if (raw == null || raw.isEmpty()) return isRun ? "Running" : "Idle";
+        String s = raw.toLowerCase(Locale.US);
+        if (s.equals("before_battle") || s.equals("deploy") || s.equals("search") || s.equals("battle_wait") || s.equals("return_home")) return "Farming";
+        if (s.equals("standby_waiting_builder")) return "Standby";
+        if (s.equals("waiting_attack_cooldown")) return "Cooldown";
+        if (s.equals("stopped_full_no_builder")) return "Full";
+        if (s.equals("quiet_hours_wait")) return "Quiet";
+        if (s.equals("human_break_wait")) return "Break";
+        if (s.contains("error") || s.contains("other_device")) return "Error";
+        if (s.equals("home") || s.equals("starting") || s.equals("cycle_complete")) return isRun ? "Active" : "Idle";
+        if (s.contains("wall")) return "Walls";
+        String clean = raw.replace('_', ' ');
+        return clean.length() > 12 ? clean.substring(0, 12) : clean;
+    }
+
+    private static String stateKind(String label, boolean isRun, boolean isPaused, boolean isPending, boolean hasErr) {
+        if (isPending || hasErr || "Error".equals(label) || "Full".equals(label)) return "red";
+        if (isPaused || "Standby".equals(label) || "Cooldown".equals(label) || "Quiet".equals(label) || "Break".equals(label)) return "amber";
+        if (isRun) return "green";
+        return "muted";
     }
 
     public static StatusSnapshot fetchStatus(Context ctx) {
@@ -71,6 +102,8 @@ public class FarmBotApi {
         snap.badge = "Offline";
         snap.line1 = "PC unreachable · Check Tailscale VPN";
         snap.line2 = "";
+        snap.updatedTime = new SimpleDateFormat("HH:mm", Locale.US).format(new Date());
+        snap.widgetAccountsJson = "[]";
 
         String base = getCleanBaseUrl(ctx);
         String cookie = getCookie(ctx);
@@ -105,46 +138,93 @@ public class FarmBotApi {
             int running = 0;
             int paused = 0;
             String[] lines = new String[]{"No accounts", ""};
+            JSONArray widgetArr = new JSONArray();
+
             if (accounts != null) {
                 for (int i = 0; i < accounts.length(); i++) {
                     JSONObject a = accounts.optJSONObject(i);
                     if (a == null) continue;
                     boolean isRun = a.optBoolean("running", false);
                     boolean isPaused = a.optBoolean("paused", false) || a.optBoolean("pause_requested", false);
+                    boolean isPending = a.optBoolean("pending", false);
                     if (isRun) running++;
                     if (isPaused) paused++;
 
                     String name = a.optString("name", a.optString("serial", "Acct"));
-                    if (name.length() > 14) name = name.substring(0, 14);
                     JSONObject stObj = a.optJSONObject("state");
-                    String st = stObj != null ? stObj.optString("state", isRun ? "running" : "idle") : "idle";
-                    if (isPaused) st = "paused";
-                    else if ("standby_waiting_builder".equals(st)) st = "standby";
-                    else if ("waiting_attack_cooldown".equals(st)) st = "cooldown";
-                    else if ("stopped_full_no_builder".equals(st)) st = "full";
-                    else if ("before_battle".equals(st) || "deploy".equals(st) || "search".equals(st)) st = "farming";
+                    String rawSt = stObj != null ? stObj.optString("state", isRun ? "running" : "idle") : "idle";
+                    boolean hasErr = !a.optString("error", "").isEmpty() || (stObj != null && !stObj.optString("error", "").isEmpty());
+                    String stLabel = prettyState(rawSt, isRun, isPaused, isPending);
+                    String stKind = stateKind(stLabel, isRun, isPaused, isPending, hasErr);
 
                     JSONObject storage = stObj != null ? stObj.optJSONObject("storage") : null;
-                    String resStr = "";
+                    JSONObject curStats = a.optJSONObject("current");
+                    if (curStats == null) curStats = a.optJSONObject("stats");
+
+                    String goldText = "G —";
+                    String elixirText = "E —";
+                    String darkText = "DE —";
+                    int goldPct = 0;
+                    int elixirPct = 0;
+                    StringBuilder meta = new StringBuilder();
+
                     if (storage != null && (storage.has("gold") || storage.has("elixir"))) {
                         long g = storage.optLong("gold", 0);
+                        long gc = storage.optLong("gold_capacity", 0);
                         long e = storage.optLong("elixir", 0);
+                        long ec = storage.optLong("elixir_capacity", 0);
                         int b = storage.optInt("free_builders", -1);
-                        resStr = " · " + formatCompact(g) + "G/" + formatCompact(e) + "E" + (b >= 0 ? " · " + b + "B" : "");
+                        goldText = "G " + formatCompact(g);
+                        elixirText = "E " + formatCompact(e);
+                        if (gc > 0) goldPct = (int) Math.min(100, Math.max(0, Math.round(g * 100.0 / gc)));
+                        if (ec > 0) elixirPct = (int) Math.min(100, Math.max(0, Math.round(e * 100.0 / ec)));
+                        if (b >= 0) meta.append(b).append("B");
                     }
-                    JSONObject stats = a.optJSONObject("stats");
-                    int walls = stats != null ? stats.optInt("walls", 0) : 0;
-                    String wallStr = walls > 0 ? " · " + walls + "W" : "";
+
+                    if (storage != null && storage.has("dark_elixir")) {
+                        darkText = "DE " + formatCompact(storage.optLong("dark_elixir", 0));
+                    } else if (curStats != null) {
+                        long deLoot = curStats.optLong("loot_dark_elixir", 0) + curStats.optLong("bonus_dark_elixir", 0);
+                        darkText = deLoot > 0 ? ("DE +" + formatCompact(deLoot)) : "DE 0";
+                    }
+
+                    int walls = curStats != null ? curStats.optInt("walls", 0) : 0;
+                    if (walls > 0) {
+                        if (meta.length() > 0) meta.append(" · ");
+                        meta.append(walls).append("W");
+                    }
+
                     String etaStr = "";
                     if (!a.isNull("eta_full_minutes")) {
                         int eta = a.optInt("eta_full_minutes", -1);
-                        if (eta == 0) etaStr = " · Full";
-                        else if (eta > 0) etaStr = " · ~" + eta + "m";
+                        if (eta == 0) etaStr = "Full";
+                        else if (eta > 0) etaStr = "~" + eta + "m";
                     }
-                    String formatted = name + ": " + st + resStr + wallStr + etaStr;
-                    if (i < 2) lines[i] = formatted;
+                    if (!etaStr.isEmpty()) {
+                        if (meta.length() > 0) meta.append(" · ");
+                        meta.append(etaStr);
+                    }
+
+                    if (i < 2) {
+                        String shortName = name.length() > 14 ? name.substring(0, 14) : name;
+                        lines[i] = shortName + ": " + stLabel + " · " + goldText + " / " + elixirText + " / " + darkText
+                            + (meta.length() > 0 ? " · " + meta : "");
+
+                        JSONObject wc = new JSONObject();
+                        wc.put("name", name);
+                        wc.put("state", stLabel);
+                        wc.put("kind", stKind);
+                        wc.put("gold", goldText);
+                        wc.put("elixir", elixirText);
+                        wc.put("dark", darkText);
+                        wc.put("gold_pct", goldPct);
+                        wc.put("elixir_pct", elixirPct);
+                        wc.put("meta", meta.toString());
+                        widgetArr.put(wc);
+                    }
                 }
             }
+
             snap.runningCount = running;
             snap.pausedCount = paused;
             snap.anyRunning = running > 0;
@@ -154,6 +234,7 @@ public class FarmBotApi {
             else snap.badge = running + " Active";
             snap.line1 = lines[0];
             snap.line2 = lines[1];
+            snap.widgetAccountsJson = widgetArr.toString();
             saveSnapshot(ctx, snap);
             return snap;
         } catch (Exception ignored) {
@@ -247,13 +328,16 @@ public class FarmBotApi {
     }
 
     private static void saveSnapshot(Context ctx, StatusSnapshot snap) {
-        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_SUMMARY_STATUS, snap.badge)
-            .putString(KEY_SUMMARY_LINE1, snap.line1)
-            .putString(KEY_SUMMARY_LINE2, snap.line2)
-            .putBoolean(KEY_ANY_RUNNING, snap.anyRunning)
-            .putBoolean(KEY_ALL_PAUSED, snap.allPaused)
-            .apply();
+        SharedPreferences.Editor ed = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit();
+        ed.putString(KEY_SUMMARY_STATUS, snap.badge);
+        ed.putString(KEY_SUMMARY_LINE1, snap.line1);
+        ed.putString(KEY_SUMMARY_LINE2, snap.line2);
+        ed.putString(KEY_SUMMARY_UPDATED, snap.updatedTime);
+        ed.putBoolean(KEY_ANY_RUNNING, snap.anyRunning);
+        ed.putBoolean(KEY_ALL_PAUSED, snap.allPaused);
+        if (snap.online && snap.widgetAccountsJson != null && !snap.widgetAccountsJson.equals("[]")) {
+            ed.putString(KEY_WIDGET_ACCOUNTS, snap.widgetAccountsJson);
+        }
+        ed.apply();
     }
 }
