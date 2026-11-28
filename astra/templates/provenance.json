@@ -1,0 +1,173 @@
+{
+  "builder_list_header": {
+    "source": "captures/emulator-5556_builder_list_20261125_215317_923080.png",
+    "box": [
+      1535,
+      15,
+      1790,
+      55
+    ]
+  },
+  "home_battle": {
+    "source": "captures/emulator-5554_village_20261125_165428_666884.png",
+    "box": [
+      42,
+      1011,
+      205,
+      1050
+    ]
+  },
+  "home_build": {
+    "source": "captures/emulator-5554_village_20261125_165428_666884.png",
+    "box": [
+      1740,
+      1009,
+      1859,
+      1049
+    ]
+  },
+  "builder_regular": {
+    "source": "captures/emulator-5556_village_20261125_165430_029707.png",
+    "box": [
+      1727,
+      779,
+      1765,
+      816
+    ]
+  },
+  "builder_goblin": {
+    "source": "captures/emulator-5554_village_20261125_165428_666884.png",
+    "box": [
+      1719,
+      778,
+      1772,
+      816
+    ]
+  },
+  "wall_level15": {
+    "source": "captures/emulator-5554_village_20261125_165428_666884.png",
+    "box": [
+      632,
+      746,
+      662,
+      775
+    ]
+  },
+  "wall_level19": {
+    "source": "captures/emulator-5556_village_20261125_165430_029707.png",
+    "box": [
+      487,
+      642,
+      518,
+      671
+    ]
+  },
+  "wall_label": {
+    "source": "captures/emulator-5556_wall_selected_20261125_165603_473786.png",
+    "box": [
+      778,
+      698,
+      890,
+      737
+    ]
+  },
+  "wall_gold_currency": {
+    "source": "captures/emulator-5556_wall_selected_20261125_165603_473786.png",
+    "box": [
+      1230,
+      761,
+      1258,
+      791
+    ]
+  },
+  "wall_elixir_currency": {
+    "source": "captures/emulator-5556_wall_selected_20261125_165603_473786.png",
+    "box": [
+      1441,
+      761,
+      1468,
+      791
+    ]
+  },
+  "wall_upgrade_label": {
+    "source": "captures/emulator-5556_wall_selected_20261125_165603_473786.png",
+    "box": [
+      1093,
+      876,
+      1249,
+      913
+    ]
+  },
+  "wall_confirm_header": {
+    "source": "captures/emulator-5556_wall_gold_preview_20261125_165627_277452.png",
+    "box": [
+      629,
+      52,
+      1047,
+      101
+    ]
+  },
+  "wall_confirm_gold": {
+    "source": "captures/emulator-5556_wall_gold_preview_20261125_165627_277452.png",
+    "box": [
+      1434,
+      934,
+      1487,
+      990
+    ]
+  },
+  "wall_confirm_elixir": {
+    "source": "captures/emulator-5556_wall_elixir_preview_20261125_165659_713069.png",
+    "box": [
+      1434,
+      934,
+      1487,
+      990
+    ]
+  },
+  "wall_confirm_label": {
+    "source": "captures/emulator-5556_wall_gold_preview_20261125_165627_277452.png",
+    "box": [
+      1277,
+      884,
+      1414,
+      916
+    ]
+  },
+  "wall_time_none": {
+    "source": "captures/emulator-5556_wall_gold_preview_20261125_165627_277452.png",
+    "box": [
+      1565,
+      946,
+      1677,
+      984
+    ]
+  },
+  "wall_close": {
+    "source": "captures/emulator-5556_wall_gold_preview_20261125_165627_277452.png",
+    "box": [
+      1659,
+      46,
+      1735,
+      118
+    ]
+  },
+  "find_match_current": {
+    "source": "captures/emulator-5554_battle_menu_settled_20261125_165752_317950.png",
+    "box": [
+      157,
+      751,
+      433,
+      796
+    ]
+  },
+  "capacity_max": {
+    "source": "captures/emulator-5554_gold_capacity_20261125_165452_939386.png",
+    "box": [
+      1365,
+      98,
+      1430,
+      129
+    ]
+  }
+}

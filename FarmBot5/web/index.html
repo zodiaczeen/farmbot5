@@ -1,0 +1,405 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>FarmBot 5 · Control Center</title>
+  <link rel="stylesheet" href="/style.css?v=54">
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="logo">F</span>
+      <div>
+        <strong>FarmBot <em>5.2</em></strong>
+        <small>CONTROL CENTER</small>
+      </div>
+    </div>
+    <div class="header-right">
+      <span id="sleepBadge" class="tag" hidden>PC Awake</span>
+      <span id="connection" class="tag"><span class="dot"></span>Connecting</span>
+    </div>
+  </header>
+
+  <main>
+    <section id="pair" hidden>
+      <div class="panel pair-panel">
+        <h1>Connect to your PC</h1>
+        <p>Enter the private pairing key shown by FarmBot 5 on Windows (stored in <code>astra/farmbot5_host.json</code>).</p>
+        <form id="pairForm" class="stack">
+          <input id="token" type="password" placeholder="Pairing key" autocomplete="off" required>
+          <button type="submit" id="pairBtn">Connect</button>
+        </form>
+      </div>
+    </section>
+
+    <div id="app" hidden>
+      <nav id="nav" aria-label="Primary">
+        <button data-page="overview" class="active">Overview</button>
+        <button data-page="desktop">Live Console</button>
+        <button data-page="previews">All 4 Live</button>
+        <button data-page="accounts">Accounts</button>
+        <button data-page="strategy">Strategy</button>
+        <button data-page="analytics">Analytics</button>
+        <button data-page="logs">Logs</button>
+        <button data-page="diagnostics">Diagnostics</button>
+      </nav>
+
+      <!-- OVERVIEW -->
+      <section id="overview" class="page">
+        <div class="heading">
+          <div>
+            <small>LIVE OPERATIONS</small>
+            <h1>Overview</h1>
+          </div>
+          <div class="actions">
+            <button data-act="start" data-serial="all">Start both</button>
+            <button class="secondary" data-act="pause" data-serial="all">Pause all</button>
+            <button class="secondary" data-act="stop" data-serial="all">Stop all</button>
+            <button id="overviewReset" class="accent-outline">Reset session</button>
+          </div>
+        </div>
+        <div id="summary" class="metrics"></div>
+        <div id="cards" class="accounts"></div>
+        <div id="ldplayerPanel" class="panel ldplayer-panel" hidden>
+          <div class="heading">
+            <div>
+              <small>EMULATOR POWER CONTROL</small>
+              <h2>LDPlayer Instances</h2>
+            </div>
+            <button id="refreshLdplayer" class="secondary small-btn" type="button">Refresh LDPlayer</button>
+          </div>
+          <div id="ldplayerList" class="ldplayer-grid"></div>
+        </div>
+        <p class="footnote">Balances reflect the last verified reads. Pause waits for a safe battle boundary. Reset archives the current period non-destructively while keeping lifetime statistics intact.</p>
+      </section>
+
+      <!-- ALL 4 LIVE QUAD VIEW -->
+      <section id="previews" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>REAL-TIME WEBSOCKET QUAD VIEW</small>
+            <h1>All 4 Screens Live</h1>
+          </div>
+          <div class="actions">
+            <label class="inline-label">Quality
+              <select id="previewQuality">
+                <option value="360" selected>360p 30 FPS (Quad Fast)</option>
+                <option value="720">720p HD</option>
+                <option value="1080">1080p Full HD</option>
+              </select>
+            </label>
+            <button id="previewStreamToggle" type="button">Pause all 4</button>
+          </div>
+        </div>
+        <p>Live real-time WebSocket feeds for <strong>Monitor 1, Monitor 2, LDPlayer 1, and LDPlayer 2</strong>. Tap any screen to open full-screen 1080p touchscreen control.</p>
+        <div id="previewGrid" class="accounts"></div>
+      </section>
+
+      <!-- ACCOUNT SETTINGS -->
+      <section id="accounts" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>PROFILE CONFIGURATION</small>
+            <h1>Account settings</h1>
+          </div>
+          <div class="actions">
+            <button id="copyProfileBtn" class="secondary" type="button">Copy profile to other account</button>
+          </div>
+        </div>
+        <p>Stop the selected worker before saving changes. Settings take effect at the next launch while regular-builder and no-gem guards stay enforced.</p>
+        <div class="toolbar">
+          <label class="inline-label">Account
+            <select id="accountSelect"></select>
+          </label>
+          <span id="accountRunningBadge" class="warn-pill" hidden>Worker running — stop it before editing</span>
+        </div>
+        <form id="settings" class="panel formgrid"></form>
+      </section>
+
+      <!-- STRATEGY & CALIBRATION -->
+      <section id="strategy" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>DEPLOYMENT &amp; HERO CALIBRATION</small>
+            <h1>Deployment strategy</h1>
+          </div>
+          <div class="actions">
+            <button id="saveStrategy" type="button">Save strategy</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <label class="inline-label">Account
+            <select id="strategySelect"></select>
+          </label>
+          <button id="bgSchematic" class="secondary" type="button">Empty battlefield</button>
+          <button id="bgCapture" class="secondary" type="button">Capture live emulator</button>
+          <label class="button secondary file-btn">
+            Open 1920&times;1080 PNG
+            <input id="bgUpload" type="file" accept="image/png,image/jpeg" hidden>
+          </label>
+        </div>
+
+        <div class="strategy-layout">
+          <div class="panel strategy-main">
+            <div class="actions mode-bar">
+              <button data-mode="troop" class="secondary active-mode" type="button">Troop points</button>
+              <button data-mode="hero" class="secondary" type="button">Hero point</button>
+              <button data-mode="siege" class="secondary" type="button">Siege point</button>
+              <button data-mode="spell" class="secondary" type="button">Spell target</button>
+              <button data-mode="crop-hero" class="accent-outline" type="button">Crop hero face</button>
+              <button data-mode="crop-spell" class="accent-outline" type="button">Crop spell icon</button>
+              <button id="clearPoints" class="secondary" type="button">Reset troop points</button>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="board" width="960" height="540"></canvas>
+            </div>
+            <p id="strategyHint" class="hint-line">Click to place a point or drag an existing marker. Capture a live battle frame to crop hero faces or spell bottles in the bottom toolbar.</p>
+          </div>
+
+          <aside class="panel strategy-side">
+            <h2>Deployment plan</h2>
+            <p class="small-note">Select a spell to reposition its target on the battlefield, or remove individual items.</p>
+            <div id="planList" class="plan-list"></div>
+            <details class="json-drawer">
+              <summary>Advanced: Edit spell rules JSON</summary>
+              <textarea id="spells" rows="6" spellcheck="false"></textarea>
+              <button id="applySpellJson" class="secondary small-btn" type="button">Apply JSON</button>
+            </details>
+          </aside>
+        </div>
+      </section>
+
+      <!-- ANALYTICS -->
+      <section id="analytics" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>VERIFIED LEDGER</small>
+            <h1>Analytics</h1>
+          </div>
+          <div class="actions">
+            <select id="scope"></select>
+            <button id="reset" class="accent-outline" type="button">Reset period</button>
+            <a id="exportCsvLink" class="button secondary" href="/api/export" download="farmbot-events.csv">Export CSV</a>
+          </div>
+        </div>
+        <p id="periodNotice" class="period-notice"></p>
+        <div class="panel chart-panel">
+          <div class="heading">
+            <h2>Hourly verified loot &middot; selected period</h2>
+            <div class="legend">
+              <span><i class="swatch gold-bg"></i>Gold</span>
+              <span><i class="swatch elixir-bg"></i>Elixir</span>
+            </div>
+          </div>
+          <canvas id="lootChart" width="1100" height="220"></canvas>
+        </div>
+        <div id="stats" class="analytics-grid"></div>
+      </section>
+
+      <!-- OSLINK LIVE CONSOLE (BOTH MONITORS + BOTH LDPLAYER INSTANCES) -->
+      <section id="desktop" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>OSLINK MODE · WEBSOCKET 1080P LIVE TOUCH CONTROL</small>
+            <h1>Live Console</h1>
+          </div>
+          <div class="actions">
+            <label class="inline-label">Quality
+              <select id="desktopQuality">
+                <option value="1080" selected>1080p Full HD</option>
+                <option value="720">720p Fast</option>
+              </select>
+            </label>
+            <label class="inline-label">Target FPS
+              <select id="desktopMode">
+                <option value="60" selected>60 FPS (Ultra H.264)</option>
+                <option value="30">30 FPS (H.264)</option>
+                <option value="20">20 FPS</option>
+              </select>
+            </label>
+            <button id="desktopFullscreen" class="accent-outline" type="button">Full screen</button>
+          </div>
+        </div>
+        <div id="screenSwitcher" class="actions screen-switcher"></div>
+        <div id="humanHoldBanner" class="alert-box warn" hidden>
+          <span id="humanHoldText">Human interaction active — bot paused automatically</span>
+          <button id="releaseHumanBtn" class="small-btn" type="button">Resume Bot Now</button>
+        </div>
+        <div class="panel">
+          <div id="desktopStage" class="desktop-stage">
+            <video id="desktopVideo" class="desktop-video" autoplay muted playsinline hidden></video>
+            <canvas id="desktopCanvas" width="1920" height="1080" hidden></canvas>
+            <img id="desktopImage" alt="Fallback" hidden>
+            <div id="desktopPlaceholder" class="empty-stage">Select any Monitor or LDPlayer above to start live 60 FPS WebRTC video.</div>
+            <div id="touchRipple" class="touch-ripple" hidden></div>
+            <button id="fsMenuToggle" class="fs-menu-pill" type="button" hidden>&#9776;</button>
+            <div id="fsBar" class="fs-overlay" hidden>
+              <div id="fsSwitchBtns" class="fs-switch-group"></div>
+              <button id="fsScaleBtn" class="secondary small-btn" type="button">Fit</button>
+              <button id="fsZoomOut" class="secondary small-btn" type="button">&minus;</button>
+              <button id="fsZoomReset" class="secondary small-btn" type="button">1&times;</button>
+              <button id="fsZoomIn" class="secondary small-btn" type="button">+</button>
+              <button id="fsResumeBotBtn" class="small-btn" type="button" hidden>Resume Bot</button>
+              <button id="fsInputToggle" class="secondary small-btn" type="button">Touch: ON</button>
+              <button id="fsKbToggle" class="secondary small-btn" type="button">KB</button>
+              <button id="fsBackBtn" class="secondary small-btn" type="button">Back</button>
+              <button id="fsHideBarBtn" class="secondary small-btn" type="button">Hide</button>
+              <button id="fsExitBtn" class="accent-outline small-btn" type="button">Exit</button>
+            </div>
+            <div id="fsKbBar" class="fs-kb-bar" hidden>
+              <input id="fsKbInput" placeholder="Type text & press Send...">
+              <button id="fsKbSend" class="small-btn" type="button">Send</button>
+              <button id="fsKbEnter" class="secondary small-btn" type="button">Enter</button>
+              <button id="fsKbClose" class="secondary small-btn" type="button">&times;</button>
+            </div>
+          </div>
+          <div class="actions">
+            <button id="desktopToggle" type="button">Stop live feed</button>
+            <button id="inputToggle" class="secondary" type="button">Touch control: ON</button>
+            <button id="zoomOutBtn" class="secondary small-btn" type="button">Zoom &minus;</button>
+            <button id="zoomResetBtn" class="secondary small-btn" type="button">1.0&times;</button>
+            <button id="zoomInBtn" class="secondary small-btn" type="button">Zoom +</button>
+            <label class="inline-label">Touch mode
+              <select id="clickMode">
+                <option value="left">Tap / Drag (Long-press = Right)</option>
+                <option value="double">Double tap</option>
+                <option value="right">Right click</option>
+              </select>
+            </label>
+            <button data-scroll="4" class="secondary" type="button">Scroll up</button>
+            <button data-scroll="-4" class="secondary" type="button">Scroll down</button>
+            <span id="liveFpsBadge" class="tag">Idle</span>
+          </div>
+          <div class="actions">
+            <input id="typeText" placeholder="ASCII text to type on active screen">
+            <button id="sendText" class="secondary" type="button">Type</button>
+            <button data-key="enter" class="secondary" type="button">Enter</button>
+            <button data-key="backspace" class="secondary" type="button">Backspace</button>
+            <button data-key="back" class="secondary" type="button">Android Back</button>
+            <button data-key="home" class="secondary" type="button">Android Home</button>
+            <button data-key="esc" class="secondary" type="button">Esc</button>
+            <button data-key="win" class="secondary" type="button">Win</button>
+            <button data-key="f5" class="secondary" type="button">F5</button>
+          </div>
+          <div class="actions">
+            <button data-hot="ctrl,s" class="secondary" type="button">Ctrl+S</button>
+            <button data-hot="ctrl,c" class="secondary" type="button">Ctrl+C</button>
+            <button data-hot="ctrl,v" class="secondary" type="button">Ctrl+V</button>
+            <button data-hot="ctrl,a" class="secondary" type="button">Ctrl+A</button>
+            <button data-hot="ctrl,z" class="secondary" type="button">Ctrl+Z</button>
+            <button data-hot="alt,tab" class="secondary" type="button">Alt+Tab</button>
+          </div>
+          <p id="desktopHint" class="hint-line">Touch: tap to click, drag to move/swipe, hold 0.45s for right-click.</p>
+        </div>
+      </section>
+
+      <!-- LOGS -->
+      <section id="logs" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>LIVE WORKER OUTPUT</small>
+            <h1>Live logs</h1>
+          </div>
+          <div class="actions">
+            <button id="openLogsFolder" class="secondary" type="button">Open logs folder</button>
+            <button id="openCapturesFolder" class="secondary" type="button">Open captures folder</button>
+            <button id="copySelectedLogsBtn" class="secondary" type="button">Copy selected</button>
+            <button id="copyLogsBtn" class="secondary" type="button">Copy all logs</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <select id="logSelect"></select>
+          <input id="logFilter" placeholder="Filter log lines (e.g. ERROR, wall, bonus)">
+          <label class="checkbox-inline"><input id="logAutoScroll" type="checkbox" checked>Auto-scroll</label>
+          <button id="jumpLatestLogsBtn" class="secondary small-btn" type="button">↓ Jump to latest</button>
+        </div>
+        <div class="log-wrap">
+          <pre id="logText" class="panel log-view"></pre>
+          <button id="jumpLatestFloatBtn" class="log-jump-float" type="button" hidden>↓ Latest</button>
+        </div>
+        <div class="panel captures-panel">
+          <div class="heading">
+            <div>
+              <small>FAILURE &amp; DEBUG SNAPSHOTS</small>
+              <h2>Error Screenshot Gallery</h2>
+            </div>
+            <button id="refreshCaptures" class="secondary small-btn" type="button">Refresh gallery</button>
+          </div>
+          <div id="captureGallery" class="capture-grid"></div>
+        </div>
+      </section>
+
+      <!-- DIAGNOSTICS & SETUP -->
+      <section id="diagnostics" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>ENVIRONMENT &amp; SECURITY</small>
+            <h1>Diagnostics &amp; setup</h1>
+          </div>
+          <div class="actions">
+            <button id="refreshDiag" class="secondary" type="button">Re-check environment</button>
+          </div>
+        </div>
+        <div class="diag-grid">
+          <div class="panel">
+            <h2>Worker Python interpreter</h2>
+            <p class="small-note">Must be a Python with OpenCV, NumPy, PyTesseract, and Pillow installed (usually your Python 3.8 environment).</p>
+            <form id="pythonForm" class="stack">
+              <input id="pythonPath" placeholder="C:\...\python.exe">
+              <div class="actions">
+                <button type="submit">Save &amp; verify Python</button>
+              </div>
+            </form>
+            <div id="pythonBadges" class="badge-row"></div>
+          </div>
+
+          <div class="panel">
+            <h2>Remote access &amp; pairing (PC only)</h2>
+            <p class="small-note">Host binds to <code>127.0.0.1:8765</code>. Use Tailscale private HTTPS (<code>tailscale serve --bg 8765</code>) for remote Android access.</p>
+            <div class="actions">
+              <button id="toggleRemoteBtn" class="secondary" type="button">Toggle remote desktop</button>
+              <button id="rotateTokenBtn" class="danger-outline" type="button">Rotate pairing key</button>
+              <button id="openRootFolder" class="secondary" type="button">Open engine folder</button>
+            </div>
+            <p id="remoteStatusLine" class="hint-line"></p>
+            <div id="pairQrBox" class="qr-card" hidden>
+              <div id="pairQrSvg" class="qr-svg-wrap"></div>
+              <div class="qr-meta">
+                <strong>1-Scan Pixel 7a Connect</strong>
+                <p class="small-note">Scan with your Pixel 7a Camera → tap <b>Open FarmBot 5</b>. No typing URL or pairing key!</p>
+                <div class="actions">
+                  <button id="copyMagicLinkBtn" class="small-btn" type="button">Copy 1-Tap Link</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>Environment health check</h2>
+          <div id="diagChecklist" class="diag-list"></div>
+        </div>
+      </section>
+    </div>
+
+    <div id="notice" role="status" aria-live="polite"></div>
+  </main>
+
+  <footer id="footerText">FarmBot 5.1 &middot; Engine 2.4.18 &middot; Verified ledger accounting</footer>
+
+  <!-- Custom Modal Dialog -->
+  <div id="modalOverlay" class="modal-overlay" hidden>
+    <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <h2 id="modalTitle">Confirm</h2>
+      <p id="modalMessage"></p>
+      <div id="modalBody"></div>
+      <div class="modal-actions">
+        <button id="modalCancel" class="secondary" type="button">Cancel</button>
+        <button id="modalConfirm" type="button">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js?v=54"></script>
+</body>
+</html>

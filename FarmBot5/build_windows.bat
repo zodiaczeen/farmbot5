@@ -1,0 +1,30 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+
+if not exist ".venv\Scripts\python.exe" (
+  if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" (
+    "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" -m venv .venv || exit /b 1
+  ) else (
+    py -3.11 -m venv .venv || exit /b 1
+  )
+)
+
+.venv\Scripts\python.exe -m pip install PySide6 pyinstaller || exit /b 1
+.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean FarmBot5.spec || exit /b 1
+
+copy /y host.py dist\FarmBot5\host.py >nul || exit /b 1
+xcopy /e /i /y web dist\FarmBot5\web >nul || exit /b 1
+
+echo Build output: dist\FarmBot5\FarmBot5.exe
+
+set "ISCC="
+if exist "C:\Program Files\Inno Setup 7\ISCC.exe" set "ISCC=C:\Program Files\Inno Setup 7\ISCC.exe"
+if not defined ISCC if exist "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" set "ISCC=C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+if defined ISCC (
+  echo Compiling Windows installer with Inno Setup...
+  "%ISCC%" FarmBot5.iss || exit /b 1
+  echo Installer output: Output\FarmBot5-Setup.exe
+) else (
+  echo Inno Setup not found; skipped installer build.
+)

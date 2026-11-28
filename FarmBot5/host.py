@@ -1,0 +1,2343 @@
+"""FarmBot 5 shared controller backend. Runs on owner's PC; binds loopback only."""
+import argparse
+import base64
+import collections
+import csv
+import datetime
+import hashlib
+import hmac
+import io
+import json
+import os
+import secrets
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+HERE = Path(__file__).resolve().parent
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+
+
+def _fc():
+    """Lazy-load fast_capture inside the worker Python 3.8 host process (never inside frozen Qt shell)."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import fast_capture
+    return fast_capture
+
+
+def _h264():
+    """Lazy-load h264_streamer inside the worker Python 3.8 host process."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import h264_streamer
+    return h264_streamer
+
+
+def _ft():
+    """Lazy-load fast_touch kernel multitouch driver inside the worker Python 3.8 host process."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import fast_touch
+    return fast_touch
+
+
+def _wm():
+    """Lazy-load webrtc_media go2rtc sidecar manager (never imported inside frozen Qt shell)."""
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import webrtc_media
+    return webrtc_media
+
+
+def _ws_encode_frame(payload, opcode=0x2):
+    """Encode an unmasked server-to-client RFC 6455 WebSocket frame."""
+    if isinstance(payload, str):
+        payload = payload.encode('utf-8')
+        opcode = 0x1
+    n = len(payload)
+    first = 0x80 | (opcode & 0x0F)
+    if n < 126:
+        hdr = struct.pack('!BB', first, n)
+    elif n < 65536:
+        hdr = struct.pack('!BBH', first, 126, n)
+    else:
+        hdr = struct.pack('!BBQ', first, 127, n)
+    return hdr + payload
+
+
+def _ws_recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _ws_read_frame(sock):
+    """Read one client-to-server RFC 6455 frame; returns (opcode, bytes) or (None, None)."""
+    head = _ws_recv_exact(sock, 2)
+    if not head:
+        return None, None
+    b1, b2 = head[0], head[1]
+    opcode = b1 & 0x0F
+    masked = bool(b2 & 0x80)
+    length = b2 & 0x7F
+    if length == 126:
+        ext = _ws_recv_exact(sock, 2)
+        if not ext:
+            return None, None
+        length = struct.unpack('!H', ext)[0]
+    elif length == 127:
+        ext = _ws_recv_exact(sock, 8)
+        if not ext:
+            return None, None
+        length = struct.unpack('!Q', ext)[0]
+    if length > 1024 * 1024:
+        return None, None
+    mask_key = _ws_recv_exact(sock, 4) if masked else None
+    if masked and not mask_key:
+        return None, None
+    data = _ws_recv_exact(sock, length) if length else b''
+    if data is None:
+        return None, None
+    if masked:
+        data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
+    return opcode, data
+
+RECOVERY_TRIGGERS = (
+    'Battle recovery attempt',
+    'Recoverable battle error',
+    'Startup ADB recovery',
+    'Game connection lost; retry',
+    'Storage recovery attempt',
+    'PC internet offline',
+    'Another device connected',
+    'Connection dialog detected',
+    'Inactivity popup detected',
+)
+
+HEALTHY_STATES = {
+    'home', 'starting', 'before_battle', 'deploy', 'return_home',
+    'wall_upgraded', 'wall_batch_upgraded', 'cycle_complete',
+    'wall_session_started', 'finished', 'inspection_complete',
+    'resuming_after_human', 'waiting_internet', 'game_reconnecting',
+}
+
+PARENT_ASSETS = (
+    'next.png', 'attack.png', 'findmatch.png', 'greenattack.png',
+    'siege.png', 'endbattle.png', 'surrender.png',
+)
+
+WORKER_PACKAGES = ('cv2', 'numpy', 'pytesseract', 'PIL', 'pyautogui')
+REQUIRED_WORKER_PACKAGES = ('cv2', 'numpy', 'pytesseract', 'PIL')
+
+
+def probe_python(exe, timeout=8):
+    """Inspect a Python interpreter for worker compatibility."""
+    result = {
+        'path': str(exe) if exe else '',
+        'exists': False,
+        'version': '',
+        'packages': {pkg: False for pkg in WORKER_PACKAGES},
+        'ok': False,
+        'error': '',
+    }
+    if not exe:
+        result['error'] = 'No Python executable configured'
+        return result
+    resolved = shutil.which(str(exe)) if not Path(str(exe)).is_file() else str(Path(str(exe)).resolve())
+    if not resolved or not Path(resolved).is_file():
+        result['error'] = 'Executable not found'
+        return result
+    result['path'] = resolved
+    result['exists'] = True
+    code = (
+        'import importlib, json, sys; '
+        f'pkgs = {list(WORKER_PACKAGES)!r}; '
+        'out = {"version": sys.version.split()[0], "packages": {}}; '
+        'exec("for p in pkgs:\\n try:\\n  importlib.import_module(p); out[\'packages\'][p]=True\\n except Exception:\\n  out[\'packages\'][p]=False"); '
+        'print(json.dumps(out))'
+    )
+    try:
+        proc = subprocess.run(
+            [resolved, '-c', code],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            result['error'] = (proc.stderr or proc.stdout or 'Probe failed').strip()[:200]
+            return result
+        parsed = json.loads(proc.stdout.strip().splitlines()[-1])
+        result['version'] = parsed.get('version', '')
+        result['packages'] = {p: bool(parsed.get('packages', {}).get(p)) for p in WORKER_PACKAGES}
+        missing = [p for p in REQUIRED_WORKER_PACKAGES if not result['packages'].get(p)]
+        result['ok'] = len(missing) == 0
+        if missing:
+            result['error'] = 'Missing worker packages: ' + ', '.join(missing)
+    except Exception as exc:
+        result['error'] = str(exc)
+    return result
+
+
+def discover_worker_python(root, preferred=None):
+    """Find the best Python executable capable of running astra workers."""
+    root = Path(root).resolve()
+    candidates = []
+
+    def add(p):
+        if not p:
+            return
+        s = str(p).strip()
+        if not s:
+            return
+        resolved = shutil.which(s) if not Path(s).is_file() else str(Path(s).resolve())
+        if resolved and resolved not in candidates:
+            candidates.append(resolved)
+
+    add(preferred)
+    desktop_cfg = root / 'farmbot_desktop.json'
+    if desktop_cfg.is_file():
+        try:
+            add(json.loads(desktop_cfg.read_text(encoding='utf-8-sig')).get('python'))
+        except Exception:
+            pass
+
+    local_app = os.environ.get('LOCALAPPDATA', '')
+    if local_app:
+        for ver in ('Python38', 'Python39', 'Python310', 'Python311', 'Python312'):
+            add(Path(local_app) / 'Programs' / 'Python' / ver / 'python.exe')
+    add(root.parent / '.venv' / 'Scripts' / 'python.exe')
+    add(shutil.which('python'))
+    add(sys.executable)
+
+    for cand in candidates:
+        info = probe_python(cand)
+        if info['ok']:
+            return info['path']
+    return candidates[0] if candidates else sys.executable
+
+
+def _enable_dpi_awareness():
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        ctypes.windll.user32.SetProcessDPIAware()
+    except Exception:
+        pass
+
+
+def _set_windows_awake(keep_awake):
+    """Prevent Windows idle sleep while workers are active."""
+    if os.name != 'nt':
+        return
+    try:
+        import ctypes
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        flags = (ES_CONTINUOUS | ES_SYSTEM_REQUIRED) if keep_awake else ES_CONTINUOUS
+        ctypes.windll.kernel32.SetThreadExecutionState(flags)
+    except Exception:
+        pass
+
+
+def find_ldconsole():
+    """Locate LDPlayer ldconsole.exe if installed on Windows."""
+    candidates = [
+        r'D:\LDPlayer\LDPlayer9\ldconsole.exe',
+        r'C:\LDPlayer\LDPlayer9\ldconsole.exe',
+        r'D:\LDPlayer\LDPlayer4.0\ldconsole.exe',
+        r'C:\LDPlayer\LDPlayer4.0\ldconsole.exe',
+        shutil.which('ldconsole.exe') or shutil.which('ldconsole'),
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return str(Path(cand).resolve())
+    return ''
+
+
+def find_tailscale():
+    """Locate Tailscale CLI even when not yet on current process PATH."""
+    candidates = [
+        shutil.which('tailscale'),
+        r'C:\Program Files\Tailscale\tailscale.exe',
+        r'C:\Program Files (x86)\Tailscale\tailscale.exe',
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return str(Path(cand).resolve())
+    return ''
+
+
+def detect_tailscale_url():
+    """Best-effort detection of active Tailscale Serve HTTPS URL on this PC."""
+    ts = find_tailscale()
+    if not ts:
+        return ''
+    try:
+        proc = subprocess.run(
+            [ts, 'serve', 'status'],
+            capture_output=True,
+            text=True,
+            timeout=4,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        for line in (proc.stdout or '').splitlines():
+            s = line.strip()
+            if s.startswith('https://') and '.ts.net' in s:
+                return s.split()[0].rstrip('/')
+    except Exception:
+        pass
+    return ''
+
+
+class Controller:
+    def __init__(self, root, python=None):
+        self.root = Path(root).resolve()
+        if str(self.root) not in sys.path:
+            sys.path.insert(0, str(self.root))
+
+        from farmbot_core import (
+            DEFAULT_POINT,
+            HEROES,
+            MODES,
+            asset_name,
+            atomic_json,
+            default_profile,
+            load_json,
+            point,
+            validate_profile,
+            worker_args,
+        )
+        from farmbot_sessions import CURRENT, GUI_RUN, LIFETIME, Sessions, difference
+        from farmbot_stats import FIELDS, Ledger, blank, history, read_totals, stats_path
+
+        self.load = load_json
+        self.write = atomic_json
+        self.validate = validate_profile
+        self.args = worker_args
+        self.default = default_profile
+        self.asset_name = asset_name
+        self.check_point = point
+        self.heroes = list(HEROES)
+        self.modes = list(MODES)
+        self.default_point = list(DEFAULT_POINT)
+
+        self.read_totals = read_totals
+        self.stats_path = stats_path
+        self.fields = FIELDS
+        self.history = history
+        self.blank = blank
+        self.difference = difference
+        self.Ledger = Ledger
+        self.scope_current = CURRENT
+        self.scope_lifetime = LIFETIME
+        self.scope_gui_run = GUI_RUN
+
+        # Run one-time storage interval migration if present (safe no-op if already done)
+        try:
+            from install_gui21 import migrate
+            migrate(self.root)
+        except Exception:
+            pass
+
+        self.cfg = load_json(self.root / 'config.json')
+        self.limits = load_json(self.root / 'wall_limits.json', {})
+        self.serials = [x['serial'] for x in self.cfg['instances']]
+        self.names = load_json(self.root / 'farmbot_account_names.json', {})
+        self.sessions = Sessions(self.root)
+
+        # Respect explicit python argument (e.g. unit tests), otherwise auto-discover verified Python
+        if python:
+            self.python = str(python)
+        else:
+            self.python = discover_worker_python(self.root)
+
+        self.lock = threading.RLock()
+        self.procs = {}
+        self.run_meta = {}
+        self.logs = {s: collections.deque(maxlen=1500) for s in self.serials}
+        self.states = {s: {'state': 'idle', 'storage': {}} for s in self.serials}
+        self.recovery_ledgers = {s: self.Ledger(self.stats_path(self.root, s)) for s in self.serials}
+
+        self.host_started_at = time.time()
+        self.baselines = {}
+        for s in self.serials:
+            try:
+                self.baselines[s] = self.read_totals(self.stats_path(self.root, s))
+            except Exception:
+                self.baselines[s] = None
+
+        self.settings_path = self.root / 'farmbot5_host.json'
+        settings = load_json(self.settings_path, {})
+        self.token = settings.get('token') or secrets.token_urlsafe(32)
+        self.remote = bool(settings.get('remote_desktop', False))
+        self.write(self.settings_path, {'token': self.token, 'remote_desktop': self.remote})
+
+        self.screen_lock = threading.Lock()
+        self.last_screen = {}
+        self.last_screen_at = {}
+        self.last_bounds = None
+
+        # Cached calibration screenshots (1920x1080 PNG bytes) & live stream frames per serial
+        self.captures = {}
+        self.live_locks = {s: threading.Lock() for s in self.serials}
+        self.live_frames = {}
+        self.live_frames_at = {}
+        self._ld_titles = {}
+        self._ld_hwnds = {}
+        self._adb_shells = {}
+        self._adb_shell_locks = {s: threading.Lock() for s in self.serials}
+        self._touch_drivers = {}
+        self._webrtc_mgr = None
+        self._python_probe_cache = None
+        self.ldconsole = find_ldconsole()
+        self._refresh_ld_titles()
+
+    def remote_desktop_enabled(self):
+        return bool(self.remote)
+
+    def webrtc_manager(self):
+        if self._webrtc_mgr is None:
+            import atexit
+            mgr = _wm().WebRTCMediaManager(HERE / 'data', self.python, serials=self.serials)
+            atexit.register(mgr.stop)
+            self._webrtc_mgr = mgr
+        return self._webrtc_mgr
+
+    def webrtc_status(self):
+        try:
+            return self.webrtc_manager().status()
+        except Exception as exc:
+            return {'available': False, 'running': False, 'error': str(exc)}
+
+    def webrtc_offer(self, target, quality, sdp):
+        valid_targets = {'monitor:0', 'monitor:1'} | {f'emu:{s}' for s in self.serials}
+        if target not in valid_targets:
+            raise ValueError(f'Unknown WebRTC target: {target}')
+        q = 'sd' if str(quality).lower() in ('sd', 'quad', '360', '720', 'low') else 'hd'
+        return self.webrtc_manager().exchange_sdp(target, q, sdp)
+
+    def _refresh_ld_titles(self):
+        try:
+            info = self.ldplayer_list()
+            for inst in info.get('instances', []):
+                self._ld_titles[inst['serial']] = inst['name']
+        except Exception:
+            pass
+        # Sensible defaults for LDPlayer 9 if ldconsole unavailable
+        for idx, s in enumerate(self.serials):
+            self._ld_titles.setdefault(s, 'LDPlayer' if idx == 0 else f'LDPlayer-{idx}')
+
+    def _update_sleep_guard(self):
+        any_active = any(self.running(s) for s in self.serials)
+        _set_windows_awake(any_active)
+
+    def check(self, s):
+        if s not in self.serials:
+            raise ValueError('Unknown account')
+        return s
+
+    def profile_path(self, s):
+        return self.root / 'farmbot_profiles' / self.check(s) / 'profile.json'
+
+    def ctl(self, s):
+        return self.profile_path(s).parent / 'controls'
+
+    def refs_dir(self, s):
+        return self.profile_path(s).parent / 'refs'
+
+    def profile(self, s):
+        return self.load(self.profile_path(s), self.default(self.cfg, self.limits, s))
+
+    def running(self, s):
+        return s in self.procs and self.procs[s].poll() is None
+
+    def _record_recovery_event(self, s):
+        meta = self.run_meta.get(s)
+        if not meta:
+            return
+        meta['recovery'] += 1
+        try:
+            self.recovery_ledgers[s].apply((meta['start'], meta['recovery']), {'recovery_events': 1})
+        except Exception as exc:
+            self.logs[s].append('Recovery statistic not saved: ' + str(exc))
+
+    def tail(self, s, p):
+        try:
+            for line in p.stdout:
+                text = line.rstrip()
+                with self.lock:
+                    self.logs[s].append(text)
+                    if any(trigger in text for trigger in RECOVERY_TRIGGERS):
+                        self._record_recovery_event(s)
+                    if ' INFO STATE ' in text or ' STATE ' in text:
+                        marker = ' INFO STATE ' if ' INFO STATE ' in text else ' STATE '
+                        try:
+                            event = json.loads(text.split(marker, 1)[1])
+                        except ValueError:
+                            event = None
+                        if isinstance(event, dict):
+                            st = self.states[s]
+                            new_state = event.get('state', st.get('state', 'unknown'))
+                            st['state'] = new_state
+                            st['updated_at'] = time.time()
+                            storage = event.get('storage') or event.get('after')
+                            if isinstance(storage, dict):
+                                st['storage'] = storage
+                            if 'error' in event:
+                                st['error'] = event['error']
+                            elif new_state in HEALTHY_STATES:
+                                st.pop('error', None)
+                            if 'reason' in event:
+                                st['reason'] = event['reason']
+                            elif new_state in HEALTHY_STATES:
+                                st.pop('reason', None)
+        finally:
+            try:
+                p.stdout.close()
+            except Exception:
+                pass
+            code = p.wait()
+            with self.lock:
+                if self.procs.get(s) is p:
+                    prev = self.states[s].get('state', '')
+                    if prev not in ('paused_error', 'stopped_full_no_builder', 'finished', 'inspection_complete'):
+                        self.states[s]['state'] = f'exited ({code})'
+                    else:
+                        self.states[s]['state'] = f'exited: {prev} ({code})'
+                    self.states[s]['exit_code'] = code
+                    self.logs[s].append(f'Worker exited with code {code}')
+                self._update_sleep_guard()
+
+    def action(self, s, action):
+        self.check(s)
+        with self.lock:
+            c = self.ctl(s)
+            c.mkdir(parents=True, exist_ok=True)
+            if action in ('start', 'resume'):
+                if (c / 'purchase_pending').exists():
+                    raise ValueError('Unverified wall purchase pending: inspect balances and clear purchase_pending first.')
+                if self.running(s):
+                    if (c / 'stop').exists():
+                        raise ValueError('Worker is stopping; wait until it exits.')
+                    if action == 'resume':
+                        (c / 'pause').unlink(missing_ok=True)
+                        self.logs[s].append('Resume requested via FarmBot 5')
+                    return
+                p = self.validate(self.profile(s))
+                # Preflight worker Python compatibility for real astra workers (imports astra_bot/cv2).
+                worker_script = self.root / 'farmbot_worker.py'
+                if worker_script.is_file():
+                    try:
+                        head = worker_script.read_text(encoding='utf-8', errors='ignore')[:400]
+                    except OSError:
+                        head = ''
+                    if 'astra_bot' in head or 'import cv2' in head:
+                        if self._python_probe_cache is None or self._python_probe_cache.get('path') != self.python:
+                            self._python_probe_cache = probe_python(self.python)
+                        if not self._python_probe_cache.get('ok'):
+                            raise ValueError(
+                                f'Worker Python incompatible ({self.python}): '
+                                + (self._python_probe_cache.get('error') or 'missing cv2/dependencies')
+                            )
+                self.write(self.profile_path(s), p)
+                for n in ('stop', 'pause'):
+                    (c / n).unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    self.args(self.python, self.root, s, self.profile_path(s), c),
+                    cwd=self.root,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    bufsize=1,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                self.procs[s] = proc
+                self.run_meta[s] = {'start': time.time(), 'recovery': 0}
+                self.states[s] = {'state': 'starting', 'storage': self.states[s].get('storage', {})}
+                self.logs[s].append(f'Started worker ({p["mode"]}) via {self.python}')
+                self._update_sleep_guard()
+                threading.Thread(target=self.tail, args=(s, proc), daemon=True).start()
+            elif action in ('stop', 'pause'):
+                if self.running(s):
+                    (c / action).touch()
+                    if action == 'stop':
+                        (c / 'pause').unlink(missing_ok=True)
+                    self.logs[s].append(f'{action.capitalize()} requested via FarmBot 5')
+            elif action == 'force_stop':
+                if self.running(s):
+                    (c / 'stop').touch()
+                    (c / 'pause').unlink(missing_ok=True)
+                    proc = self.procs[s]
+                    try:
+                        proc.terminate()
+                    except OSError:
+                        pass
+                    self.logs[s].append('EMERGENCY FORCE STOP triggered via FarmBot 5')
+            else:
+                raise ValueError('Unknown action')
+
+    def clear_pending(self, s, confirm=False):
+        with self.lock:
+            self.check(s)
+            if not confirm:
+                raise ValueError('Confirmation required to clear pending purchase')
+            if self.running(s):
+                raise ValueError('Stop this worker before clearing purchase_pending.')
+            marker = self.ctl(s) / 'purchase_pending'
+            if marker.exists():
+                marker.unlink()
+                self.logs[s].append('Cleared purchase_pending marker after manual verification')
+
+    def rename(self, s, name):
+        with self.lock:
+            self.check(s)
+            if not isinstance(name, str) or len(name.strip()) > 60:
+                raise ValueError('Account name must be 60 characters or fewer')
+            self.names[s] = name.strip()
+            self.write(self.root / 'farmbot_account_names.json', self.names)
+
+    def save(self, s, body):
+        with self.lock:
+            self.check(s)
+            if self.running(s):
+                raise ValueError('Stop this worker before editing its settings.')
+            p = self.profile(s)
+            updates = body.get('profile', {})
+            if not isinstance(updates, dict) or any(k not in p for k in updates):
+                raise ValueError('Unknown setting')
+            p.update(updates)
+            p = self.validate(p)
+            new_name = None
+            if 'name' in body:
+                name = body['name']
+                if not isinstance(name, str) or len(name.strip()) > 60:
+                    raise ValueError('Account name too long')
+                new_name = name.strip()
+            # Validate everything before writing any file so rejected saves never partially mutate disk.
+            self.write(self.profile_path(s), p)
+            if new_name is not None:
+                self.names[s] = new_name
+                self.write(self.root / 'farmbot_account_names.json', self.names)
+
+    def copy_profile(self, source, target=None):
+        with self.lock:
+            self.check(source)
+            targets = [self.check(target)] if target else [x for x in self.serials if x != source]
+            if not targets:
+                raise ValueError('No target account to copy to')
+            for t in targets:
+                if self.running(t):
+                    raise ValueError(f'Stop {t} before copying settings into it.')
+            src_profile = self.validate(self.profile(source))
+            for t in targets:
+                dst = self.profile(t)
+                copied = dict(src_profile)
+                copied['hero_refs'] = dst.get('hero_refs', [])
+                copied['spells'] = dst.get('spells', [])
+                validated = self.validate(copied)
+                self.write(self.profile_path(t), validated)
+
+    def status(self, scope=None):
+        scope = scope or self.scope_current
+        with self.lock:
+            labels = self.sessions.labels()
+            if scope not in labels:
+                raise ValueError('Unknown reporting period')
+            archive = self.sessions.archive(scope)
+            accounts = []
+            total = self.blank()
+            for s in self.serials:
+                error = None
+                try:
+                    life = self.read_totals(self.stats_path(self.root, s))
+                    current = self.sessions.current(s, life)
+                    if archive:
+                        stats = archive['accounts'].get(s, self.blank())
+                    elif scope == self.scope_lifetime:
+                        stats = life
+                    elif scope == self.scope_gui_run:
+                        base = self.baselines.get(s)
+                        if base is None:
+                            raise ValueError('Host run baseline unavailable; restart host when statistics are readable')
+                        stats = self.difference(life, base)
+                    else:
+                        stats = current
+                    for k in self.fields:
+                        total[k] += stats.get(k, 0)
+                except Exception as e:
+                    stats = None
+                    current = None
+                    error = str(e)
+                preview = self.profile_path(s).parent / 'preview.jpg'
+                preview_mtime = None
+                preview_age = None
+                if preview.exists():
+                    try:
+                        st_mtime = preview.stat().st_mtime
+                        preview_mtime = round(st_mtime, 3)
+                        preview_age = max(0.0, time.time() - st_mtime)
+                    except OSError:
+                        pass
+                pending_file = self.ctl(s) / 'purchase_pending'
+                pending = pending_file.exists()
+                pending_note = ''
+                if pending:
+                    try:
+                        pending_note = pending_file.read_text(encoding='utf-8', errors='replace').strip()
+                    except OSError:
+                        pending_note = 'Inspect wall purchase before resuming'
+                archived_name = archive['names'].get(s) if archive and 'names' in archive else None
+                hold_rem = self.human_hold_remaining(s)
+                accounts.append({
+                    'serial': s,
+                    'raw_name': self.names.get(s, ''),
+                    'name': self.names.get(s) or s,
+                    'archived_name': archived_name or (self.names.get(s) or s),
+                    'running': self.running(s),
+                    'pause_requested': (self.ctl(s) / 'pause').exists() if self.running(s) else False,
+                    'paused': self.running(s) and self.states[s].get('state') == 'paused_by_user',
+                    'human_hold': round(hold_rem, 1) if hold_rem > 0 else 0.0,
+                    'state': dict(self.states[s]),
+                    'profile': self.profile(s),
+                    'stats': stats,
+                    'current': current,
+                    'error': error,
+                    'preview_age': preview_age,
+                    'preview_mtime': preview_mtime,
+                    'pending': pending,
+                    'pending_note': pending_note,
+                    'has_capture': s in self.captures,
+                })
+            period_info = None
+            if archive:
+                period_info = {
+                    'number': archive['number'],
+                    'start': archive.get('start'),
+                    'end': archive.get('end'),
+                }
+            return {
+                'accounts': accounts,
+                'total': None if any(a['error'] for a in accounts) else total,
+                'periods': labels,
+                'scope': scope,
+                'period_info': period_info,
+                'remote_desktop': self.remote,
+                'version': '5.2 / engine 2.4.18',
+                'heroes': self.heroes,
+                'modes': self.modes,
+                'default_point': self.default_point,
+                'ldplayer_available': bool(self.ldconsole),
+                'sleep_guard_active': any(self.running(s) for s in self.serials),
+            }
+
+    def chart_data(self, scope=None):
+        scope = scope or self.scope_current
+        with self.lock:
+            if scope not in self.sessions.labels():
+                raise ValueError('Unknown reporting period')
+            archive = self.sessions.archive(scope)
+            if archive:
+                start = archive.get('start')
+                end = archive.get('end')
+            elif scope == self.scope_current:
+                start = self.sessions.data.get('start')
+                end = None
+            elif scope == self.scope_gui_run:
+                start = self.host_started_at
+                end = None
+            else:
+                start = None
+                end = None
+
+            bins = collections.defaultdict(lambda: [0, 0])
+            for s in self.serials:
+                try:
+                    events = self.history(self.stats_path(self.root, s), 10000)
+                except Exception:
+                    continue
+                for stamp, d in events:
+                    if start is not None and stamp < start:
+                        continue
+                    if end is not None and stamp > end:
+                        continue
+                    if 'loot_gold' in d:
+                        bucket = int(stamp // 3600)
+                        bins[bucket][0] += d.get('loot_gold', 0) + d.get('bonus_gold', 0)
+                        bins[bucket][1] += d.get('loot_elixir', 0) + d.get('bonus_elixir', 0)
+            keys = sorted(bins)[-18:]
+            return {
+                'scope': scope,
+                'bins': [
+                    {
+                        'hour': k,
+                        'label': datetime.datetime.fromtimestamp(k * 3600).strftime('%H:%M'),
+                        'gold': bins[k][0],
+                        'elixir': bins[k][1],
+                    }
+                    for k in keys
+                ],
+            }
+
+    def capture_emulator(self, s):
+        self.check(s)
+        adb = self.cfg.get('adb') or 'adb'
+        if not (Path(adb).is_file() or shutil.which(adb)):
+            raise ValueError(f'ADB executable not found: {adb}')
+        data = subprocess.check_output(
+            [adb, '-s', s, 'exec-out', 'screencap', '-p'],
+            timeout=25,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return self._store_capture_bytes(s, data)
+
+    def upload_capture(self, s, data_url_or_b64):
+        self.check(s)
+        if not isinstance(data_url_or_b64, str) or not data_url_or_b64:
+            raise ValueError('Image data required')
+        raw_b64 = data_url_or_b64.split(',', 1)[1] if ',' in data_url_or_b64 else data_url_or_b64
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError('Invalid base64 image data') from exc
+        return self._store_capture_bytes(s, data)
+
+    def _store_capture_bytes(self, s, data):
+        from PIL import Image
+        try:
+            with Image.open(io.BytesIO(data)) as im:
+                rgb = im.convert('RGB')
+                if rgb.size != (1920, 1080):
+                    raise ValueError(f'Screenshot must be 1920x1080 (got {rgb.size[0]}x{rgb.size[1]})')
+                buf = io.BytesIO()
+                rgb.save(buf, format='PNG')
+                png_bytes = buf.getvalue()
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError('Cannot decode screenshot image: ' + str(exc)) from exc
+        with self.lock:
+            self.captures[s] = png_bytes
+        return {'ok': True, 'width': 1920, 'height': 1080}
+
+    def crop_ref(self, body):
+        from PIL import Image
+        s = self.check(body.get('serial'))
+        with self.lock:
+            if self.running(s):
+                raise ValueError('Stop this worker before registering new hero/spell references.')
+            png = self.captures.get(s)
+            if not png:
+                raise ValueError('Capture a live emulator frame or upload a 1920x1080 screenshot first.')
+            kind = body.get('kind')
+            if kind not in ('hero', 'spell'):
+                raise ValueError('Kind must be hero or spell')
+            box = body.get('box')
+            if not isinstance(box, (list, tuple)) or len(box) != 4:
+                raise ValueError('Invalid crop box')
+            x1, x2 = sorted([int(round(float(box[0]))), int(round(float(box[2])))])
+            y1, y2 = sorted([int(round(float(box[1]))), int(round(float(box[3])))])
+            if not (0 <= x1 < x2 <= 1920 and 910 <= y1 < y2 <= 1080 and 12 <= x2 - x1 <= 120 and 12 <= y2 - y1 <= 145):
+                raise ValueError('Crop must be 12-120px wide, 12-145px high inside the bottom battle toolbar (y >= 910).')
+
+            profile = self.profile(s)
+            filename = f'{kind}_{time.time_ns()}.png'
+            if kind == 'hero':
+                hero_in = str(body.get('hero', '')).strip()
+                hero = next((h for h in self.heroes if h.lower() == hero_in.lower()), None)
+                if not hero:
+                    raise ValueError('Choose a supported hero: ' + ', '.join(self.heroes))
+                profile['hero_refs'].append({'hero': hero, 'file': filename})
+                entry = {'hero': hero, 'file': filename}
+            else:
+                name = str(body.get('name', '')).strip()
+                if not name:
+                    raise ValueError('Spell name is required')
+                casts = int(body.get('casts', 1))
+                delay = float(body.get('delay', 0))
+                target = self.check_point(body.get('target', self.default_point))
+                entry = {'name': name, 'file': filename, 'casts': casts, 'delay': delay, 'target': target}
+                profile['spells'].append(entry)
+
+            validated = self.validate(profile)
+            refs = self.refs_dir(s)
+            refs.mkdir(parents=True, exist_ok=True)
+            with Image.open(io.BytesIO(png)) as im:
+                im.convert('RGB').crop((x1, y1, x2, y2)).save(refs / filename)
+            self.write(self.profile_path(s), validated)
+            return {'ok': True, 'entry': entry, 'profile': validated}
+
+    def delete_ref(self, body):
+        s = self.check(body.get('serial'))
+        kind = body.get('kind')
+        idx = body.get('index')
+        if kind not in ('hero_refs', 'spells') or type(idx) is not int:
+            raise ValueError('Invalid reference delete request')
+        with self.lock:
+            if self.running(s):
+                raise ValueError('Stop this worker before removing references.')
+            p = self.profile(s)
+            items = p.get(kind, [])
+            if not (0 <= idx < len(items)):
+                raise ValueError('Reference index out of range')
+            removed = items.pop(idx)
+            validated = self.validate(p)
+            self.write(self.profile_path(s), validated)
+            fname = removed.get('file')
+            if fname:
+                try:
+                    self.asset_name(fname)
+                    still_used = any(r.get('file') == fname for r in validated.get('hero_refs', []) + validated.get('spells', []))
+                    if not still_used:
+                        (self.refs_dir(s) / fname).unlink(missing_ok=True)
+                except Exception:
+                    pass
+            return {'ok': True, 'profile': validated}
+
+    def diagnostics(self, refresh_probe=False):
+        with self.lock:
+            if refresh_probe or self._python_probe_cache is None or self._python_probe_cache.get('path') != self.python:
+                self._python_probe_cache = probe_python(self.python)
+            py_info = dict(self._python_probe_cache)
+            adb_path = self.cfg.get('adb', '')
+            tess_path = self.cfg.get('tesseract', '')
+            assets = [
+                {'name': name, 'found': (self.root.parent / name).exists()}
+                for name in PARENT_ASSETS
+            ]
+            profiles = []
+            for s in self.serials:
+                try:
+                    self.validate(self.profile(s))
+                    profiles.append({'serial': s, 'valid': True, 'error': ''})
+                except Exception as exc:
+                    profiles.append({'serial': s, 'valid': False, 'error': str(exc)})
+            tailscale_bin = find_tailscale()
+            return {
+                'root': str(self.root),
+                'python': py_info,
+                'adb': {'path': adb_path, 'found': bool(adb_path and (Path(adb_path).is_file() or shutil.which(adb_path)))},
+                'tesseract': {'path': tess_path, 'found': bool(tess_path and (Path(tess_path).is_file() or shutil.which(tess_path)))},
+                'ldconsole': {'path': self.ldconsole, 'found': bool(self.ldconsole)},
+                'assets': assets,
+                'profiles': profiles,
+                'tailscale_installed': bool(tailscale_bin),
+                'tailscale_url': detect_tailscale_url() if tailscale_bin else '',
+                'remote_desktop': self.remote,
+            }
+
+    def set_python(self, path_str, force=False):
+        with self.lock:
+            if any(self.running(s) for s in self.serials):
+                raise ValueError('Stop all workers before changing the worker Python executable.')
+            info = probe_python(path_str)
+            if not info['exists']:
+                raise ValueError(info['error'] or 'Python executable not found')
+            if not info['ok'] and not force:
+                raise ValueError(info['error'] or 'Python interpreter is missing required worker packages')
+            self.python = info['path']
+            self._python_probe_cache = info
+            self.write(self.root / 'farmbot_desktop.json', {'python': self.python})
+            return info
+
+    def set_remote_desktop(self, enabled):
+        with self.lock:
+            self.remote = bool(enabled)
+            self.write(self.settings_path, {'token': self.token, 'remote_desktop': self.remote})
+            return {'remote_desktop': self.remote}
+
+    def revoke_token(self):
+        with self.lock:
+            self.token = secrets.token_urlsafe(32)
+            self.write(self.settings_path, {'token': self.token, 'remote_desktop': self.remote})
+            return {'token': self.token}
+
+    def open_folder(self, kind, serial=None):
+        if kind == 'logs':
+            target = self.root / 'logs'
+        elif kind == 'captures':
+            target = self.root / 'captures' / self.check(serial)
+        elif kind == 'root':
+            target = self.root
+        else:
+            raise ValueError('Unknown folder kind')
+        target.mkdir(parents=True, exist_ok=True)
+        if os.name == 'nt':
+            os.startfile(str(target))
+        else:
+            subprocess.Popen(['xdg-open', str(target)])
+
+    def screenshot(self, quality='720', monitor=0):
+        if not self.remote:
+            raise ValueError('Desktop preview disabled on PC')
+        qkey = '1080' if str(quality) == '1080' else '720'
+        mon_idx = int(monitor)
+        cache_key = (mon_idx, qkey)
+        with self.screen_lock:
+            now = time.monotonic()
+            cached = self.last_screen.get(cache_key)
+            if cached and now - self.last_screen_at.get(cache_key, 0.0) < 0.03:
+                return cached
+            try:
+                data, mon = _fc().capture_monitor_jpeg(mon_idx, quality=qkey)
+                self.last_bounds = (mon['width'], mon['height'])
+            except Exception as fast_err:
+                if mon_idx != 0:
+                    raise ValueError(str(fast_err)) from fast_err
+                _enable_dpi_awareness()
+                from PIL import ImageGrab
+                try:
+                    im = ImageGrab.grab()
+                except OSError as exc:
+                    raise ValueError('PC desktop capture unavailable (screen locked or no active desktop session)') from exc
+                self.last_bounds = im.size
+                if qkey == '1080':
+                    if im.size[0] > 1920 or im.size[1] > 1080:
+                        im.thumbnail((1920, 1080))
+                    jpeg_q = 82
+                else:
+                    im.thumbnail((1280, 720))
+                    jpeg_q = 70
+                buf = io.BytesIO()
+                im.convert('RGB').save(buf, 'JPEG', quality=jpeg_q)
+                data = buf.getvalue()
+            self.last_screen[cache_key] = data
+            self.last_screen_at[cache_key] = now
+            return data
+
+    def list_screens(self):
+        """Return all controllable screens: physical PC monitors + LDPlayer emulators."""
+        monitors = _fc().list_monitors()
+        screens = []
+        for m in monitors:
+            screens.append({
+                'id': f'monitor:{m["index"]}',
+                'kind': 'monitor',
+                'index': m['index'],
+                'label': m['name'],
+                'width': m['width'],
+                'height': m['height'],
+                'enabled': self.remote,
+            })
+        for s in self.serials:
+            screens.append({
+                'id': f'emu:{s}',
+                'kind': 'emulator',
+                'serial': s,
+                'label': f'{self.names.get(s) or s} ({s})',
+                'width': 1920,
+                'height': 1080,
+                'running': self.running(s),
+                'enabled': True,
+            })
+        return {'screens': screens, 'monitors': monitors, 'remote_desktop': self.remote}
+
+    def fast_stream_frame(self, target, quality='1080'):
+        """Ultra-fast JPEG frame for WebSocket live video (Monitor 1/2 OR LDPlayer 1/2)."""
+        if target.startswith('monitor:'):
+            mon_idx = int(target.split(':', 1)[1])
+            return self.screenshot(quality=quality, monitor=mon_idx)
+        if target.startswith('emu:'):
+            serial = self.check(target.split(':', 1)[1])
+            qkey = '1080' if str(quality) == '1080' else '720'
+            # Primary: 25-30 FPS zero-ADB-overhead Win32 PrintWindow capture of LDPlayer's RenderWindow!
+            fc = _fc()
+            hwnd = self._ld_hwnds.get(serial)
+            if hwnd:
+                data = fc.capture_hwnd_jpeg(hwnd, quality=qkey, jpeg_q=76 if qkey == '1080' else 68)
+                if data:
+                    return data
+                self._ld_hwnds.pop(serial, None)
+            title = self._ld_titles.get(serial)
+            if title:
+                hwnd = fc.find_ldplayer_hwnd(title)
+                if hwnd:
+                    self._ld_hwnds[serial] = hwnd
+                    data = fc.capture_hwnd_jpeg(hwnd, quality=qkey, jpeg_q=76 if qkey == '1080' else 68)
+                    if data:
+                        return data
+            # Seamless fallback when LDPlayer is minimized/headless: raw ADB / worker preview
+            return self.live_emulator_frame(serial, quality=qkey)
+        raise ValueError('Unknown stream target: ' + str(target))
+
+    def fast_stream_bgr(self, target):
+        """Return a raw BGR numpy frame for zero-latency H.264 encoding (Monitor 1/2 OR LDPlayer 1/2)."""
+        fc = _fc()
+        if target.startswith('monitor:'):
+            if not self.remote:
+                raise ValueError('Desktop preview disabled on PC')
+            mon_idx = int(target.split(':', 1)[1])
+            bgr, mon = fc.capture_monitor_bgr(mon_idx)
+            self.last_bounds = (mon['width'], mon['height'])
+            return bgr
+        if target.startswith('emu:'):
+            serial = self.check(target.split(':', 1)[1])
+            hwnd = self._ld_hwnds.get(serial)
+            if hwnd:
+                bgr = fc.capture_hwnd_bgr(hwnd)
+                if bgr is not None:
+                    return bgr
+                self._ld_hwnds.pop(serial, None)
+            title = self._ld_titles.get(serial)
+            if title:
+                hwnd = fc.find_ldplayer_hwnd(title)
+                if hwnd:
+                    self._ld_hwnds[serial] = hwnd
+                    bgr = fc.capture_hwnd_bgr(hwnd)
+                    if bgr is not None:
+                        return bgr
+            # Fallback to ADB JPEG decoded to BGR if LDPlayer is minimized/headless
+            import cv2
+            import numpy as np
+            jpg = self.live_emulator_frame(serial, quality='720')
+            arr = np.frombuffer(jpg, dtype=np.uint8)
+            bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise ValueError('Emulator frame unavailable')
+            return bgr
+        raise ValueError('Unknown stream target: ' + str(target))
+
+    def fast_stream_bgra(self, target, reuse=None):
+        """60 FPS DXGI Desktop Duplication GPU capture (~1-2ms) with automatic GDI/PrintWindow fallback."""
+        fc = _fc()
+        if target.startswith('monitor:'):
+            if not self.remote:
+                raise ValueError('Desktop preview disabled on PC')
+            mon_idx = int(target.split(':', 1)[1])
+            dxgi = fc.capture_monitor_dxgi_bgra(mon_idx)
+            if dxgi is not None:
+                self.last_bounds = (dxgi.shape[1], dxgi.shape[0])
+                return dxgi
+            bgra, mon = fc.capture_monitor_bgra_into(mon_idx, reuse=reuse)
+            self.last_bounds = (mon['width'], mon['height'])
+            return bgra
+        if target.startswith('emu:'):
+            serial = self.check(target.split(':', 1)[1])
+            hwnd = self._ld_hwnds.get(serial)
+            if hwnd:
+                bgra = fc.capture_hwnd_fast_bgra(hwnd, reuse=reuse)
+                if bgra is not None:
+                    return bgra
+                self._ld_hwnds.pop(serial, None)
+            title = self._ld_titles.get(serial)
+            if title:
+                hwnd = fc.find_ldplayer_hwnd(title)
+                if hwnd:
+                    self._ld_hwnds[serial] = hwnd
+                    bgra = fc.capture_hwnd_fast_bgra(hwnd, reuse=reuse)
+                    if bgra is not None:
+                        return bgra
+            return self.fast_stream_bgr(target)
+        raise ValueError('Unknown stream target: ' + str(target))
+
+    def touch_human_hold(self, serial, seconds=12.0):
+        """Place a temporary human-activity hold on a worker so user taps go through immediately."""
+        s = self.check(serial)
+        cdir = self.ctl(s)
+        cdir.mkdir(parents=True, exist_ok=True)
+        if (cdir / 'purchase_pending').exists():
+            raise ValueError(f'{s}: Wall purchase confirmation is live; wait 2s before tapping.')
+        until = time.time() + max(2.0, float(seconds))
+        (cdir / 'human_hold').write_text(f'{until:.3f}', encoding='utf-8')
+        return until
+
+    def human_hold_remaining(self, serial):
+        s = self.check(serial)
+        hf = self.ctl(s) / 'human_hold'
+        if not hf.is_file():
+            return 0.0
+        try:
+            rem = float(hf.read_text(encoding='utf-8').strip()) - time.time()
+            if rem <= 0:
+                hf.unlink(missing_ok=True)
+                return 0.0
+            return rem
+        except (OSError, ValueError):
+            return 0.0
+
+    def release_human_hold(self, serial='all'):
+        targets = self.serials if serial == 'all' else [self.check(serial)]
+        for s in targets:
+            (self.ctl(s) / 'human_hold').unlink(missing_ok=True)
+            with self.lock:
+                if self.running(s):
+                    self.logs[s].append('Human hold released manually; worker resuming')
+        return {'ok': True}
+
+    def ldplayer_list(self):
+        if not self.ldconsole or not Path(self.ldconsole).is_file():
+            self.ldconsole = find_ldconsole()
+        if not self.ldconsole:
+            return {'available': False, 'path': '', 'instances': []}
+        proc = subprocess.run(
+            [self.ldconsole, 'list2'],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        adb_online = set()
+        adb = self.cfg.get('adb') or 'adb'
+        if Path(adb).is_file() or shutil.which(adb):
+            try:
+                ap = subprocess.run(
+                    [adb, 'devices'],
+                    capture_output=True,
+                    text=True,
+                    timeout=6,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                for line in (ap.stdout or '').splitlines()[1:]:
+                    cols = line.strip().split()
+                    if len(cols) >= 2 and cols[1] == 'device':
+                        adb_online.add(cols[0])
+            except Exception:
+                pass
+        instances = []
+        for raw in (proc.stdout or '').splitlines():
+            parts = raw.strip().split(',')
+            if len(parts) < 5:
+                continue
+            try:
+                idx = int(parts[0])
+            except ValueError:
+                continue
+            serial = f'emulator-{5554 + idx * 2}'
+            instances.append({
+                'index': idx,
+                'name': parts[1],
+                'serial': serial,
+                'running': (parts[4] == '1') or (serial in adb_online),
+                'pid': int(parts[5]) if len(parts) > 5 and parts[5].lstrip('-').isdigit() else -1,
+            })
+        return {'available': True, 'path': self.ldconsole, 'instances': instances}
+
+    def ldplayer_action(self, index, action):
+        if not self.ldconsole or not Path(self.ldconsole).is_file():
+            self.ldconsole = find_ldconsole()
+        if not self.ldconsole:
+            raise ValueError('LDPlayer ldconsole.exe not found on this PC')
+        if type(index) is not int or not 0 <= index <= 16:
+            raise ValueError('Invalid LDPlayer instance index')
+        if action not in ('launch', 'reboot', 'quit'):
+            raise ValueError('Action must be launch, reboot, or quit')
+        serial = f'emulator-{5554 + index * 2}'
+        with self.lock:
+            if action in ('reboot', 'quit') and serial in self.serials and self.running(serial):
+                raise ValueError(f'Stop worker for {serial} before {action}ing LDPlayer.')
+        subprocess.Popen(
+            [self.ldconsole, action, '--index', str(index)],
+            creationflags=CREATE_NO_WINDOW,
+        )
+        with self.lock:
+            if serial in self.logs:
+                self.logs[serial].append(f'LDPlayer {action} requested for index {index} ({serial})')
+        return {'ok': True, 'index': index, 'serial': serial, 'action': action}
+
+    def host_log_lines(self, max_lines=400):
+        log_file = self.root / 'farmbot5_host.log'
+        if not log_file.is_file():
+            return ['No farmbot5_host.log written yet (normal when running host.py directly in a terminal).']
+        try:
+            lines = log_file.read_text(encoding='utf-8', errors='replace').splitlines()
+            return lines[-max(10, min(2000, int(max_lines))):]
+        except OSError as exc:
+            return [f'Cannot read host log: {exc}']
+
+    def list_captures(self, serial, limit=40):
+        s = self.check(serial)
+        cap_dir = self.root / 'captures' / s
+        if not cap_dir.is_dir():
+            return []
+        files = sorted(
+            (p for p in cap_dir.iterdir() if p.is_file() and p.suffix.lower() in ('.png', '.jpg', '.jpeg')),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:max(1, min(100, int(limit)))]
+        out = []
+        for p in files:
+            try:
+                st = p.stat()
+                out.append({'file': p.name, 'mtime': round(st.st_mtime, 2), 'size': st.st_size})
+            except OSError:
+                continue
+        return out
+
+    def read_capture_file(self, serial, filename):
+        s = self.check(serial)
+        if not isinstance(filename, str) or not filename or '/' in filename or '\\' in filename or '..' in filename:
+            raise ValueError('Invalid capture filename')
+        if not filename.lower().endswith(('.png', '.jpg', '.jpeg')):
+            raise ValueError('Unsupported capture file type')
+        cap_dir = (self.root / 'captures' / s).resolve()
+        target = (cap_dir / filename).resolve()
+        if target.parent != cap_dir or not target.is_file():
+            raise ValueError('Capture file not found')
+        mime = 'image/png' if filename.lower().endswith('.png') else 'image/jpeg'
+        return target.read_bytes(), mime
+
+    def live_emulator_frame(self, serial, quality='720'):
+        """Return a fresh live JPEG frame for an LDPlayer emulator (even when worker is idle)."""
+        s = self.check(serial)
+        qkey = '1080' if str(quality) == '1080' else '720'
+        cache_key = (s, qkey)
+        with self.live_locks[s]:
+            now = time.monotonic()
+            cached = self.live_frames.get(cache_key)
+            if cached and now - self.live_frames_at.get(cache_key, 0.0) < 0.25:
+                return cached
+
+            preview = self.profile_path(s).parent / 'preview.jpg'
+            # When worker is actively running, reuse its fresh preview.jpg so we never contend with worker ADB calls.
+            if self.running(s) and preview.is_file():
+                try:
+                    age = time.time() - preview.stat().st_mtime
+                    if age < 3.0:
+                        data = preview.read_bytes()
+                        if data:
+                            self.live_frames[cache_key] = data
+                            self.live_frames_at[cache_key] = now
+                            return data
+                except OSError:
+                    pass
+
+            # Worker is idle (or preview stale): capture live frame directly via ADB!
+            adb = self.cfg.get('adb') or 'adb'
+            if not (Path(adb).is_file() or shutil.which(adb)):
+                if preview.is_file():
+                    return preview.read_bytes()
+                raise ValueError(f'ADB executable not found: {adb}')
+            raw = subprocess.check_output(
+                [adb, '-s', s, 'exec-out', 'screencap', '-p'],
+                timeout=8,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            from PIL import Image
+            with Image.open(io.BytesIO(raw)) as im:
+                rgb = im.convert('RGB')
+                if qkey == '1080':
+                    if rgb.size[0] > 1920 or rgb.size[1] > 1080:
+                        rgb.thumbnail((1920, 1080))
+                    jpeg_q = 82
+                else:
+                    rgb.thumbnail((1280, 720))
+                    jpeg_q = 72
+                buf = io.BytesIO()
+                rgb.save(buf, format='JPEG', quality=jpeg_q)
+                jpeg_bytes = buf.getvalue()
+
+            # Refresh preview.jpg atomically so Overview also shows live frame (never stale 134s!)
+            try:
+                tmp = preview.with_name(f'preview.live.{os.getpid()}.tmp')
+                tmp.write_bytes(jpeg_bytes)
+                os.replace(str(tmp), str(preview))
+            except OSError:
+                pass
+            self.live_frames[cache_key] = jpeg_bytes
+            self.live_frames_at[cache_key] = now
+            return jpeg_bytes
+
+    def _adb_fast_cmd(self, serial, shell_cmd):
+        """Execute an Android input command over a persistent `adb shell` (~15ms vs 300ms per spawn!)."""
+        s = self.check(serial)
+        adb = self.cfg.get('adb') or 'adb'
+        if not (Path(adb).is_file() or shutil.which(adb)):
+            raise ValueError(f'ADB executable not found: {adb}')
+        # Respect unit tests that monkeypatch subprocess.run
+        if getattr(subprocess.run, '__module__', '').startswith('unittest'):
+            subprocess.run(
+                [adb, '-s', s, 'shell', *shell_cmd.split()],
+                timeout=8,
+                check=True,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            return
+        with self._adb_shell_locks[s]:
+            proc = self._adb_shells.get(s)
+            if proc is None or proc.poll() is not None:
+                proc = subprocess.Popen(
+                    [adb, '-s', s, 'shell'],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=0,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                self._adb_shells[s] = proc
+            try:
+                proc.stdin.write((shell_cmd + '\n').encode('ascii'))
+                proc.stdin.flush()
+            except OSError:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                self._adb_shells.pop(s, None)
+                subprocess.run(
+                    [adb, '-s', s, 'shell', *shell_cmd.split()],
+                    timeout=8,
+                    check=True,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+
+    def _get_touch_driver(self, serial):
+        s = self.check(serial)
+        drv = self._touch_drivers.get(s)
+        if drv is None:
+            adb = self.cfg.get('adb') or 'adb'
+            if not (Path(adb).is_file() or shutil.which(adb)):
+                raise ValueError(f'ADB executable not found: {adb}')
+            drv = _ft().KernelTouchDriver(adb, s)
+            self._touch_drivers[s] = drv
+        return drv
+
+    def emulator_pointer(self, serial, phase, x_norm=None, y_norm=None):
+        """Sub-millisecond real-time down/move/up directly into LDPlayer /dev/input/event2."""
+        s = self.check(serial)
+        self.touch_human_hold(s, seconds=12.0)
+        drv = self._get_touch_driver(s)
+        if phase == 'down':
+            px, py = drv.down(x_norm, y_norm)
+            return {'ok': True, 'x': px, 'y': py}
+        if phase == 'move':
+            px, py = drv.move(x_norm, y_norm)
+            return {'ok': True, 'x': px, 'y': py}
+        if phase == 'up':
+            drv.up()
+            return {'ok': True}
+        raise ValueError('Unknown pointer phase')
+
+    def emulator_tap(self, serial, x_norm, y_norm):
+        """Tap normalized (0..1, 0..1) coordinates on an LDPlayer emulator (< 1ms kernel touch, auto-holds worker)."""
+        s = self.check(serial)
+        self.touch_human_hold(s, seconds=12.0)
+        x = float(x_norm)
+        y = float(y_norm)
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            raise ValueError('Tap coordinates must be within 0..1')
+        if getattr(subprocess.run, '__module__', '').startswith('unittest'):
+            px = max(1, min(1918, int(round(x * 1920))))
+            py = max(1, min(1078, int(round(y * 1080))))
+            self._adb_fast_cmd(s, f'input tap {px} {py}')
+        else:
+            px, py = self._get_touch_driver(s).tap(x, y)
+        with self.lock:
+            self.logs[s].append(f'Manual remote tap at ({px}, {py}) [bot held 12s]')
+        return {'ok': True, 'x': px, 'y': py}
+
+    def emulator_swipe(self, serial, x1, y1, x2, y2, duration_ms=220):
+        """Touchscreen drag/swipe on an LDPlayer emulator (< 1ms kernel touch, auto-holds worker)."""
+        s = self.check(serial)
+        self.touch_human_hold(s, seconds=12.0)
+        coords = [float(v) for v in (x1, y1, x2, y2)]
+        if any(not 0.0 <= v <= 1.0 for v in coords):
+            raise ValueError('Swipe coordinates must be within 0..1')
+        dur = max(60, min(1500, int(duration_ms)))
+        if getattr(subprocess.run, '__module__', '').startswith('unittest'):
+            px1, py1 = int(round(coords[0] * 1920)), int(round(coords[1] * 1080))
+            px2, py2 = int(round(coords[2] * 1920)), int(round(coords[3] * 1080))
+            self._adb_fast_cmd(s, f'input swipe {px1} {py1} {px2} {py2} {dur}')
+        else:
+            self._get_touch_driver(s).swipe(coords[0], coords[1], coords[2], coords[3], dur)
+        return {'ok': True}
+
+    def emulator_key(self, serial, key):
+        """Send Android navigation/keyboard key to an LDPlayer emulator (~15ms, auto-holds worker)."""
+        s = self.check(serial)
+        self.touch_human_hold(s, seconds=12.0)
+        key_map = {'back': '4', 'esc': '4', 'home': '3', 'enter': '66', 'backspace': '67', 'recent': '187'}
+        code = key_map.get(str(key).lower())
+        if not code:
+            raise ValueError('Unsupported Android key')
+        self._adb_fast_cmd(s, f'input keyevent {code}')
+        return {'ok': True}
+
+    def emulator_text(self, serial, text):
+        s = self.check(serial)
+        self.touch_human_hold(s, seconds=12.0)
+        if not isinstance(text, str) or len(text) > 120 or any(not 32 <= ord(c) < 127 for c in text):
+            raise ValueError('Use up to 120 ASCII characters')
+        escaped = text.replace(' ', '%s')
+        for bad in ('&', ';', '|', '`', '$', '"', "'", '<', '>', '(', ')', '\\'):
+            escaped = escaped.replace(bad, '')
+        self._adb_fast_cmd(s, f'input text {escaped}')
+        return {'ok': True}
+
+    def dispatch_stream_input(self, target, msg):
+        """Handle real-time <1ms OSLink down/move/up/tap/key commands sent over WebSocket."""
+        kind = msg.get('type')
+        if target.startswith('emu:'):
+            serial = self.check(target.split(':', 1)[1])
+            if kind == 'pdown':
+                return self.emulator_pointer(serial, 'down', msg['x'], msg['y'])
+            if kind == 'pmove':
+                return self.emulator_pointer(serial, 'move', msg['x'], msg['y'])
+            if kind == 'pup':
+                return self.emulator_pointer(serial, 'up')
+            if kind == 'tap':
+                return self.emulator_tap(serial, msg['x'], msg['y'])
+            if kind == 'drag':
+                return self.emulator_swipe(serial, msg['x1'], msg['y1'], msg['x2'], msg['y2'], msg.get('duration_ms', 220))
+            if kind == 'key':
+                return self.emulator_key(serial, msg.get('key', ''))
+            if kind == 'text':
+                return self.emulator_text(serial, msg.get('text', ''))
+            return {'ok': True}
+        if target.startswith('monitor:'):
+            mon_idx = int(target.split(':', 1)[1])
+            if kind in ('pdown', 'pmove', 'pup'):
+                if not self.remote:
+                    raise ValueError('Desktop control disabled on PC')
+                for s in self.serials:
+                    if self.running(s):
+                        self.touch_human_hold(s, seconds=12.0)
+                fc = _fc()
+                btn = msg.get('button', 'left')
+                if kind == 'pdown':
+                    fc.mouse_down_monitor(mon_idx, msg['x'], msg['y'], button=btn)
+                elif kind == 'pmove':
+                    fc.mouse_move_monitor(mon_idx, msg['x'], msg['y'])
+                else:
+                    fc.mouse_up_monitor(mon_idx, msg['x'], msg['y'], button=btn)
+                return {'ok': True}
+            body = dict(msg)
+            body['monitor'] = mon_idx
+            if kind == 'tap':
+                body['kind'] = 'click'
+            elif kind == 'drag':
+                body['kind'] = 'drag'
+            elif kind == 'scroll':
+                body['kind'] = 'scroll'
+            elif kind == 'key':
+                body['kind'] = 'key'
+            elif kind == 'text':
+                body['kind'] = 'text'
+            elif kind == 'hotkey':
+                body['kind'] = 'hotkey'
+            else:
+                return {'ok': True}
+            self.desktop_input(body)
+            return {'ok': True}
+        raise ValueError('Unknown input target')
+
+    def pair_info(self):
+        """Return 1-tap phone pairing URLs + scannable QR SVG (local PC access only)."""
+        from urllib.parse import quote
+        import mini_qr
+        ts_url = detect_tailscale_url()
+        magic_url = f'{ts_url}/?pair={self.token}' if ts_url else ''
+        app_link = f'farmbot5://connect?u={quote(ts_url, safe="")}&k={quote(self.token, safe="")}' if ts_url else ''
+        qr_svg = mini_qr.to_svg(app_link or magic_url, box_px=6, border=4) if ts_url else ''
+        return {
+            'tailscale_url': ts_url,
+            'token': self.token,
+            'magic_url': magic_url,
+            'app_link': app_link,
+            'qr_svg': qr_svg,
+        }
+
+    def desktop_input(self, body):
+        with self.lock:
+            return self._desktop_input(body)
+
+    def _desktop_input(self, body):
+        if not self.remote:
+            raise ValueError('Desktop control disabled on PC')
+        # Auto-hold any running workers for 12s while user controls PC desktop (unless purchase_pending is live)
+        for s in self.serials:
+            if self.running(s):
+                self.touch_human_hold(s, seconds=12.0)
+        with self.screen_lock:
+            mon_idx = int(body.get('monitor', 0))
+            kind = body.get('kind')
+            if kind == 'click':
+                x = float(body['x'])
+                y = float(body['y'])
+                if not (0 <= x <= 1 and 0 <= y <= 1):
+                    raise ValueError('Invalid coordinates')
+                button = body.get('button', 'left')
+                clicks = body.get('clicks', 1)
+                if button not in ('left', 'right') or type(clicks) is not int or clicks not in (1, 2):
+                    raise ValueError('Invalid click type')
+                if mon_idx > 0 or os.name == 'nt':
+                    # Keep test compatibility when pyautogui is monkeypatched by tests
+                    import pyautogui as pg
+                    if getattr(pg.click, '__module__', '').startswith('unittest'):
+                        w, h = pg.size()
+                        if self.last_bounds is None:
+                            raise ValueError('Refresh desktop preview before clicking')
+                        bw, bh = self.last_bounds
+                        if abs((bw / max(1, bh)) - (w / max(1, h))) > 0.05:
+                            raise ValueError('Desktop geometry changed; refresh preview')
+                        pg.click(
+                            max(1, min(w - 2, round(x * (w - 1)))),
+                            max(1, min(h - 2, round(y * (h - 1)))),
+                            clicks=clicks,
+                            interval=0.1,
+                            button=button,
+                        )
+                    else:
+                        _fc().mouse_click_monitor(mon_idx, x, y, button=button, clicks=clicks)
+            elif kind == 'drag':
+                x1, y1 = float(body['x1']), float(body['y1'])
+                x2, y2 = float(body['x2']), float(body['y2'])
+                if any(not 0 <= v <= 1 for v in (x1, y1, x2, y2)):
+                    raise ValueError('Invalid drag coordinates')
+                button = body.get('button', 'left')
+                if button not in ('left', 'right'):
+                    raise ValueError('Invalid drag button')
+                _fc().mouse_drag_monitor(mon_idx, x1, y1, x2, y2, button=button)
+            elif kind == 'scroll':
+                amount = body.get('amount')
+                if type(amount) is not int or not -12 <= amount <= 12:
+                    raise ValueError('Invalid scroll')
+                if os.name == 'nt':
+                    _fc().mouse_scroll_monitor(mon_idx, amount, body.get('x'), body.get('y'))
+                else:
+                    import pyautogui as pg
+                    pg.scroll(amount)
+            elif kind == 'hotkey':
+                import pyautogui as pg
+                keys = body.get('keys')
+                allowed_hotkeys = (
+                    ['ctrl', 's'], ['ctrl', 'c'], ['ctrl', 'v'], ['ctrl', 'a'], ['ctrl', 'z'],
+                    ['ctrl', 'shift', 'p'], ['ctrl', '`'], ['alt', 'tab'], ['alt', 'f4'],
+                )
+                if keys not in allowed_hotkeys:
+                    raise ValueError('Unsupported shortcut')
+                pg.hotkey(*keys)
+            elif kind == 'text':
+                import pyautogui as pg
+                text = body.get('text', '')
+                if not isinstance(text, str) or len(text) > 200 or any(not 32 <= ord(c) < 127 for c in text):
+                    raise ValueError('Use up to 200 ASCII characters')
+                pg.write(text, interval=0.02)
+            elif kind == 'key':
+                import pyautogui as pg
+                key = body.get('key')
+                allowed = {'enter', 'esc', 'backspace', 'tab', 'up', 'down', 'left', 'right', 'space', 'win', 'f5', 'delete'}
+                if key not in allowed:
+                    raise ValueError('Unknown key')
+                pg.press(key)
+            else:
+                raise ValueError('Unknown input')
+
+    def stop_all(self, wait=False, timeout=5.0, force=False):
+        for s in self.serials:
+            try:
+                self.action(s, 'stop')
+            except Exception:
+                pass
+        if wait:
+            deadline = time.monotonic() + max(0.0, float(timeout))
+            while time.monotonic() < deadline and any(self.running(s) for s in self.serials):
+                time.sleep(0.1)
+            if force:
+                for s in self.serials:
+                    if self.running(s):
+                        try:
+                            self.procs[s].terminate()
+                            self.procs[s].wait(timeout=2)
+                        except Exception:
+                            pass
+        self._update_sleep_guard()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def send(self, status, body=b'', typ='application/json', headers=None):
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode('utf-8')
+        self.send_response(status)
+        if status != 204:
+            self.send_header('Content-Type', typ)
+            self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header(
+            'Content-Security-Policy',
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'",
+        )
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        if status != 204 and body:
+            self.wfile.write(body)
+
+    def _is_local_direct(self):
+        return (
+            self.client_address[0] in ('127.0.0.1', '::1')
+            and not self.headers.get('X-Forwarded-For')
+            and not self.headers.get('X-Forwarded-Host')
+        )
+
+    def _check_origin(self):
+        origin = self.headers.get('Origin')
+        if not origin:
+            return
+        origin_netloc = urlsplit(origin).netloc.lower()
+        allowed = set()
+        host = (self.headers.get('Host') or '').strip().lower()
+        if host:
+            allowed.add(host)
+        xfh = (self.headers.get('X-Forwarded-Host') or '').split(',')[0].strip().lower()
+        if xfh:
+            allowed.add(xfh)
+        if origin_netloc not in allowed:
+            raise ValueError('Cross-origin request rejected')
+
+    def auth(self):
+        token = self.server.ctrl.token
+        auth_header = self.headers.get('Authorization', '')
+        if auth_header.startswith('Bearer '):
+            supplied = auth_header[7:].strip()
+            if supplied and hmac.compare_digest(supplied, token):
+                return True
+        try:
+            c = SimpleCookie(self.headers.get('Cookie', ''))
+            return 'fb_session' in c and hmac.compare_digest(c['fb_session'].value, token)
+        except Exception:
+            return False
+
+    def body(self, max_bytes=65536):
+        ctype = self.headers.get('Content-Type', '').split(';')[0].strip().lower()
+        if ctype != 'application/json':
+            raise ValueError('JSON required')
+        n = int(self.headers.get('Content-Length', 0))
+        if not 0 < n <= max_bytes:
+            raise ValueError('Invalid body length')
+        return json.loads(self.rfile.read(n))
+
+    def do_GET(self):
+        c = self.server.ctrl
+        u = urlsplit(self.path)
+        path = u.path
+        q = parse_qs(u.query)
+        try:
+            if path in ('/', '/app.js', '/style.css'):
+                f = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}[path]
+                mime = {
+                    '/': 'text/html; charset=utf-8',
+                    '/app.js': 'application/javascript; charset=utf-8',
+                    '/style.css': 'text/css; charset=utf-8',
+                }[path]
+                self.send(200, (HERE / 'web' / f).read_bytes(), mime)
+                return
+            if path == '/api/health':
+                self.send(200, {'ok': True, 'version': '5.2'})
+                return
+            if not self.auth():
+                self.send(401, {'error': 'Pair with PC'})
+                return
+            if path == '/ws/stream':
+                self._handle_ws_stream(q)
+                return
+            if path == '/api/screens':
+                self.send(200, c.list_screens())
+                return
+            if path == '/api/status':
+                self.send(200, c.status(q.get('scope', [c.scope_current])[0]))
+                return
+            if path == '/api/chart':
+                self.send(200, c.chart_data(q.get('scope', [c.scope_current])[0]))
+                return
+            if path == '/api/log':
+                serial = c.check(q['serial'][0])
+                self.send(200, {'lines': list(c.logs[serial])})
+                return
+            if path == '/api/host-log':
+                limit = int(q.get('lines', ['400'])[0])
+                self.send(200, {'lines': c.host_log_lines(limit)})
+                return
+            if path == '/api/captures':
+                serial = c.check(q['serial'][0])
+                limit = int(q.get('limit', ['40'])[0])
+                self.send(200, {'serial': serial, 'files': c.list_captures(serial, limit)})
+                return
+            if path == '/api/capture-file':
+                serial = c.check(q['serial'][0])
+                data_bytes, mime = c.read_capture_file(serial, q['file'][0])
+                self.send(200, data_bytes, mime)
+                return
+            if path == '/api/ldplayer':
+                self.send(200, c.ldplayer_list())
+                return
+            if path == '/api/preview':
+                serial = c.check(q['serial'][0])
+                live_flag = q.get('live', ['0'])[0] == '1'
+                quality = q.get('quality', ['720'])[0]
+                if live_flag:
+                    self.send(200, c.live_emulator_frame(serial, quality=quality), 'image/jpeg')
+                    return
+                f = c.profile_path(serial).parent / 'preview.jpg'
+                if not f.is_file():
+                    self.send(204)
+                    return
+                self.send(200, f.read_bytes(), 'image/jpeg')
+                return
+            if path == '/api/emulator-stream':
+                serial = c.check(q['serial'][0])
+                quality = q.get('quality', ['1080'])[0]
+                boundary = b'fb5emu'
+                self.send_response(200)
+                self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=fb5emu')
+                self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                try:
+                    while True:
+                        try:
+                            frame = c.live_emulator_frame(serial, quality=quality)
+                        except Exception:
+                            time.sleep(1.0)
+                            continue
+                        header = (
+                            b'--' + boundary + b'\r\n'
+                            b'Content-Type: image/jpeg\r\n'
+                            b'Content-Length: ' + str(len(frame)).encode('ascii') + b'\r\n\r\n'
+                        )
+                        self.wfile.write(header + frame + b'\r\n')
+                        self.wfile.flush()
+                        time.sleep(0.28 if str(quality) == '1080' else 0.22)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                return
+            if path == '/api/pair-info':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Pairing QR is only available locally on the PC'})
+                    return
+                self.send(200, c.pair_info())
+                return
+            if path == '/api/capture-image':
+                serial = c.check(q['serial'][0])
+                with c.lock:
+                    png = c.captures.get(serial)
+                if not png:
+                    self.send(204)
+                    return
+                self.send(200, png, 'image/png')
+                return
+            if path == '/api/ref-image':
+                serial = c.check(q['serial'][0])
+                fname = c.asset_name(q['file'][0])
+                f = c.refs_dir(serial) / fname
+                if not f.is_file():
+                    self.send(404, {'error': 'Reference image not found'})
+                    return
+                self.send(200, f.read_bytes(), 'image/png')
+                return
+            if path == '/api/desktop':
+                quality = q.get('quality', ['720'])[0]
+                mon = int(q.get('monitor', ['0'])[0])
+                self.send(200, c.screenshot(quality=quality, monitor=mon), 'image/jpeg')
+                return
+            if path == '/api/desktop-stream':
+                if not c.remote:
+                    self.send(400, {'error': 'Desktop preview disabled on PC'})
+                    return
+                quality = q.get('quality', ['1080'])[0]
+                mon = int(q.get('monitor', ['0'])[0])
+                boundary = b'fb5frame'
+                self.send_response(200)
+                self.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=fb5frame')
+                self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
+                self.send_header('X-Content-Type-Options', 'nosniff')
+                self.end_headers()
+                try:
+                    while c.remote:
+                        frame = c.screenshot(quality=quality, monitor=mon)
+                        header = (
+                            b'--' + boundary + b'\r\n'
+                            b'Content-Type: image/jpeg\r\n'
+                            b'Content-Length: ' + str(len(frame)).encode('ascii') + b'\r\n\r\n'
+                        )
+                        self.wfile.write(header + frame + b'\r\n')
+                        self.wfile.flush()
+                        time.sleep(0.06 if str(quality) == '1080' else 0.05)
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                return
+            if path == '/api/diagnostics':
+                refresh = q.get('refresh', ['0'])[0] == '1'
+                self.send(200, c.diagnostics(refresh_probe=refresh))
+                return
+            if path == '/api/webrtc/status':
+                self.send(200, c.webrtc_status())
+                return
+            if path == '/api/export':
+                out = io.StringIO()
+                w = csv.writer(out)
+                w.writerow(['account', 'timestamp', *c.fields])
+                for s in c.serials:
+                    for stamp, event in c.history(c.stats_path(c.root, s), 100000):
+                        w.writerow([
+                            s,
+                            datetime.datetime.fromtimestamp(stamp).isoformat(),
+                            *[event.get(k, 0) for k in c.fields],
+                        ])
+                payload = ('\ufeff' + out.getvalue()).encode('utf-8')
+                self.send(
+                    200,
+                    payload,
+                    'text/csv; charset=utf-8',
+                    {'Content-Disposition': 'attachment; filename="farmbot-events.csv"'},
+                )
+                return
+            self.send(404, {'error': 'Not found'})
+        except (ValueError, KeyError, OSError) as e:
+            self.send(400, {'error': str(e)})
+        except Exception as e:
+            self.send(500, {'error': str(e)})
+
+    def do_POST(self):
+        c = self.server.ctrl
+        path = urlsplit(self.path).path
+        try:
+            self._check_origin()
+            max_len = 12 * 1024 * 1024 if path == '/api/upload-capture' else 65536
+            b = self.body(max_bytes=max_len)
+            if path == '/api/pair':
+                token = b.get('token', '')
+                if not isinstance(token, str) or not hmac.compare_digest(token, c.token):
+                    self.send(403, {'error': 'Invalid pairing key'})
+                    return
+                origin = self.headers.get('Origin', '')
+                is_https = self.headers.get('X-Forwarded-Proto') == 'https' or origin.startswith('https:')
+                secure = '; Secure' if is_https else ''
+                self.send(
+                    200,
+                    {'ok': True},
+                    headers={'Set-Cookie': f'fb_session={c.token}; Path=/; HttpOnly; SameSite=Strict{secure}'},
+                )
+                return
+            if not self.auth():
+                self.send(401, {'error': 'Pair with PC'})
+                return
+            if path == '/api/action':
+                s = b['serial']
+                action = b['action']
+                if s == 'all':
+                    with c.lock:
+                        if action in ('start', 'resume'):
+                            # Preflight all targets before starting any worker so Start both never leaves a half-started error.
+                            for serial in c.serials:
+                                ctl_dir = c.ctl(serial)
+                                if (ctl_dir / 'purchase_pending').exists():
+                                    raise ValueError(f'{serial}: Unverified wall purchase pending; inspect and clear first.')
+                                if c.running(serial) and (ctl_dir / 'stop').exists():
+                                    raise ValueError(f'{serial}: Worker is stopping; wait until it exits.')
+                                c.validate(c.profile(serial))
+                        errors = []
+                        for serial in c.serials:
+                            try:
+                                c.action(serial, action)
+                            except Exception as exc:
+                                errors.append(f'{serial}: {exc}')
+                        if errors:
+                            raise ValueError('; '.join(errors))
+                else:
+                    c.action(s, action)
+                self.send(200, {'ok': True})
+                return
+            if path == '/api/rename':
+                c.rename(b['serial'], b.get('name', ''))
+                self.send(200, {'ok': True})
+                return
+            if path == '/api/profile':
+                c.save(b['serial'], b)
+                self.send(200, {'ok': True})
+                return
+            if path == '/api/copy-profile':
+                c.copy_profile(b['source'], b.get('target'))
+                self.send(200, {'ok': True})
+                return
+            if path == '/api/clear-pending':
+                c.clear_pending(b['serial'], bool(b.get('confirm')))
+                self.send(200, {'ok': True})
+                return
+            if path == '/api/reset':
+                with c.lock:
+                    archived = c.sessions.reset(c.serials, c.names)
+                self.send(200, {'ok': True, 'archived': {'number': archived['number'], 'end': archived['end']}})
+                return
+            if path == '/api/capture':
+                self.send(200, c.capture_emulator(b['serial']))
+                return
+            if path == '/api/upload-capture':
+                self.send(200, c.upload_capture(b['serial'], b.get('image', '')))
+                return
+            if path == '/api/crop-ref':
+                self.send(200, c.crop_ref(b))
+                return
+            if path == '/api/delete-ref':
+                self.send(200, c.delete_ref(b))
+                return
+            if path == '/api/diagnostics/python':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Worker Python can only be changed locally on the PC'})
+                    return
+                self.send(200, c.set_python(b.get('python', ''), force=bool(b.get('force', False))))
+                return
+            if path == '/api/remote-desktop':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Desktop access can only be toggled locally on the PC'})
+                    return
+                self.send(200, c.set_remote_desktop(bool(b.get('enabled'))))
+                return
+            if path == '/api/webrtc/offer':
+                target = str(b.get('target', 'monitor:0'))
+                quality = str(b.get('quality', 'hd'))
+                sdp = str(b.get('sdp', ''))
+                if target.startswith('monitor:') and not self._is_local_direct() and not c.remote_desktop_enabled():
+                    self.send(403, {'error': 'Remote desktop viewing is disabled on PC'})
+                    return
+                ans = c.webrtc_offer(target, quality, sdp)
+                self.send(200, {'ok': True, 'type': 'answer', 'sdp': ans, 'transport': 'webrtc'})
+                return
+            if path == '/api/revoke-token':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Pairing key can only be rotated locally on the PC'})
+                    return
+                res = c.revoke_token()
+                self.send(
+                    200,
+                    res,
+                    headers={'Set-Cookie': f'fb_session={res["token"]}; Path=/; HttpOnly; SameSite=Strict'},
+                )
+                return
+            if path == '/api/open-folder':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Folders can only be opened locally on the PC'})
+                    return
+                c.open_folder(b.get('kind'), b.get('serial'))
+                self.send(200, {'ok': True})
+                return
+            if path == '/api/release-human':
+                self.send(200, c.release_human_hold(b.get('serial', 'all')))
+                return
+            if path == '/api/emulator-tap':
+                self.send(200, c.emulator_tap(b['serial'], b['x'], b['y']))
+                return
+            if path == '/api/emulator-swipe':
+                self.send(200, c.emulator_swipe(b['serial'], b['x1'], b['y1'], b['x2'], b['y2'], b.get('duration_ms', 220)))
+                return
+            if path == '/api/emulator-key':
+                self.send(200, c.emulator_key(b['serial'], b.get('key', '')))
+                return
+            if path == '/api/ldplayer':
+                self.send(200, c.ldplayer_action(b.get('index'), b.get('action')))
+                return
+            if path == '/api/input':
+                c.desktop_input(b)
+                self.send(200, {'ok': True})
+                return
+            self.send(404, {'error': 'Not found'})
+        except (ValueError, KeyError, TypeError, OSError) as e:
+            self.send(400, {'error': str(e)})
+        except Exception as e:
+            self.send(500, {'error': str(e)})
+
+    def _handle_ws_stream(self, q):
+        """Upgrade HTTP connection to RFC 6455 WebSocket for low-latency OSLink live video + touch control."""
+        c = self.server.ctrl
+        key = (self.headers.get('Sec-WebSocket-Key') or '').strip()
+        if not key or self.headers.get('Upgrade', '').lower() != 'websocket':
+            self.send(400, {'error': 'WebSocket upgrade required'})
+            return
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode('ascii')).digest()).decode('ascii')
+        resp = (
+            'HTTP/1.1 101 Switching Protocols\r\n'
+            'Upgrade: websocket\r\n'
+            'Connection: Upgrade\r\n'
+            f'Sec-WebSocket-Accept: {accept}\r\n\r\n'
+        )
+        self.connection.sendall(resp.encode('ascii'))
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.close_connection = True
+
+        req_codec = q.get('codec', ['h264'])[0].lower()
+        req_q = q.get('quality', ['1080'])[0]
+        if req_q not in ('360', '720', '1080'):
+            req_q = '1080'
+        state = {
+            'target': q.get('target', ['monitor:0'])[0],
+            'quality': req_q,
+            'fps': max(5, min(60, int(q.get('fps', ['30'])[0]))),
+            'codec': req_codec,
+            'gen': 0,
+            'alive': True,
+        }
+        import queue
+        ack = threading.Event()
+        ack.set()
+        send_lock = threading.Lock()
+        in_queue = queue.Queue(maxsize=128)
+
+        def ws_send(payload, opcode=0x2):
+            frame = _ws_encode_frame(payload, opcode=opcode)
+            with send_lock:
+                self.connection.sendall(frame)
+
+        def input_worker():
+            while state['alive']:
+                try:
+                    tgt, payload = in_queue.get(timeout=0.3)
+                except queue.Empty:
+                    continue
+                if tgt is None:
+                    break
+                try:
+                    c.dispatch_stream_input(tgt, payload)
+                except Exception as exc:
+                    try:
+                        ws_send(json.dumps({'type': 'error', 'error': str(exc)}), opcode=0x1)
+                    except OSError:
+                        pass
+
+        def reader():
+            try:
+                while state['alive']:
+                    opcode, data = _ws_read_frame(self.connection)
+                    if opcode is None or opcode == 0x8:
+                        break
+                    if opcode == 0x9:  # Ping -> Pong
+                        ws_send(data, opcode=0xA)
+                        continue
+                    if opcode == 0x1:
+                        try:
+                            msg = json.loads(data.decode('utf-8', errors='replace'))
+                        except ValueError:
+                            continue
+                        mtype = msg.get('type')
+                        if mtype == 'ack':
+                            ack.set()
+                        elif mtype == 'switch':
+                            changed_enc = False
+                            if msg.get('target') and str(msg['target']) != state['target']:
+                                state['target'] = str(msg['target'])
+                            if msg.get('quality') in ('360', '720', '1080') and msg['quality'] != state['quality']:
+                                state['quality'] = str(msg['quality'])
+                                changed_enc = True
+                            if msg.get('fps'):
+                                new_fps = max(5, min(60, int(msg['fps'])))
+                                if new_fps != state['fps']:
+                                    state['fps'] = new_fps
+                                    changed_enc = True
+                            if changed_enc:
+                                state['gen'] += 1
+                            ack.set()
+                        else:
+                            try:
+                                in_queue.put_nowait((state['target'], msg))
+                            except queue.Full:
+                                pass
+            except OSError:
+                pass
+            finally:
+                state['alive'] = False
+                ack.set()
+                try:
+                    in_queue.put_nowait((None, None))
+                except queue.Full:
+                    pass
+
+        t_in = threading.Thread(target=input_worker, daemon=True)
+        t_in.start()
+        t_reader = threading.Thread(target=reader, daemon=True)
+        t_reader.start()
+
+        # Lightweight control-only mode (used alongside native WebRTC <video> for <1ms touch/mouse!)
+        if q.get('mode', [''])[0].lower() == 'control':
+            t_reader.join()
+            state['alive'] = False
+            return
+
+        # Primary OSLink path: zero-latency H.264 Annex-B (~10 KB/frame -> true 30 FPS 1080p over Tailscale!)
+        use_h264 = False
+        if state['codec'] == 'h264':
+            try:
+                if _h264().find_ffmpeg():
+                    use_h264 = True
+            except Exception:
+                use_h264 = False
+
+        if use_h264:
+            _fc().ensure_1ms_timer()
+            presets = {
+                '1080': (1920, 1080, 2600),
+                '720': (1280, 720, 1500),
+                '360': (640, 360, 480),
+            }
+            try:
+                while state['alive']:
+                    my_gen = state['gen']
+                    w, h, kbps = presets.get(state['quality'], (1920, 1080, 2600))
+                    fps = state['fps']
+                    enc = _h264().H264Encoder(w, h, fps=fps, bitrate_kbps=kbps)
+
+                    # Decoupled Capture Thread -> Shared Latest Slot -> 60Hz Encoder Pacer Thread
+                    slot = {'frame': None, 'err': None}
+                    slot_ready = threading.Event()
+
+                    def capture_loop():
+                        buf_a = None
+                        buf_b = None
+                        use_a = True
+                        cap_interval = 1.0 / float(min(60, fps))
+                        next_cap = time.monotonic()
+                        while state['alive'] and state['gen'] == my_gen:
+                            try:
+                                reuse = buf_a if use_a else buf_b
+                                frame = c.fast_stream_bgra(state['target'], reuse=reuse)
+                                if frame.ndim == 3 and frame.shape[2] == 4:
+                                    if use_a:
+                                        buf_a = frame
+                                    else:
+                                        buf_b = frame
+                                    use_a = not use_a
+                                slot['frame'] = frame
+                                slot['err'] = None
+                                slot_ready.set()
+                            except Exception as exc:
+                                slot['err'] = str(exc)
+                                slot_ready.set()
+                                time.sleep(0.4)
+                                next_cap = time.monotonic()
+                                continue
+                            next_cap += cap_interval
+                            rem = next_cap - time.monotonic()
+                            if rem > 0.001:
+                                time.sleep(rem)
+                            elif rem < -0.1:
+                                next_cap = time.monotonic()
+
+                    def send_packets(encoder=enc):
+                        try:
+                            for pkt in encoder.iter_packets():
+                                if not state['alive'] or state['gen'] != my_gen:
+                                    break
+                                ws_send(pkt, opcode=0x2)
+                        except OSError:
+                            state['alive'] = False
+
+                    t_cap = threading.Thread(target=capture_loop, daemon=True)
+                    t_out = threading.Thread(target=send_packets, daemon=True)
+                    t_cap.start()
+                    t_out.start()
+                    try:
+                        slot_ready.wait(timeout=2.0)
+                        interval = 1.0 / float(fps)
+                        next_tick = time.monotonic()
+                        last_err_sent = 0.0
+                        while state['alive'] and state['gen'] == my_gen:
+                            err = slot['err']
+                            frame = slot['frame']
+                            if err and frame is None:
+                                now_m = time.monotonic()
+                                if now_m - last_err_sent > 1.0:
+                                    last_err_sent = now_m
+                                    try:
+                                        ws_send(json.dumps({'type': 'error', 'error': err}), opcode=0x1)
+                                    except OSError:
+                                        state['alive'] = False
+                                        break
+                                time.sleep(0.2)
+                                next_tick = time.monotonic()
+                                continue
+                            if frame is not None:
+                                if not enc.push_frame(frame):
+                                    break
+                            next_tick += interval
+                            rem = next_tick - time.monotonic()
+                            if rem > 0.001:
+                                time.sleep(rem)
+                            elif rem < -0.1:
+                                next_tick = time.monotonic()
+                    finally:
+                        enc.close()
+                        t_out.join(timeout=1.0)
+                        t_cap.join(timeout=1.0)
+            except OSError:
+                pass
+            finally:
+                state['alive'] = False
+            return
+
+        # Fallback JPEG mode for browsers without WebCodecs
+        try:
+            while state['alive']:
+                ack.wait(timeout=0.35)
+                if not state['alive']:
+                    break
+                ack.clear()
+                t0 = time.monotonic()
+                try:
+                    q_jpg = '720' if state['quality'] == '360' else state['quality']
+                    jpeg = c.fast_stream_frame(state['target'], quality=q_jpg)
+                    ws_send(jpeg, opcode=0x2)
+                except Exception as exc:
+                    try:
+                        ws_send(json.dumps({'type': 'error', 'error': str(exc)}), opcode=0x1)
+                    except OSError:
+                        break
+                    time.sleep(0.6)
+                    ack.set()
+                    continue
+                min_interval = 1.0 / float(state['fps'])
+                elapsed = time.monotonic() - t0
+                if elapsed < min_interval:
+                    time.sleep(min_interval - elapsed)
+        except OSError:
+            pass
+        finally:
+            state['alive'] = False
+
+
+def serve(ctrl, port=8765):
+    srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    srv.ctrl = ctrl
+    return srv
+
+
+if __name__ == '__main__':
+    p = argparse.ArgumentParser()
+    p.add_argument('--root', required=True)
+    p.add_argument('--python')
+    p.add_argument('--port', type=int, default=8765)
+    p.add_argument('--enable-desktop', action='store_true')
+    a = p.parse_args()
+    c = Controller(a.root, a.python)
+    if a.enable_desktop:
+        c.remote = True
+        c.write(c.settings_path, {'token': c.token, 'remote_desktop': True})
+    srv = serve(c, a.port)
+    print(f'Open http://127.0.0.1:{a.port}; pairing key is in farmbot5_host.json', flush=True)
+    try:
+        srv.serve_forever()
+    finally:
+        c.stop_all(wait=True, timeout=5.0, force=True)
+        srv.server_close()

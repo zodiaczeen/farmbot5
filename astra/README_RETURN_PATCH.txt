@@ -1,0 +1,2 @@
+Install over v1.3 in cocbot. Adds green Return Home control detection with normalized label matching and battle-result context OCR. Tested on supplied desktop screenshot and resized image, not live emulator. No changes to wall purchase, storage policy or deployment. Run: python -m unittest test_result_patch -v
+Then supervise: python astra_bot.py --mode run --serial emulator-5556 --cycles 1 --battle-seconds 60

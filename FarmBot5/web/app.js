@@ -1,0 +1,2789 @@
+'use strict';
+
+const $ = (id) => document.getElementById(id);
+const esc = (v) =>
+  String(v ?? '').replace(/[&<>"']/g, (ch) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[ch]));
+
+// Global state
+let data = null;
+let page = 'overview';
+let busy = false;
+let noticeTimer = null;
+let lastChartFetch = 0;
+let chartCache = null;
+
+// Overview & preview mtime caches to prevent DOM flicker and wasted image downloads
+const overviewCardsBuilt = new Map();
+const previewMtimes = new Map();
+const largePreviewMtimes = new Map();
+let lastOverviewLiveTick = 0;
+
+// Strategy editor state
+let strategy = null;
+let strategySerial = null;
+let strategyMode = 'troop';
+let selectedSpellIdx = 0;
+let bgMode = 'schematic'; // 'schematic' | 'capture'
+let bgImage = null;
+let draggingMarker = null;
+let cropStart = null;
+let cropCurrent = null;
+
+// OSLink Live Console (WebSocket 1080p video + touch/drag/long-press for ALL 4 screens)
+let desktopViewing = true;
+let desktopManual = true;
+let desktopPseudoFs = false;
+let liveScreens = [];
+let activeScreenId = 'monitor:0';
+let mainWs = null;
+let mainWsReconnectTimer = null;
+let mainFpsFrames = 0;
+let mainFpsStamp = performance.now();
+let touchStartInfo = null;
+let longPressTimer = null;
+let videoZoom = 1.0;
+let videoPanX = 0;
+let videoPanY = 0;
+const activePointers = new Map();
+let pinchState = null;
+
+// All-4 Quad View WebSocket sockets
+let previewStreaming = true;
+const quadSockets = new Map();
+let lastMagicLink = '';
+
+// Logs & LDPlayer caches
+let lastLogLines = [];
+let lastLdFetch = 0;
+let lastCapSerial = '';
+let lastCapFetch = 0;
+
+// Formatters
+function num(n) {
+  if (n == null || Number.isNaN(Number(n))) return '—';
+  return Number(n).toLocaleString('en-US');
+}
+
+function compact(n) {
+  if (n == null || Number.isNaN(Number(n))) return '—';
+  const v = Number(n);
+  if (v >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + 'K';
+  return Math.round(v).toLocaleString('en-US');
+}
+
+function duration(sec) {
+  if (sec == null || Number.isNaN(Number(sec))) return '—';
+  const total = Math.max(0, Math.floor(Number(sec)));
+  const h = Math.floor(total / 3600);
+  const m = String(Math.floor((total % 3600) / 60)).padStart(2, '0');
+  const s = String(total % 60).padStart(2, '0');
+  return `${h}h ${m}m ${s}s`;
+}
+
+function lootTotal(s, resource) {
+  if (!s) return null;
+  if (!s.results_read && s.results_missing) return null;
+  return (s['loot_' + resource] || 0) + (s['bonus_' + resource] || 0);
+}
+
+function combatRate(s, resource = null) {
+  if (!s || !s.combat_seconds) return null;
+  const loot = resource
+    ? (s['combat_' + resource] || 0)
+    : (s.combat_gold || 0) + (s.combat_elixir || 0);
+  return (loot * 3600) / s.combat_seconds;
+}
+
+function workerRate(s) {
+  if (!s || !s.runtime_seconds) return null;
+  return (((s.tracked_gold || 0) + (s.tracked_elixir || 0)) * 3600) / s.runtime_seconds;
+}
+
+function fmtTimestamp(ts) {
+  if (ts == null) return 'Beginning of records';
+  return new Date(ts * 1000).toLocaleString();
+}
+
+function msg(text) {
+  const el = $('notice');
+  el.textContent = text;
+  el.style.display = 'block';
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => {
+    el.style.display = 'none';
+  }, 4500);
+}
+
+function setConnection(status, label) {
+  const el = $('connection');
+  el.className = 'tag' + (status === 'ok' ? ' ok' : status === 'err' ? ' err' : '');
+  el.innerHTML = `<span class="dot"></span>${esc(label)}`;
+}
+
+// Custom in-app modal (works reliably in Qt WebEngine and Android WebView)
+function openModal({ title, message = '', bodyHtml = '', confirmText = 'Confirm', danger = false, onConfirm }) {
+  return new Promise((resolve) => {
+    const overlay = $('modalOverlay');
+    $('modalTitle').textContent = title;
+    $('modalMessage').textContent = message;
+    $('modalBody').innerHTML = bodyHtml;
+    const okBtn = $('modalConfirm');
+    const cancelBtn = $('modalCancel');
+    okBtn.textContent = confirmText;
+    okBtn.className = danger ? 'danger-btn' : '';
+    overlay.hidden = false;
+
+    const close = (result) => {
+      overlay.hidden = true;
+      okBtn.onclick = null;
+      cancelBtn.onclick = null;
+      overlay.onclick = null;
+      resolve(result);
+    };
+
+    cancelBtn.onclick = () => close(null);
+    overlay.onclick = (e) => {
+      if (e.target === overlay) close(null);
+    };
+    okBtn.onclick = () => {
+      const value = onConfirm ? onConfirm($('modalBody')) : true;
+      if (value === false) return;
+      close(value);
+    };
+  });
+}
+
+// API helpers
+async function api(path, body) {
+  const opts =
+    body === undefined
+      ? { cache: 'no-store' }
+      : {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        };
+  const res = await fetch(path, opts);
+  if (res.status === 401) {
+    $('pair').hidden = false;
+    $('app').hidden = true;
+    setConnection('err', 'Pairing required');
+    throw new Error('Pair with PC');
+  }
+  if (!res.ok) {
+    let errMsg = 'Request failed';
+    try {
+      const parsed = await res.json();
+      errMsg = parsed.error || errMsg;
+    } catch (_) {}
+    throw new Error(errMsg);
+  }
+  return res.json();
+}
+
+async function post(path, body, okMessage = 'Saved / requested') {
+  try {
+    const res = await api(path, body);
+    if (okMessage) msg(okMessage);
+    await refresh();
+    return res;
+  } catch (e) {
+    msg(e.message);
+    return null;
+  }
+}
+
+function syncSelect(id, labels, values) {
+  const el = $(id);
+  const old = el.value;
+  const html = labels
+    .map((label, i) => `<option value="${esc(values ? values[i] : label)}">${esc(label)}</option>`)
+    .join('');
+  if (el.innerHTML !== html) {
+    el.innerHTML = html;
+    if ([...el.options].some((o) => o.value === old)) el.value = old;
+  }
+}
+
+function getAccount(serial) {
+  return data ? data.accounts.find((a) => a.serial === serial) : null;
+}
+
+function stateBadgeClass(a) {
+  const st = String(a.state?.state || 'idle').toLowerCase();
+  if (a.pending || st.includes('error') || st.includes('other_device') || a.state?.error) return 'state-pill error';
+  if (a.paused || a.pause_requested || st.includes('paused')) return 'state-pill paused';
+  if (a.running) return 'state-pill running';
+  return 'state-pill';
+}
+
+// Overview metrics grid builder
+function overviewMetricPairs(s) {
+  return [
+    ['Gold looted', num(lootTotal(s, 'gold')), 'gold'],
+    ['Elixir looted', num(lootTotal(s, 'elixir')), 'elixir'],
+    ['Dark elixir', num(lootTotal(s, 'dark_elixir')), ''],
+    ['Gold spent', num(s?.wall_gold), 'gold'],
+    ['Elixir spent', num(s?.wall_elixir), 'elixir'],
+    ['Walls upgraded', num(s?.walls), ''],
+    ['Worker time', duration(s?.runtime_seconds), ''],
+    ['Combat time', duration(s?.combat_seconds), ''],
+    ['Loot / combat h', compact(combatRate(s)), 'green'],
+    ['Loot / worker h', compact(workerRate(s)), ''],
+    ['Completed attacks', num(s ? s.results_read + s.results_missing : null), ''],
+    ['Recovery events', num(s?.recovery_events), ''],
+  ];
+}
+
+function renderMetricGrid(pairs) {
+  return (
+    '<div class="data">' +
+    pairs.map(([k, v, cls]) => `<div><span>${esc(k)}</span><b class="${cls}">${esc(v)}</b></div>`).join('') +
+    '</div>'
+  );
+}
+
+// Build overview cards ONCE per serial, then patch DOM nodes in-place (ZERO flicker!)
+function ensureOverviewCard(a) {
+  const existing = overviewCardsBuilt.get(a.serial);
+  if (existing) return existing;
+
+  const el = document.createElement('article');
+  el.className = 'account';
+  el.dataset.serial = a.serial;
+  el.innerHTML = `
+    <div class="heading">
+      <div>
+        <small class="card-serial">${esc(a.serial)}</small>
+      </div>
+      <span class="state-pill" data-field="state">idle</span>
+    </div>
+    <div class="name-row">
+      <input type="text" maxlength="60" placeholder="Account nickname (optional)" data-field="nameInput">
+      <button type="button" class="secondary small-btn" data-save-name="${esc(a.serial)}">Save</button>
+    </div>
+    <div class="alert-box danger" data-field="errorBox" hidden></div>
+    <div class="alert-box warn" data-field="humanBox" hidden>
+      <span data-field="humanText"></span>
+      <button type="button" class="small-btn" data-release-human="${esc(a.serial)}">Resume Bot Now</button>
+    </div>
+    <div class="alert-box warn" data-field="pendingBox" hidden>
+      <span data-field="pendingText"></span>
+      <button type="button" class="secondary small-btn" data-clear-pending="${esc(a.serial)}">Verify &amp; Clear</button>
+    </div>
+    <div class="resource"><span class="gold">Gold</span><b data-field="goldText">—</b></div>
+    <progress class="gold" max="1" value="0" data-field="goldBar"></progress>
+    <div class="resource"><span class="elixir">Elixir</span><b data-field="elixirText">—</b></div>
+    <progress class="elixir" max="1" value="0" data-field="elixirBar"></progress>
+    <div class="resource"><span>Regular builders free</span><b data-field="builders">—</b></div>
+    <div class="preview-box">
+      <img data-field="previewImg" alt="Worker snapshot" hidden>
+      <div class="preview-empty" data-field="previewEmpty">No worker frame yet</div>
+    </div>
+    <small data-field="previewAge">Waiting for worker</small>
+    <div data-field="metrics"></div>
+    <div class="actions">
+      <button data-act="start" data-serial="${esc(a.serial)}">Start</button>
+      <button class="secondary" data-act="pause" data-serial="${esc(a.serial)}">Pause</button>
+      <button class="secondary" data-act="resume" data-serial="${esc(a.serial)}">Resume</button>
+      <button class="secondary" data-act="stop" data-serial="${esc(a.serial)}">Stop</button>
+    </div>
+    <div class="card-footer-actions">
+      <button type="button" class="secondary small-btn" data-open-settings="${esc(a.serial)}">Settings</button>
+      <button type="button" class="danger-outline small-btn" data-act="force_stop" data-serial="${esc(a.serial)}">Force stop</button>
+    </div>
+  `;
+
+  // Allow Enter key in inline rename box
+  const nameInput = el.querySelector('[data-field="nameInput"]');
+  nameInput.value = a.raw_name || '';
+  nameInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      post('/api/rename', { serial: a.serial, name: nameInput.value }, 'Account name saved');
+    }
+  });
+
+  $('cards').appendChild(el);
+  overviewCardsBuilt.set(a.serial, el);
+  return el;
+}
+
+function updatePreviewImage(imgEl, emptyEl, serial, mtime, cacheMap) {
+  if (mtime == null) {
+    imgEl.hidden = true;
+    emptyEl.hidden = false;
+    return;
+  }
+  emptyEl.hidden = true;
+  imgEl.hidden = false;
+  if (cacheMap.get(serial) !== mtime) {
+    cacheMap.set(serial, mtime);
+    imgEl.src = `/api/preview?serial=${encodeURIComponent(serial)}&m=${encodeURIComponent(mtime)}`;
+  }
+}
+
+function renderOverview() {
+  if (!data) return;
+  const totals = data.accounts.reduce(
+    (acc, a) => {
+      if (a.running) acc.active += 1;
+      if (!a.current) {
+        acc.ok = false;
+        return acc;
+      }
+      acc.loot += (a.current.loot_gold || 0) + (a.current.bonus_gold || 0) + (a.current.loot_elixir || 0) + (a.current.bonus_elixir || 0);
+      acc.walls += a.current.walls || 0;
+      acc.runtime += a.current.runtime_seconds || 0;
+      return acc;
+    },
+    { loot: 0, walls: 0, runtime: 0, active: 0, ok: true }
+  );
+
+  $('summary').innerHTML = [
+    ['Period Gold + Elixir', compact(totals.ok ? totals.loot : null)],
+    ['Walls upgraded', num(totals.ok ? totals.walls : null)],
+    ['Worker runtime', duration(totals.ok ? totals.runtime : null)],
+    ['Active workers', `${totals.active} / ${data.accounts.length}`],
+  ]
+    .map(([k, v]) => `<div class="metric"><small>${esc(k)}</small><b>${esc(v)}</b></div>`)
+    .join('');
+
+  for (const a of data.accounts) {
+    const card = ensureOverviewCard(a);
+    const q = (f) => card.querySelector(`[data-field="${f}"]`);
+
+    const pill = q('state');
+    const stText = String(a.state?.state || 'idle').replace(/_/g, ' ');
+    pill.textContent = a.human_hold > 0
+      ? `human active · ${Math.ceil(a.human_hold)}s`
+      : a.paused
+        ? 'paused'
+        : a.pause_requested
+          ? `pause requested · ${stText}`
+          : stText;
+    pill.className = a.human_hold > 0 ? 'state-pill paused' : stateBadgeClass(a);
+
+    const humanBox = q('humanBox');
+    humanBox.hidden = !(a.running && a.human_hold > 0);
+    if (a.running && a.human_hold > 0) {
+      q('humanText').textContent = `Human touch detected — holding bot (${Math.ceil(a.human_hold)}s left)`;
+    }
+
+    const nameInput = q('nameInput');
+    if (document.activeElement !== nameInput && nameInput.value !== (a.raw_name || '')) {
+      nameInput.value = a.raw_name || '';
+    }
+
+    const errBox = q('errorBox');
+    const errText = a.error || a.state?.error || '';
+    errBox.hidden = !errText;
+    if (errText) errBox.textContent = errText;
+
+    const pendingBox = q('pendingBox');
+    pendingBox.hidden = !a.pending;
+    if (a.pending) {
+      q('pendingText').textContent = 'Purchase verification required: ' + (a.pending_note || 'Inspect wall balances before starting.');
+    }
+
+    const storage = a.state?.storage || {};
+    q('goldText').textContent = storage.gold != null ? `${num(storage.gold)} / ${num(storage.gold_capacity)}` : '—';
+    q('goldBar').max = storage.gold_capacity || 1;
+    q('goldBar').value = storage.gold || 0;
+
+    q('elixirText').textContent = storage.elixir != null ? `${num(storage.elixir)} / ${num(storage.elixir_capacity)}` : '—';
+    q('elixirBar').max = storage.elixir_capacity || 1;
+    q('elixirBar').value = storage.elixir || 0;
+
+    q('builders').textContent = storage.free_builders != null ? num(storage.free_builders) : '—';
+
+    const nowMs = Date.now();
+    if (!a.running && nowMs - lastOverviewLiveTick > 4500) {
+      q('previewEmpty').hidden = true;
+      q('previewImg').hidden = false;
+      q('previewImg').src = `/api/preview?serial=${encodeURIComponent(a.serial)}&live=1&quality=720&t=${nowMs}`;
+      q('previewAge').textContent = 'LIVE · idle direct ADB feed';
+    } else {
+      updatePreviewImage(q('previewImg'), q('previewEmpty'), a.serial, a.preview_mtime, previewMtimes);
+      q('previewAge').textContent =
+        a.preview_age == null
+          ? 'No snapshot available yet'
+          : `${a.running ? 'LIVE worker' : 'LIVE frame'} · ${Math.round(a.preview_age)}s old`;
+    }
+
+    q('metrics').innerHTML = renderMetricGrid(overviewMetricPairs(a.current));
+  }
+  if (Date.now() - lastOverviewLiveTick > 4500) lastOverviewLiveTick = Date.now();
+}
+
+// All 4 Screens Live Quad View & Hardware 60 FPS WebRTC + H.264 WebCodecs Fallback
+const SUPPORTS_WEBCODECS =
+  typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function';
+const SUPPORTS_WEBRTC = typeof window.RTCPeerConnection === 'function';
+
+function wsUrlFor(target, quality, fps, codec = SUPPORTS_WEBCODECS ? 'h264' : 'jpeg', mode = '') {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const extra = mode ? `&mode=${encodeURIComponent(mode)}` : '';
+  return `${proto}//${window.location.host}/ws/stream?target=${encodeURIComponent(target)}&quality=${encodeURIComponent(quality)}&fps=${encodeURIComponent(fps)}&codec=${encodeURIComponent(codec)}${extra}`;
+}
+
+function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
+  let pc = null;
+  let closed = false;
+  let connected = false;
+  let fallbackFired = false;
+  let connectTimer = null;
+  let statsTimer = null;
+  let rvfcId = null;
+  let frames = 0;
+  let stamp = performance.now();
+
+  function fail(reason) {
+    if (closed || fallbackFired) return;
+    fallbackFired = true;
+    close();
+    if (onFallback) onFallback(reason || 'WebRTC unavailable');
+  }
+
+  function close() {
+    if (closed) return;
+    closed = true;
+    clearTimeout(connectTimer);
+    clearInterval(statsTimer);
+    if (rvfcId !== null && videoEl && typeof videoEl.cancelVideoFrameCallback === 'function') {
+      try { videoEl.cancelVideoFrameCallback(rvfcId); } catch (_) {}
+    }
+    if (pc) {
+      try { pc.close(); } catch (_) {}
+      pc = null;
+    }
+    if (videoEl) {
+      try { videoEl.pause(); } catch (_) {}
+      videoEl.srcObject = null;
+    }
+  }
+
+  function startFpsLoop() {
+    if (typeof videoEl.requestVideoFrameCallback === 'function') {
+      const tick = () => {
+        if (closed) return;
+        frames += 1;
+        const now = performance.now();
+        if (now - stamp >= 1000) {
+          const fps = Math.round((frames * 1000) / (now - stamp));
+          if (onFps) onFps(fps, videoEl.videoWidth || 1920, videoEl.videoHeight || 1080);
+          frames = 0;
+          stamp = now;
+        }
+        rvfcId = videoEl.requestVideoFrameCallback(tick);
+      };
+      rvfcId = videoEl.requestVideoFrameCallback(tick);
+    } else {
+      statsTimer = setInterval(async () => {
+        if (closed || !pc) return;
+        try {
+          const stats = await pc.getStats();
+          stats.forEach((r) => {
+            if (r.type === 'inbound-rtp' && r.kind === 'video' && typeof r.framesPerSecond === 'number') {
+              if (onFps) onFps(Math.round(r.framesPerSecond), videoEl.videoWidth || 1920, videoEl.videoHeight || 1080);
+            }
+          });
+        } catch (_) {}
+      }, 1000);
+    }
+  }
+
+  (async () => {
+    try {
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.addTransceiver('video', { direction: 'recvonly' });
+      pc.ontrack = (ev) => {
+        if (closed) return;
+        const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
+        videoEl.srcObject = stream;
+        videoEl.hidden = false;
+        videoEl.play().catch(() => {});
+        if (!connected) {
+          connected = true;
+          clearTimeout(connectTimer);
+          startFpsLoop();
+        }
+      };
+      pc.oniceconnectionstatechange = () => {
+        if (!pc || closed) return;
+        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
+          if (!connected) fail('ICE connection failed');
+        }
+      };
+
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+
+      connectTimer = setTimeout(() => {
+        if (!connected) fail('WebRTC handshake timed out');
+      }, 9000);
+
+      const headers = { 'Content-Type': 'application/json' };
+      if (typeof token === 'string' && token) headers.Authorization = 'Bearer ' + token;
+      const resp = await fetch('/api/webrtc/offer', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers,
+        body: JSON.stringify({ target, quality, sdp: offer.sdp }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (closed) return;
+      if (!resp.ok || !json.sdp) {
+        fail(json.error || `HTTP ${resp.status}`);
+        return;
+      }
+      await pc.setRemoteDescription({ type: 'answer', sdp: json.sdp });
+    } catch (err) {
+      fail(err && err.message ? err.message : 'WebRTC error');
+    }
+  })();
+
+  return { close };
+}
+
+function createH264Player(canvas, onFramePainted, onCodecFallback) {
+  let decoder = null;
+  let seenKey = false;
+  let needKeyAfterDrop = false;
+  const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
+
+  function initDecoder() {
+    if (decoder && decoder.state !== 'closed') {
+      try { decoder.close(); } catch (_) {}
+    }
+    seenKey = false;
+    needKeyAfterDrop = false;
+    decoder = new VideoDecoder({
+      output: (frame) => {
+        try {
+          if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+            canvas.width = frame.displayWidth;
+            canvas.height = frame.displayHeight;
+          }
+          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          if (onFramePainted) onFramePainted(canvas.width, canvas.height);
+        } finally {
+          frame.close();
+        }
+      },
+      error: (err) => {
+        seenKey = false;
+        if (onCodecFallback) onCodecFallback(err);
+      },
+    });
+    decoder.configure({
+      codec: 'avc1.42c02a',
+      hardwareAcceleration: 'prefer-hardware',
+      optimizeForLatency: true,
+    });
+  }
+
+  initDecoder();
+
+  return {
+    push(arrayBuffer) {
+      const u8 = new Uint8Array(arrayBuffer);
+      if (u8.length < 6) return;
+      const isKey = u8[0] === 1;
+      if (!seenKey) {
+        if (!isKey) return;
+        seenKey = true;
+      }
+      if (!decoder || decoder.state === 'closed') initDecoder();
+      if (decoder.decodeQueueSize > 6) {
+        if (!isKey) {
+          needKeyAfterDrop = true;
+          return;
+        }
+      }
+      if (needKeyAfterDrop) {
+        if (!isKey) return;
+        needKeyAfterDrop = false;
+      }
+      const dv = new DataView(arrayBuffer);
+      const tsUs = dv.getUint32(1) * 1000;
+      const payload = u8.subarray(5);
+      try {
+        decoder.decode(new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: tsUs,
+          data: payload,
+        }));
+      } catch (err) {
+        seenKey = false;
+        if (onCodecFallback) onCodecFallback(err);
+      }
+    },
+    reset() {
+      seenKey = false;
+      needKeyAfterDrop = false;
+    },
+    close() {
+      if (decoder && decoder.state !== 'closed') {
+        try { decoder.close(); } catch (_) {}
+      }
+      decoder = null;
+    },
+  };
+}
+
+async function paintBlobToCanvas(canvas, blob) {
+  if (typeof createImageBitmap === 'function') {
+    const bmp = await createImageBitmap(blob);
+    if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+      canvas.width = bmp.width;
+      canvas.height = bmp.height;
+    }
+    canvas.getContext('2d').drawImage(bmp, 0, 0);
+    bmp.close();
+  } else {
+    const url = URL.createObjectURL(blob);
+    await new Promise((resolve) => {
+      const im = new Image();
+      im.onload = () => {
+        if (canvas.width !== im.naturalWidth || canvas.height !== im.naturalHeight) {
+          canvas.width = im.naturalWidth;
+          canvas.height = im.naturalHeight;
+        }
+        canvas.getContext('2d').drawImage(im, 0, 0);
+        URL.revokeObjectURL(url);
+        resolve();
+      };
+      im.onerror = () => {
+        URL.revokeObjectURL(url);
+        resolve();
+      };
+      im.src = url;
+    });
+  }
+}
+
+function stopAllPreviewStreams() {
+  for (const entry of quadSockets.values()) {
+    if (entry.rtc) try { entry.rtc.close(); } catch (_) {}
+    if (entry.ws) try { entry.ws.close(); } catch (_) {}
+    if (entry.player) try { entry.player.close(); } catch (_) {}
+  }
+  quadSockets.clear();
+}
+
+async function fetchScreensList() {
+  try {
+    const res = await api('/api/screens');
+    liveScreens = res.screens || [];
+    if (!liveScreens.some((s) => s.id === activeScreenId) && liveScreens.length) {
+      activeScreenId = liveScreens[0].id;
+    }
+    renderScreenSwitchers();
+  } catch (_) {}
+}
+
+async function renderPreviewsTab(forceRestart = false) {
+  if (!liveScreens.length) await fetchScreensList();
+  const grid = $('previewGrid');
+  const quality = $('previewQuality')?.value || '360';
+  $('previewStreamToggle').textContent = previewStreaming ? 'Pause all 4' : 'Resume all 4';
+  if (forceRestart) stopAllPreviewStreams();
+
+  for (const sc of liveScreens) {
+    let card = grid.querySelector(`[data-preview-card="${CSS.escape(sc.id)}"]`);
+    if (!card) {
+      card = document.createElement('article');
+      card.className = 'account';
+      card.dataset.previewCard = sc.id;
+      card.innerHTML = `
+        <div class="heading">
+          <div>
+            <h2 data-p="title"></h2>
+            <small>${esc(sc.id)} · ${esc(sc.width)}×${esc(sc.height)}</small>
+          </div>
+          <span class="state-pill running" data-p="state">LIVE</span>
+        </div>
+        <div class="preview-box" data-p="stage">
+          <video class="quad-video" data-p="video" autoplay muted playsinline hidden></video>
+          <canvas class="quad-canvas" data-p="canvas" width="640" height="360"></canvas>
+          <div class="preview-empty" data-p="empty" hidden>Connecting...</div>
+        </div>
+        <div class="card-footer-actions">
+          <small data-p="age">WebRTC live</small>
+          <div class="actions">
+            <button type="button" class="small-btn" data-open-console="${esc(sc.id)}">Open 1080p Control</button>
+            <button type="button" class="accent-outline small-btn" data-open-console-fs="${esc(sc.id)}">Full screen</button>
+          </div>
+        </div>
+      `;
+      card.querySelector('[data-p="canvas"]').addEventListener('click', () => openScreenInConsole(sc.id, false));
+      card.querySelector('[data-p="video"]').addEventListener('click', () => openScreenInConsole(sc.id, false));
+      grid.appendChild(card);
+    }
+
+    card.querySelector('[data-p="title"]').textContent = sc.label;
+    const pill = card.querySelector('[data-p="state"]');
+    const ageEl = card.querySelector('[data-p="age"]');
+    const canvas = card.querySelector('[data-p="canvas"]');
+    const video = card.querySelector('[data-p="video"]');
+
+    if (!previewStreaming) {
+      pill.textContent = 'paused';
+      pill.className = 'state-pill';
+      ageEl.textContent = 'Paused';
+      continue;
+    }
+
+    if (!quadSockets.has(sc.id)) {
+      const startWsFallback = () => {
+        if (!previewStreaming || page !== 'previews') return;
+        video.hidden = true;
+        canvas.hidden = false;
+        let frames = 0;
+        let stamp = performance.now();
+        const onPaint = (w, h) => {
+          frames += 1;
+          const now = performance.now();
+          if (now - stamp >= 1000) {
+            const fps = Math.round((frames * 1000) / (now - stamp));
+            pill.textContent = `LIVE · ${fps} FPS`;
+            pill.className = 'state-pill running';
+            ageEl.textContent = `H.264 ${w}×${h} · tap for 1080p`;
+            frames = 0;
+            stamp = now;
+          }
+        };
+        const player = SUPPORTS_WEBCODECS ? createH264Player(canvas, onPaint, null) : null;
+        const ws = new WebSocket(wsUrlFor(sc.id, quality, 25));
+        ws.binaryType = 'arraybuffer';
+        quadSockets.set(sc.id, { ws, player, rtc: null });
+        ws.onmessage = async (ev) => {
+          if (ev.data instanceof ArrayBuffer) {
+            const u8 = new Uint8Array(ev.data);
+            if (u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8) {
+              try {
+                await paintBlobToCanvas(canvas, new Blob([ev.data], { type: 'image/jpeg' }));
+                onPaint(canvas.width, canvas.height);
+              } catch (_) {}
+              if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ack' }));
+            } else if (player) {
+              player.push(ev.data);
+            }
+          } else {
+            try {
+              const j = JSON.parse(ev.data);
+              if (j.error) {
+                pill.textContent = 'unavailable';
+                pill.className = 'state-pill error';
+                ageEl.textContent = j.error;
+              }
+            } catch (_) {}
+          }
+        };
+        ws.onclose = () => {
+          const cur = quadSockets.get(sc.id);
+          if (cur && cur.ws === ws) {
+            if (cur.player) cur.player.close();
+            quadSockets.delete(sc.id);
+          }
+        };
+      };
+
+      if (SUPPORTS_WEBRTC) {
+        canvas.hidden = true;
+        video.hidden = false;
+        pill.textContent = 'WebRTC...';
+        const rtcQ = quality === '1080' ? 'hd' : 'sd';
+        const rtc = createWebRTCPlayer(
+          sc.id,
+          rtcQ,
+          video,
+          (fps, w, h) => {
+            pill.textContent = `LIVE · ${fps} FPS`;
+            pill.className = 'state-pill running';
+            ageEl.textContent = `WebRTC ${w}×${h} · tap for 60 FPS`;
+          },
+          () => {
+            if (quadSockets.get(sc.id)?.rtc === rtc) {
+              quadSockets.delete(sc.id);
+              startWsFallback();
+            }
+          },
+        );
+        quadSockets.set(sc.id, { rtc, ws: null, player: null });
+      } else {
+        startWsFallback();
+      }
+    }
+  }
+}
+
+$('previewQuality').addEventListener('change', () => {
+  if (page === 'previews' && previewStreaming) renderPreviewsTab(true);
+});
+
+$('previewStreamToggle').addEventListener('click', () => {
+  previewStreaming = !previewStreaming;
+  if (!previewStreaming) stopAllPreviewStreams();
+  renderPreviewsTab(true);
+});
+
+// Account Settings Tab
+const SETTINGS_GROUPS = [
+  {
+    title: 'Farming & Wall Budget',
+    fields: [
+      ['minimum_gold', 'Minimum gold wall price (blank = unknown)', 'number', '1'],
+      ['minimum_elixir', 'Minimum elixir wall price (blank = unknown)', 'number', '1'],
+      ['minimum_loot', 'Minimum combined opponent loot', 'number', '1'],
+      ['battle_seconds', 'Battle deadline (10–180 seconds)', 'number', '1'],
+      ['storage_interval', 'Maximum storage check interval (1–10)', 'number', '1'],
+      ['max_searches', 'Opponent search limit (1–100)', 'number', '1'],
+    ],
+  },
+  {
+    title: 'Session & Mode',
+    fields: [
+      ['mode', 'Worker mode', 'mode', null],
+      ['cycles', 'Attacks per run (0 = unlimited)', 'number', '1'],
+      ['wall_count', 'Wall test count (0 = exhaust)', 'number', '1'],
+      ['hero_confidence', 'Hero face confidence (0.85–0.98)', 'number', '0.01'],
+    ],
+  },
+  {
+    title: 'Worker Behaviour & Safety',
+    fields: [
+      ['wall_enabled', 'Allow automatic wall upgrades', 'bool', null],
+      ['recovery', 'Automatic battle & connection recovery', 'bool', null],
+      ['improved_heroes', 'Pet-independent hero recognition', 'bool', null],
+      ['hero_abilities', 'Activate verified hero abilities', 'bool', null],
+    ],
+  },
+];
+
+function loadSettings() {
+  const serial = $('accountSelect').value;
+  const a = getAccount(serial);
+  if (!a) return;
+  const p = a.profile;
+  $('accountRunningBadge').hidden = !a.running;
+
+  const modes = data.modes || ['run', 'observe', 'calibrate', 'inspect-wall', 'test-wall'];
+  let html = `<div class="form-section-title">Identity</div>
+    <label>Account nickname (optional)
+      <input type="text" name="name" maxlength="60" value="${esc(a.raw_name || '')}" placeholder="${esc(a.serial)}">
+    </label>
+    <label>Emulator serial
+      <input type="text" value="${esc(a.serial)}" disabled>
+    </label>`;
+
+  for (const group of SETTINGS_GROUPS) {
+    html += `<div class="form-section-title">${esc(group.title)}</div>`;
+    for (const [key, label, kind, step] of group.fields) {
+      if (kind === 'bool') {
+        html += `<label class="checkbox-row">
+          <input type="checkbox" name="${esc(key)}" ${p[key] ? 'checked' : ''}>
+          <span>${esc(label)}</span>
+        </label>`;
+      } else if (kind === 'mode') {
+        html += `<label>${esc(label)}
+          <select name="${esc(key)}">
+            ${modes.map((m) => `<option value="${esc(m)}" ${p[key] === m ? 'selected' : ''}>${esc(m)}</option>`).join('')}
+          </select>
+        </label>`;
+      } else {
+        html += `<label>${esc(label)}
+          <input type="number" step="${esc(step)}" name="${esc(key)}" value="${esc(p[key] ?? '')}">
+        </label>`;
+      }
+    }
+  }
+
+  html += `<div class="form-submit-row">
+    <button type="submit" ${a.running ? 'disabled' : ''}>Save account settings</button>
+  </div>`;
+  $('settings').innerHTML = html;
+}
+
+$('settings').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const f = e.target.elements;
+  const profile = {};
+  for (const group of SETTINGS_GROUPS) {
+    for (const [key, , kind] of group.fields) {
+      const input = f[key];
+      if (kind === 'bool') profile[key] = input.checked;
+      else if (kind === 'mode') profile[key] = input.value;
+      else profile[key] = input.value === '' ? null : Number(input.value);
+    }
+  }
+  await post(
+    '/api/profile',
+    { serial: $('accountSelect').value, name: f.name.value, profile },
+    'Account settings saved'
+  );
+  loadSettings();
+});
+
+$('copyProfileBtn').addEventListener('click', async () => {
+  const source = $('accountSelect').value;
+  const acc = getAccount(source);
+  const ok = await openModal({
+    title: 'Copy profile settings',
+    message: `Copy farming settings and deployment coordinates from ${acc ? acc.name : source} to the other account(s)? Hero and spell reference lists remain account-specific.`,
+    confirmText: 'Copy profile',
+  });
+  if (!ok) return;
+  await post('/api/copy-profile', { source }, 'Settings copied to other account(s)');
+});
+
+// Strategy & Calibration Editor
+function loadStrategy(force = false) {
+  const serial = $('strategySelect').value;
+  const a = getAccount(serial);
+  if (!a) return;
+  if (!force && strategy && strategySerial === serial) return;
+
+  strategySerial = serial;
+  strategy = JSON.parse(JSON.stringify(a.profile));
+  if (!Array.isArray(strategy.troop_points) || !strategy.troop_points.length) {
+    strategy.troop_points = [data.default_point || [0.1161, 0.4833]];
+  }
+  if (!Array.isArray(strategy.spells)) strategy.spells = [];
+  if (!Array.isArray(strategy.hero_refs)) strategy.hero_refs = [];
+  selectedSpellIdx = Math.min(selectedSpellIdx, Math.max(0, strategy.spells.length - 1));
+  $('spells').value = JSON.stringify(strategy.spells, null, 2);
+
+  if (a.has_capture) {
+    loadCaptureBackground(serial);
+  } else {
+    bgMode = 'schematic';
+    bgImage = null;
+    drawStrategy();
+  }
+  renderPlanList();
+}
+
+function loadCaptureBackground(serial) {
+  const img = new Image();
+  img.onload = () => {
+    bgImage = img;
+    bgMode = 'capture';
+    drawStrategy();
+  };
+  img.onerror = () => {
+    bgImage = null;
+    bgMode = 'schematic';
+    drawStrategy();
+  };
+  img.src = `/api/capture-image?serial=${encodeURIComponent(serial)}&t=${Date.now()}`;
+}
+
+function renderPlanList() {
+  const list = $('planList');
+  if (!strategy) {
+    list.innerHTML = '';
+    return;
+  }
+  const fmtPt = (pt) =>
+    Array.isArray(pt) && pt.length === 2
+      ? `(${(pt[0] * 100).toFixed(1)}%, ${(pt[1] * 100).toFixed(1)}%)`
+      : '(invalid)';
+
+  const items = [];
+  strategy.troop_points.forEach((pt, i) => {
+    items.push(`
+      <div class="plan-item">
+        <div class="plan-item-left"><span class="plan-text">Troop ${i + 1} ${fmtPt(pt)}</span></div>
+        ${strategy.troop_points.length > 1 ? `<button type="button" class="secondary small-btn" data-rm-troop="${i}">Remove</button>` : ''}
+      </div>
+    `);
+  });
+
+  items.push(`<div class="plan-item"><div class="plan-item-left"><span class="plan-text">Hero point ${fmtPt(strategy.hero_point)}</span></div></div>`);
+  items.push(`<div class="plan-item"><div class="plan-item-left"><span class="plan-text">Siege point ${fmtPt(strategy.siege_point)}</span></div></div>`);
+
+  strategy.hero_refs.forEach((ref, i) => {
+    const thumb = `/api/ref-image?serial=${encodeURIComponent(strategySerial)}&file=${encodeURIComponent(ref.file)}`;
+    items.push(`
+      <div class="plan-item">
+        <div class="plan-item-left">
+          <img class="plan-thumb" src="${thumb}" alt="">
+          <span class="plan-text">Hero ref: ${esc(ref.hero)}</span>
+        </div>
+        <button type="button" class="danger-outline small-btn" data-rm-ref="hero_refs:${i}">Remove</button>
+      </div>
+    `);
+  });
+
+  strategy.spells.forEach((sp, i) => {
+    const thumb = sp.file
+      ? `/api/ref-image?serial=${encodeURIComponent(strategySerial)}&file=${encodeURIComponent(sp.file)}`
+      : '';
+    const isSel = i === selectedSpellIdx;
+    items.push(`
+      <div class="plan-item ${isSel ? 'selected' : ''}" data-select-spell="${i}">
+        <div class="plan-item-left">
+          ${thumb ? `<img class="plan-thumb" src="${thumb}" alt="">` : ''}
+          <span class="plan-text">P${i + 1}: ${esc(sp.name || 'Spell')} &times;${esc(sp.casts)} ${fmtPt(sp.target)}</span>
+        </div>
+        <button type="button" class="danger-outline small-btn" data-rm-ref="spells:${i}">Remove</button>
+      </div>
+    `);
+  });
+
+  list.innerHTML = items.join('');
+}
+
+function drawStrategy() {
+  if (!strategy) return;
+  const canvas = $('board');
+  const ctx = canvas.getContext('2d');
+  const W = canvas.width;
+  const H = canvas.height;
+
+  ctx.clearRect(0, 0, W, H);
+
+  if (bgMode === 'capture' && bgImage) {
+    ctx.drawImage(bgImage, 0, 0, W, H);
+  } else {
+    ctx.fillStyle = '#203b28';
+    ctx.fillRect(0, 0, W, H);
+    ctx.save();
+    ctx.translate(W / 2, H * 0.45);
+    ctx.transform(1, 0.5, -1, 0.5, 0, 0);
+    for (let y = -200; y < 200; y += 20) {
+      for (let x = -200; x < 200; x += 20) {
+        ctx.fillStyle = ((x + y) / 20) % 2 === 0 ? '#507841' : '#5b864b';
+        ctx.fillRect(x, y, 20, 20);
+      }
+    }
+    ctx.strokeStyle = '#a6bc80';
+    ctx.lineWidth = 4;
+    ctx.strokeRect(-200, -200, 400, 400);
+    ctx.restore();
+    // Toolbar zone indicator
+    ctx.fillStyle = 'rgba(26, 21, 38, 0.85)';
+    ctx.fillRect(0, H * 0.84, W, H * 0.16);
+    ctx.fillStyle = '#a699ba';
+    ctx.font = '600 13px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('BATTLE TOOLBAR ZONE (capture live screenshot to crop hero/spell icons here)', W / 2, H * 0.925);
+  }
+
+  // Highlight toolbar crop zone when cropping
+  if (strategyMode === 'crop-hero' || strategyMode === 'crop-spell') {
+    ctx.strokeStyle = '#a78bfa';
+    ctx.lineWidth = 2;
+    ctx.setLineDash([6, 4]);
+    ctx.strokeRect(2, (910 / 1080) * H, W - 4, H - (910 / 1080) * H - 2);
+    ctx.setLineDash([]);
+  }
+
+  const drawMarker = (pt, color, label, ring = '#ffffff') => {
+    if (!Array.isArray(pt) || pt.length !== 2) return;
+    const x = pt[0] * W;
+    const y = pt[1] * H;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.arc(x, y, 13, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = ring;
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = 'bold 12px system-ui';
+    ctx.fillText(label, x, y + 0.5);
+  };
+
+  strategy.troop_points.forEach((pt, i) => drawMarker(pt, '#3b82f6', 'T' + (i + 1)));
+  drawMarker(strategy.hero_point, '#ea580c', 'H');
+  drawMarker(strategy.siege_point, '#0d9488', 'S');
+  strategy.spells.forEach((sp, i) =>
+    drawMarker(sp.target, '#9333ea', 'P' + (i + 1), i === selectedSpellIdx ? '#facc15' : '#ffffff')
+  );
+
+  // Active crop selection rectangle
+  if (cropStart && cropCurrent) {
+    const x = Math.min(cropStart[0], cropCurrent[0]) * W;
+    const y = Math.min(cropStart[1], cropCurrent[1]) * H;
+    const w = Math.abs(cropCurrent[0] - cropStart[0]) * W;
+    const h = Math.abs(cropCurrent[1] - cropStart[1]) * H;
+    ctx.fillStyle = 'rgba(167, 139, 250, 0.25)';
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = '#facc15';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(x, y, w, h);
+  }
+
+  const modeLabels = {
+    troop: `Troop points (${strategy.troop_points.length}/12) · click to add or drag any marker`,
+    hero: 'Hero point · click battlefield or drag H marker',
+    siege: 'Siege point · click battlefield or drag S marker',
+    spell: `Spell target (editing P${selectedSpellIdx + 1}) · click battlefield to reposition`,
+    'crop-hero': 'Crop hero face · drag a tight rectangle over a hero face in the bottom toolbar (y >= 910)',
+    'crop-spell': 'Crop spell icon · drag a tight rectangle over a spell bottle in the bottom toolbar (y >= 910)',
+  };
+  $('strategyHint').textContent = modeLabels[strategyMode] || '';
+}
+
+function canvasNorm(evt) {
+  const rect = $('board').getBoundingClientRect();
+  return [
+    Math.max(0, Math.min(1, (evt.clientX - rect.left) / rect.width)),
+    Math.max(0, Math.min(1, (evt.clientY - rect.top) / rect.height)),
+  ];
+}
+
+function findMarkerAt(normPt) {
+  const W = 960;
+  const H = 540;
+  const px = normPt[0] * W;
+  const py = normPt[1] * H;
+  const all = [
+    ...strategy.troop_points.map((pt, i) => ({ kind: 'troop', idx: i, pt })),
+    { kind: 'hero', idx: null, pt: strategy.hero_point },
+    { kind: 'siege', idx: null, pt: strategy.siege_point },
+    ...strategy.spells.map((sp, i) => ({ kind: 'spell', idx: i, pt: sp.target })),
+  ];
+  for (const m of all) {
+    if (!Array.isArray(m.pt)) continue;
+    const dx = px - m.pt[0] * W;
+    const dy = py - m.pt[1] * H;
+    if (dx * dx + dy * dy <= 16 * 16) return m;
+  }
+  return null;
+}
+
+function isValidBattlefield(p) {
+  return p[0] >= 0.025 && p[0] <= 0.975 && p[1] >= 0.05 && p[1] <= 0.78;
+}
+
+const board = $('board');
+board.addEventListener('pointerdown', (e) => {
+  if (!strategy) return;
+  const pt = canvasNorm(e);
+  board.setPointerCapture(e.pointerId);
+
+  if (strategyMode === 'crop-hero' || strategyMode === 'crop-spell') {
+    if (bgMode !== 'capture') {
+      msg('Capture a live emulator frame or open a 1920x1080 PNG first');
+      return;
+    }
+    cropStart = pt;
+    cropCurrent = pt;
+    drawStrategy();
+    return;
+  }
+
+  const hit = findMarkerAt(pt);
+  if (hit) {
+    draggingMarker = hit;
+    return;
+  }
+
+  if (!isValidBattlefield(pt)) {
+    msg('Outside allowed battlefield region (keep clear of bottom toolbar)');
+    return;
+  }
+
+  if (strategyMode === 'troop') {
+    if (strategy.troop_points.length >= 12) {
+      msg('Maximum 12 troop points');
+      return;
+    }
+    strategy.troop_points.push(pt);
+  } else if (strategyMode === 'hero') {
+    strategy.hero_point = pt;
+  } else if (strategyMode === 'siege') {
+    strategy.siege_point = pt;
+  } else if (strategyMode === 'spell') {
+    if (!strategy.spells.length) {
+      msg('Register a spell icon first');
+      return;
+    }
+    const idx = Math.min(selectedSpellIdx, strategy.spells.length - 1);
+    strategy.spells[idx].target = pt;
+    $('spells').value = JSON.stringify(strategy.spells, null, 2);
+  }
+  renderPlanList();
+  drawStrategy();
+});
+
+board.addEventListener('pointermove', (e) => {
+  if (!strategy) return;
+  const pt = canvasNorm(e);
+  if (cropStart) {
+    cropCurrent = pt;
+    drawStrategy();
+    return;
+  }
+  if (draggingMarker && isValidBattlefield(pt)) {
+    if (draggingMarker.kind === 'troop') strategy.troop_points[draggingMarker.idx] = pt;
+    else if (draggingMarker.kind === 'hero') strategy.hero_point = pt;
+    else if (draggingMarker.kind === 'siege') strategy.siege_point = pt;
+    else if (draggingMarker.kind === 'spell') {
+      strategy.spells[draggingMarker.idx].target = pt;
+      $('spells').value = JSON.stringify(strategy.spells, null, 2);
+    }
+    renderPlanList();
+    drawStrategy();
+  }
+});
+
+board.addEventListener('pointerup', async (e) => {
+  if (draggingMarker) {
+    draggingMarker = null;
+    return;
+  }
+  if (!cropStart || !cropCurrent) return;
+  const a = cropStart;
+  const b = canvasNorm(e);
+  cropStart = null;
+  cropCurrent = null;
+  drawStrategy();
+
+  const box = [a[0] * 1920, a[1] * 1080, b[0] * 1920, b[1] * 1080];
+  const w = Math.abs(box[2] - box[0]);
+  const h = Math.abs(box[3] - box[1]);
+  const minY = Math.min(box[1], box[3]);
+  if (w < 12 || w > 120 || h < 12 || h > 145 || minY < 910) {
+    msg('Crop must be 12–120px wide, 12–145px high inside the bottom battle toolbar');
+    return;
+  }
+
+  if (strategyMode === 'crop-hero') {
+    const heroes = data.heroes || ['Barbarian King', 'Archer Queen', 'Grand Warden', 'Royal Champion', 'Minion Prince', 'Dragon Duke'];
+    const hero = await openModal({
+      title: 'Register Hero Face Reference',
+      message: 'Select which hero this cropped face belongs to:',
+      bodyHtml: `<label>Hero<select id="modalHero">${heroes.map((h) => `<option>${esc(h)}</option>`).join('')}</select></label>`,
+      confirmText: 'Save hero reference',
+      onConfirm: (body) => body.querySelector('#modalHero').value,
+    });
+    if (!hero) return;
+    const res = await post('/api/crop-ref', { serial: strategySerial, kind: 'hero', hero, box }, 'Hero reference registered');
+    if (res && res.profile) {
+      strategy = JSON.parse(JSON.stringify(res.profile));
+      renderPlanList();
+      drawStrategy();
+    }
+  } else if (strategyMode === 'crop-spell') {
+    const spec = await openModal({
+      title: 'Register Spell Icon Reference',
+      message: 'Configure this spell rule (you can drag its P marker on the battlefield afterward):',
+      bodyHtml: `
+        <div class="stack">
+          <label>Spell name<input id="mSpellName" placeholder="e.g. Lightning"></label>
+          <label>Casts per battle (1–20)<input id="mSpellCasts" type="number" min="1" max="20" value="1"></label>
+          <label>Delay before each cast (0–20s)<input id="mSpellDelay" type="number" min="0" max="20" step="0.5" value="0"></label>
+        </div>
+      `,
+      confirmText: 'Save spell rule',
+      onConfirm: (body) => {
+        const name = body.querySelector('#mSpellName').value.trim();
+        if (!name) {
+          msg('Enter a spell name');
+          return false;
+        }
+        return {
+          name,
+          casts: Number(body.querySelector('#mSpellCasts').value),
+          delay: Number(body.querySelector('#mSpellDelay').value),
+        };
+      },
+    });
+    if (!spec) return;
+    const res = await post(
+      '/api/crop-ref',
+      {
+        serial: strategySerial,
+        kind: 'spell',
+        name: spec.name,
+        casts: spec.casts,
+        delay: spec.delay,
+        target: data.default_point || [0.1161, 0.4833],
+        box,
+      },
+      'Spell registered — drag its P marker to position target'
+    );
+    if (res && res.profile) {
+      strategy = JSON.parse(JSON.stringify(res.profile));
+      selectedSpellIdx = strategy.spells.length - 1;
+      $('spells').value = JSON.stringify(strategy.spells, null, 2);
+      setStrategyMode('spell');
+      renderPlanList();
+      drawStrategy();
+    }
+  }
+});
+
+function setStrategyMode(newMode) {
+  strategyMode = newMode;
+  document.querySelectorAll('[data-mode]').forEach((btn) => {
+    btn.classList.toggle('active-mode', btn.dataset.mode === newMode);
+  });
+  drawStrategy();
+}
+
+$('bgSchematic').addEventListener('click', () => {
+  bgMode = 'schematic';
+  drawStrategy();
+});
+
+$('bgCapture').addEventListener('click', async () => {
+  const serial = $('strategySelect').value;
+  msg('Capturing 1920x1080 screenshot from ' + serial + '...');
+  const res = await post('/api/capture', { serial }, 'Live emulator screenshot loaded');
+  if (res) loadCaptureBackground(serial);
+});
+
+$('bgUpload').addEventListener('change', (e) => {
+  const file = e.target.files?.[0];
+  e.target.value = '';
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = async () => {
+    const serial = $('strategySelect').value;
+    const res = await post('/api/upload-capture', { serial, image: reader.result }, 'Screenshot loaded');
+    if (res) loadCaptureBackground(serial);
+  };
+  reader.readAsDataURL(file);
+});
+
+$('clearPoints').addEventListener('click', async () => {
+  if (!strategy) return;
+  const ok = await openModal({
+    title: 'Reset troop points',
+    message: 'Reset troop deployment points back to the default coordinate?',
+    confirmText: 'Reset points',
+  });
+  if (!ok) return;
+  strategy.troop_points = [data.default_point ? [...data.default_point] : [0.1161, 0.4833]];
+  renderPlanList();
+  drawStrategy();
+});
+
+$('applySpellJson').addEventListener('click', () => {
+  if (!strategy) return;
+  try {
+    const parsed = JSON.parse($('spells').value);
+    if (!Array.isArray(parsed)) throw new Error('Spells must be a JSON array');
+    strategy.spells = parsed;
+    selectedSpellIdx = Math.min(selectedSpellIdx, Math.max(0, parsed.length - 1));
+    renderPlanList();
+    drawStrategy();
+    msg('Spell JSON applied (click Save strategy to persist)');
+  } catch (e) {
+    msg('Invalid spell JSON: ' + e.message);
+  }
+});
+
+$('saveStrategy').addEventListener('click', async () => {
+  if (!strategy) return;
+  try {
+    const spells = JSON.parse($('spells').value);
+    await post(
+      '/api/profile',
+      {
+        serial: $('strategySelect').value,
+        profile: {
+          troop_points: strategy.troop_points,
+          hero_point: strategy.hero_point,
+          siege_point: strategy.siege_point,
+          spells,
+        },
+      },
+      'Deployment strategy saved'
+    );
+  } catch (e) {
+    msg('Invalid spell JSON: ' + e.message);
+  }
+});
+
+// Analytics Tab + Hourly Loot Bar Chart
+function analyticsPairs(s) {
+  return [
+    ['Gold looted', num(lootTotal(s, 'gold')), 'gold'],
+    ['Elixir looted', num(lootTotal(s, 'elixir')), 'elixir'],
+    ['Dark elixir looted', num(lootTotal(s, 'dark_elixir')), ''],
+    ['Gold spent on walls', num(s?.wall_gold), 'gold'],
+    ['Elixir spent on walls', num(s?.wall_elixir), 'elixir'],
+    ['Walls upgraded', num(s?.walls), ''],
+    ['Worker runtime', duration(s?.runtime_seconds), ''],
+    ['Measured combat time', duration(s?.combat_seconds), ''],
+    ['Gold + Elixir / combat h', compact(combatRate(s)), 'green'],
+    ['Gold + Elixir / worker h', compact(workerRate(s)), ''],
+    ['Gold / combat h', compact(combatRate(s, 'gold')), 'gold'],
+    ['Elixir / combat h', compact(combatRate(s, 'elixir')), 'elixir'],
+    ['Dark elixir / combat h', compact(combatRate(s, 'dark_elixir')), ''],
+    ['Completed attacks', num(s ? s.results_read + s.results_missing : null), ''],
+    ['Results counted', num(s?.results_read), ''],
+    ['Results missed', num(s?.results_missing), ''],
+    ['Timed results', num(s?.timed_results), ''],
+    ['Timed results missed', num(s?.timed_missing), ''],
+    ['Bonuses unverified', num(s?.bonus_missing), ''],
+    ['Recovery events', num(s?.recovery_events), ''],
+  ];
+}
+
+function renderAnalytics() {
+  if (!data) return;
+  const info = data.period_info;
+  $('periodNotice').textContent = info
+    ? `Reset ${info.number} · ${fmtTimestamp(info.start)} → ${fmtTimestamp(info.end)}`
+    : `${data.scope} · Loot includes verified battle result + verified league bonus.`;
+
+  const cards = [
+    ...data.accounts.map((a) => ({
+      title: info ? a.archived_name : a.name,
+      sub: a.serial,
+      stats: a.stats,
+      error: a.error,
+    })),
+    { title: 'Both accounts combined', sub: data.scope, stats: data.total, error: null },
+  ];
+
+  $('stats').innerHTML = cards
+    .map(
+      (c) => `<article class="account">
+        <h2>${esc(c.title)}</h2>
+        <small>${esc(c.sub)}</small>
+        ${c.error ? `<div class="alert-box danger">${esc(c.error)}</div>` : ''}
+        ${renderMetricGrid(analyticsPairs(c.stats))}
+      </article>`
+    )
+    .join('');
+}
+
+async function refreshChart(force = false) {
+  const now = Date.now();
+  if (!force && chartCache && now - lastChartFetch < 4000) {
+    drawLootChart(chartCache);
+    return;
+  }
+  try {
+    const scope = $('scope').value || 'Current reset period';
+    chartCache = await api('/api/chart?scope=' + encodeURIComponent(scope));
+    lastChartFetch = now;
+    drawLootChart(chartCache);
+  } catch (_) {}
+}
+
+function drawLootChart(payload) {
+  const canvas = $('lootChart');
+  const ctx = canvas.getContext('2d');
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cssW = canvas.clientWidth || 800;
+  const cssH = canvas.clientHeight || 210;
+  canvas.width = Math.round(cssW * dpr);
+  canvas.height = Math.round(cssH * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  ctx.clearRect(0, 0, cssW, cssH);
+  const bins = payload?.bins || [];
+  if (!bins.length) {
+    ctx.fillStyle = '#a699ba';
+    ctx.font = '14px system-ui';
+    ctx.textAlign = 'center';
+    ctx.fillText('No verified battle events recorded in this period yet.', cssW / 2, cssH / 2);
+    return;
+  }
+
+  const maxVal = Math.max(1, ...bins.flatMap((b) => [b.gold, b.elixir]));
+  const padL = 56;
+  const padR = 14;
+  const padT = 18;
+  const padB = 28;
+  const plotW = cssW - padL - padR;
+  const plotH = cssH - padT - padB;
+
+  // Grid lines
+  ctx.strokeStyle = 'rgba(167, 139, 250, 0.14)';
+  ctx.lineWidth = 1;
+  ctx.fillStyle = '#a699ba';
+  ctx.font = '11px system-ui';
+  ctx.textAlign = 'right';
+  for (let i = 0; i <= 3; i++) {
+    const y = padT + (plotH * i) / 3;
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(cssW - padR, y);
+    ctx.stroke();
+    const labelVal = maxVal * (1 - i / 3);
+    ctx.fillText(compact(labelVal), padL - 8, y + 4);
+  }
+
+  const slotW = plotW / bins.length;
+  const barW = Math.max(4, Math.min(22, slotW * 0.34));
+  ctx.textAlign = 'center';
+
+  bins.forEach((b, i) => {
+    const cx = padL + i * slotW + slotW / 2;
+    const gH = (b.gold / maxVal) * plotH;
+    const eH = (b.elixir / maxVal) * plotH;
+
+    ctx.fillStyle = '#facc15';
+    ctx.fillRect(cx - barW - 1, padT + plotH - gH, barW, gH);
+
+    ctx.fillStyle = '#e879f9';
+    ctx.fillRect(cx + 1, padT + plotH - eH, barW, eH);
+
+    if (bins.length <= 12 || i % 2 === 0) {
+      ctx.fillStyle = '#a699ba';
+      ctx.fillText(b.label, cx, cssH - 8);
+    }
+  });
+}
+
+// Reset Period handler (used by BOTH Overview and Analytics Reset buttons!)
+async function triggerResetPeriod() {
+  const ok = await openModal({
+    title: 'Reset statistics period',
+    message:
+      'Archive the current period for both accounts as the next numbered Reset? Overview counters will restart from zero while lifetime totals, settings, and running workers remain untouched.',
+    confirmText: 'Archive & Reset',
+  });
+  if (!ok) return;
+  const res = await post('/api/reset', {}, '');
+  if (res && res.archived) {
+    msg(`Reset ${res.archived.number} archived · new counting period started`);
+    if (page === 'analytics') await refreshChart(true);
+  }
+}
+
+$('overviewReset').addEventListener('click', triggerResetPeriod);
+$('reset').addEventListener('click', triggerResetPeriod);
+
+// Logs Tab
+let lastRenderedLogText = '';
+let logFollowPausedByScroll = false;
+let logPendingNewCount = 0;
+
+function isSelectionInside(node) {
+  const sel = window.getSelection && window.getSelection();
+  if (!sel || sel.isCollapsed || !sel.toString().trim()) return false;
+  return node.contains(sel.anchorNode) || node.contains(sel.focusNode);
+}
+
+async function copyTextReliable(text) {
+  if (!text) return false;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {}
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.top = '-9999px';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand('copy');
+    document.body.removeChild(ta);
+    return !!ok;
+  } catch (_) {
+    return false;
+  }
+}
+
+function updateLogJumpButtons() {
+  const el = $('logText');
+  const floatBtn = $('jumpLatestFloatBtn');
+  if (!el || !floatBtn) return;
+  const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+  const away = distFromBottom > 36;
+  floatBtn.hidden = !away;
+  floatBtn.textContent = logPendingNewCount > 0 ? `↓ Latest (+${logPendingNewCount})` : '↓ Latest';
+}
+
+function jumpLogsToBottom() {
+  const el = $('logText');
+  logFollowPausedByScroll = false;
+  logPendingNewCount = 0;
+  $('logAutoScroll').checked = true;
+  if (lastRenderedLogText && el.textContent !== lastRenderedLogText) {
+    el.textContent = lastRenderedLogText;
+  }
+  el.scrollTop = el.scrollHeight;
+  updateLogJumpButtons();
+}
+
+function renderLogs(force = false) {
+  const filter = ($('logFilter').value || '').trim().toLowerCase();
+  const visible = filter
+    ? lastLogLines.filter((line) => line.toLowerCase().includes(filter))
+    : lastLogLines;
+  const nextText = visible.join('\n') || 'No log lines yet.';
+  const el = $('logText');
+  if (!force && nextText === lastRenderedLogText && el.textContent === nextText) {
+    updateLogJumpButtons();
+    return;
+  }
+  // Never wipe active text selection while user is highlighting messages to copy!
+  if (!force && isSelectionInside(el)) {
+    lastRenderedLogText = nextText;
+    logPendingNewCount += 1;
+    updateLogJumpButtons();
+    return;
+  }
+  const prevTop = el.scrollTop;
+  const wasAtBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 36;
+  const shouldFollow = $('logAutoScroll').checked && !logFollowPausedByScroll && (wasAtBottom || !lastRenderedLogText);
+
+  el.textContent = nextText;
+  lastRenderedLogText = nextText;
+  if (shouldFollow) {
+    logPendingNewCount = 0;
+    el.scrollTop = el.scrollHeight;
+  } else {
+    el.scrollTop = prevTop;
+    if (!force) logPendingNewCount += 1;
+  }
+  updateLogJumpButtons();
+}
+
+$('logText').addEventListener('scroll', () => {
+  const el = $('logText');
+  const nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) <= 36;
+  if (!nearBottom) {
+    logFollowPausedByScroll = true;
+    if ($('logAutoScroll').checked) $('logAutoScroll').checked = false;
+  } else {
+    logFollowPausedByScroll = false;
+    logPendingNewCount = 0;
+    if (!$('logAutoScroll').checked) $('logAutoScroll').checked = true;
+  }
+  updateLogJumpButtons();
+});
+
+$('logAutoScroll').addEventListener('change', () => {
+  if ($('logAutoScroll').checked) {
+    jumpLogsToBottom();
+  } else {
+    logFollowPausedByScroll = true;
+    updateLogJumpButtons();
+  }
+});
+
+$('jumpLatestLogsBtn').addEventListener('click', jumpLogsToBottom);
+$('jumpLatestFloatBtn').addEventListener('click', jumpLogsToBottom);
+$('logFilter').addEventListener('input', () => renderLogs(true));
+
+$('copySelectedLogsBtn').addEventListener('click', async () => {
+  const el = $('logText');
+  const sel = window.getSelection && window.getSelection();
+  const chosen = sel && !sel.isCollapsed && isSelectionInside(el) ? sel.toString() : '';
+  if (!chosen) {
+    msg('Highlight log lines first, or click "Copy all logs"');
+    return;
+  }
+  const ok = await copyTextReliable(chosen);
+  msg(ok ? 'Selected log lines copied' : 'Clipboard copy unavailable');
+});
+
+$('copyLogsBtn').addEventListener('click', async () => {
+  const el = $('logText');
+  const sel = window.getSelection && window.getSelection();
+  const chosen = sel && !sel.isCollapsed && isSelectionInside(el) ? sel.toString() : '';
+  const text = chosen || el.textContent;
+  const ok = await copyTextReliable(text);
+  msg(ok ? (chosen ? 'Selected log lines copied' : 'All visible logs copied') : 'Clipboard copy unavailable');
+});
+$('openLogsFolder').addEventListener('click', () => post('/api/open-folder', { kind: 'logs' }, 'Opened logs folder on PC'));
+$('openCapturesFolder').addEventListener('click', () => {
+  const sel = $('logSelect').value;
+  const targetSerial = sel === '__host__' ? (data?.accounts?.[0]?.serial || '') : sel;
+  if (!targetSerial) return;
+  post('/api/open-folder', { kind: 'captures', serial: targetSerial }, 'Opened captures folder on PC');
+});
+
+// Diagnostics Tab
+async function loadDiagnostics(forceProbe = false) {
+  try {
+    const d = await api('/api/diagnostics' + (forceProbe ? '?refresh=1' : ''));
+    $('pythonPath').value = d.python.path || '';
+    const pkgHtml = Object.entries(d.python.packages || {})
+      .map(([k, ok]) => `<span class="pkg-badge ${ok ? 'ok' : 'bad'}">${esc(k)}: ${ok ? 'OK' : 'Missing'}</span>`)
+      .join('');
+    const verBadge = d.python.version
+      ? `<span class="pkg-badge ${d.python.ok ? 'ok' : 'bad'}">Python ${esc(d.python.version)}</span>`
+      : `<span class="pkg-badge bad">${esc(d.python.error || 'Unavailable')}</span>`;
+    $('pythonBadges').innerHTML = verBadge + pkgHtml;
+
+    $('toggleRemoteBtn').textContent = d.remote_desktop ? 'Disable remote desktop' : 'Enable remote desktop';
+    $('remoteStatusLine').textContent =
+      `Remote desktop: ${d.remote_desktop ? 'ENABLED' : 'Disabled'} · Tailscale CLI: ${d.tailscale_installed ? 'Installed' : 'Not detected in PATH'} · Engine root: ${d.root}`;
+
+    const rows = [
+      ['Worker Python', d.python.ok ? 'Verified' : (d.python.error || 'Missing packages'), d.python.ok],
+      ['ADB binary', d.adb.found ? d.adb.path : 'Missing', d.adb.found],
+      ['Tesseract OCR', d.tesseract.found ? d.tesseract.path : 'Missing', d.tesseract.found],
+      ['LDPlayer CLI', d.ldconsole?.found ? d.ldconsole.path : 'Not detected', !!d.ldconsole?.found],
+      ['Tailscale Serve', d.tailscale_url || (d.tailscale_installed ? 'Installed (run tailscale serve --bg 8765)' : 'Not detected'), !!d.tailscale_url],
+      ...d.profiles.map((p) => [`Profile (${p.serial})`, p.valid ? 'Valid' : p.error, p.valid]),
+      ...d.assets.map((a) => [`Asset: ${a.name}`, a.found ? 'Found' : 'Missing', a.found]),
+    ];
+
+    $('diagChecklist').innerHTML = rows
+      .map(
+        ([k, v, ok]) => `<div class="diag-item">
+          <span>${esc(k)}</span>
+          <span class="pkg-badge ${ok ? 'ok' : 'bad'}">${esc(v)}</span>
+        </div>`
+      )
+      .join('');
+
+    // Load 1-Scan QR code when viewing Diagnostics locally on PC
+    try {
+      const pi = await api('/api/pair-info');
+      if (pi && pi.qr_svg) {
+        lastMagicLink = pi.magic_url || '';
+        $('pairQrSvg').innerHTML = pi.qr_svg;
+        $('pairQrBox').hidden = false;
+      } else {
+        $('pairQrBox').hidden = true;
+      }
+    } catch (_) {
+      $('pairQrBox').hidden = true;
+    }
+  } catch (e) {
+    msg(e.message);
+  }
+}
+
+$('copyMagicLinkBtn').addEventListener('click', async () => {
+  if (!lastMagicLink) return;
+  try {
+    await navigator.clipboard.writeText(lastMagicLink);
+    msg('1-Tap Magic Link copied! Send/open it on your Pixel 7a to auto-connect.');
+  } catch (_) {
+    msg(lastMagicLink);
+  }
+});
+
+$('refreshDiag').addEventListener('click', () => loadDiagnostics(true));
+$('pythonForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const res = await post('/api/diagnostics/python', { python: $('pythonPath').value.trim() }, 'Worker Python updated');
+  if (res) loadDiagnostics(false);
+});
+$('toggleRemoteBtn').addEventListener('click', async () => {
+  const next = !(data && data.remote_desktop);
+  const ok = await openModal({
+    title: next ? 'Enable Remote Desktop' : 'Disable Remote Desktop',
+    message: next
+      ? 'Allow primary PC display snapshots and manual desktop input (only when both workers are stopped)?'
+      : 'Disable PC desktop snapshots and remote input?',
+    confirmText: next ? 'Enable' : 'Disable',
+  });
+  if (!ok) return;
+  const res = await post('/api/remote-desktop', { enabled: next }, next ? 'Remote desktop enabled' : 'Remote desktop disabled');
+  if (res) loadDiagnostics(false);
+});
+$('rotateTokenBtn').addEventListener('click', async () => {
+  const ok = await openModal({
+    title: 'Rotate pairing key',
+    message: 'Generate a new pairing key? All paired phones and other browsers will need to pair again with the new key.',
+    confirmText: 'Rotate key',
+    danger: true,
+  });
+  if (!ok) return;
+  const res = await post('/api/revoke-token', {}, 'Pairing key rotated');
+  if (res && res.token) {
+    await openModal({
+      title: 'New pairing key',
+      message: 'Copy this new key into your Android app:',
+      bodyHtml: `<input id="rotatedTokenInput" type="text" value="${esc(res.token)}" readonly>`,
+      confirmText: 'Copy & Close',
+      onConfirm: (body) => {
+        const inp = body.querySelector('#rotatedTokenInput');
+        if (inp) {
+          inp.select();
+          if (navigator.clipboard) navigator.clipboard.writeText(inp.value).catch(() => {});
+        }
+        return true;
+      },
+    });
+  }
+});
+$('openRootFolder').addEventListener('click', () => post('/api/open-folder', { kind: 'root' }, 'Opened engine folder on PC'));
+
+// LDPlayer Power Control
+async function refreshLdplayer(force = false) {
+  const panel = $('ldplayerPanel');
+  if (!data || !data.ldplayer_available) {
+    panel.hidden = true;
+    return;
+  }
+  const now = Date.now();
+  if (!force && now - lastLdFetch < 8000) return;
+  lastLdFetch = now;
+  try {
+    const res = await api('/api/ldplayer');
+    if (!res.available) {
+      panel.hidden = true;
+      return;
+    }
+    panel.hidden = false;
+    $('ldplayerList').innerHTML = (res.instances || [])
+      .map(
+        (inst) => `<div class="ldplayer-card">
+          <div class="heading">
+            <div><strong>${esc(inst.name)}</strong><small>${esc(inst.serial)} · Index ${esc(inst.index)}</small></div>
+            <span class="state-pill ${inst.running ? 'running' : ''}">${inst.running ? 'running' : 'stopped'}</span>
+          </div>
+          <div class="actions">
+            <button type="button" class="small-btn" data-ld-act="launch" data-ld-idx="${inst.index}">Launch</button>
+            <button type="button" class="secondary small-btn" data-ld-act="reboot" data-ld-idx="${inst.index}">Reboot</button>
+            <button type="button" class="danger-outline small-btn" data-ld-act="quit" data-ld-idx="${inst.index}">Power off</button>
+          </div>
+        </div>`
+      )
+      .join('') || '<p class="small-note">No LDPlayer instances reported.</p>';
+  } catch (_) {}
+}
+
+$('refreshLdplayer').addEventListener('click', () => refreshLdplayer(true));
+
+// Error Screenshot Gallery
+async function refreshCaptureGallery(force = false) {
+  const sel = $('logSelect').value;
+  const targetSerial = sel === '__host__' ? (data?.accounts?.[0]?.serial || '') : sel;
+  if (!targetSerial) return;
+  const now = Date.now();
+  if (!force && targetSerial === lastCapSerial && now - lastCapFetch < 10000) return;
+  lastCapSerial = targetSerial;
+  lastCapFetch = now;
+  const gallery = $('captureGallery');
+  try {
+    const res = await api('/api/captures?serial=' + encodeURIComponent(targetSerial) + '&limit=24');
+    const files = res.files || [];
+    if (!files.length) {
+      gallery.innerHTML = '<p class="small-note">No error/debug screenshots recorded for ' + esc(targetSerial) + '.</p>';
+      return;
+    }
+    gallery.innerHTML = files
+      .map((f) => {
+        const url = `/api/capture-file?serial=${encodeURIComponent(targetSerial)}&file=${encodeURIComponent(f.file)}`;
+        return `<div class="capture-card" data-view-cap="${esc(url)}" data-cap-name="${esc(f.file)}">
+          <img src="${url}" loading="lazy" alt="${esc(f.file)}">
+          <div class="capture-meta">${esc(f.file)}<br>${esc(fmtTimestamp(f.mtime))}</div>
+        </div>`;
+      })
+      .join('');
+  } catch (e) {
+    gallery.innerHTML = '<p class="small-note">' + esc(e.message) + '</p>';
+  }
+}
+
+$('refreshCaptures').addEventListener('click', () => refreshCaptureGallery(true));
+
+// OSLink Live Console Handlers (WebSocket binary video + instant screen switch + full touch/drag/long-press)
+function renderScreenSwitchers() {
+  const bar = $('screenSwitcher');
+  const fsBar = $('fsSwitchBtns');
+  if (!bar || !fsBar) return;
+  bar.innerHTML = liveScreens
+    .map((sc) => {
+      const active = sc.id === activeScreenId ? 'active-screen' : '';
+      return `<button type="button" class="screen-pill ${active}" data-switch-screen="${esc(sc.id)}">${esc(sc.label)}</button>`;
+    })
+    .join('');
+  fsBar.innerHTML = liveScreens
+    .map((sc, i) => {
+      const shortLbl = sc.kind === 'monitor' ? `M${sc.index + 1}` : `LD${i - liveScreens.filter((x) => x.kind === 'monitor').length + 1}`;
+      const active = sc.id === activeScreenId ? 'active-screen' : '';
+      return `<button type="button" class="screen-pill small-btn ${active}" data-switch-screen="${esc(sc.id)}">${esc(shortLbl)}</button>`;
+    })
+    .join('');
+}
+
+function sendWsInput(payload) {
+  if (mainWs && mainWs.readyState === WebSocket.OPEN) {
+    mainWs.send(JSON.stringify(payload));
+    return true;
+  }
+  return false;
+}
+
+function showTouchRipple(clientX, clientY) {
+  const stage = $('desktopStage');
+  const r = stage.getBoundingClientRect();
+  const el = $('touchRipple');
+  el.style.left = (clientX - r.left) + 'px';
+  el.style.top = (clientY - r.top) + 'px';
+  el.hidden = false;
+  clearTimeout(el._t);
+  el._t = setTimeout(() => { el.hidden = true; }, 220);
+}
+
+let mainPlayer = null;
+let mainRtc = null;
+let mainForceWs = false;
+let mainForceJpeg = false;
+
+function stopDesktopStream() {
+  clearTimeout(mainWsReconnectTimer);
+  if (mainRtc) {
+    mainRtc.close();
+    mainRtc = null;
+  }
+  if (mainWs) {
+    try { mainWs.close(); } catch (_) {}
+    mainWs = null;
+  }
+  if (mainPlayer) {
+    mainPlayer.close();
+    mainPlayer = null;
+  }
+  $('liveFpsBadge').textContent = 'Stopped';
+  $('liveFpsBadge').className = 'tag';
+}
+
+function startDesktopWsStream() {
+  if (!desktopViewing || page !== 'desktop') return;
+  const quality = $('desktopQuality').value || '1080';
+  const fps = Number($('desktopMode').value || '60');
+  const codec = (SUPPORTS_WEBCODECS && !mainForceJpeg) ? 'h264' : 'jpeg';
+  const canvas = $('desktopCanvas');
+  const video = $('desktopVideo');
+  if (video) video.hidden = true;
+  $('desktopPlaceholder').hidden = true;
+  canvas.hidden = false;
+  $('liveFpsBadge').textContent = `Connecting (${codec.toUpperCase()})...`;
+  $('liveFpsBadge').className = 'tag';
+  mainFpsFrames = 0;
+  mainFpsStamp = performance.now();
+
+  const onPainted = (w, h) => {
+    mainFpsFrames += 1;
+    const now = performance.now();
+    if (now - mainFpsStamp >= 1000) {
+      const realFps = Math.round((mainFpsFrames * 1000) / (now - mainFpsStamp));
+      $('liveFpsBadge').textContent = `LIVE ${codec.toUpperCase()} · ${realFps} FPS · ${w}×${h}`;
+      $('liveFpsBadge').className = 'tag ok';
+      mainFpsFrames = 0;
+      mainFpsStamp = now;
+    }
+  };
+
+  if (codec === 'h264') {
+    mainPlayer = createH264Player(canvas, onPainted, () => {
+      mainForceJpeg = true;
+      startDesktopView();
+    });
+  }
+
+  const ws = new WebSocket(wsUrlFor(activeScreenId, quality, fps, codec));
+  ws.binaryType = 'arraybuffer';
+  mainWs = ws;
+
+  ws.onopen = () => {
+    $('desktopHint').textContent = `Connected (${codec.toUpperCase()}) to ${activeScreenId} · Touch: tap=click, drag=move/swipe, hold=right-click`;
+  };
+
+  ws.onmessage = async (ev) => {
+    if (mainWs !== ws) return;
+    if (ev.data instanceof ArrayBuffer) {
+      const u8 = new Uint8Array(ev.data);
+      if (u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8) {
+        try {
+          await paintBlobToCanvas(canvas, new Blob([ev.data], { type: 'image/jpeg' }));
+          onPainted(canvas.width, canvas.height);
+        } catch (_) {}
+        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ack' }));
+      } else if (mainPlayer) {
+        mainPlayer.push(ev.data);
+      }
+    } else {
+      try {
+        const j = JSON.parse(ev.data);
+        if (j.error) {
+          $('desktopHint').textContent = j.error;
+          msg(j.error);
+        }
+      } catch (_) {}
+    }
+  };
+
+  ws.onclose = () => {
+    if (mainWs === ws) {
+      mainWs = null;
+      if (desktopViewing && page === 'desktop') {
+        $('liveFpsBadge').textContent = 'Reconnecting...';
+        $('liveFpsBadge').className = 'tag err';
+        mainWsReconnectTimer = setTimeout(startDesktopView, 1500);
+      }
+    }
+  };
+}
+
+function startDesktopView() {
+  stopDesktopStream();
+  if (!desktopViewing || page !== 'desktop') return;
+  const quality = $('desktopQuality').value || '1080';
+  const fps = Number($('desktopMode').value || '60');
+  const video = $('desktopVideo');
+  const canvas = $('desktopCanvas');
+
+  if (SUPPORTS_WEBRTC && !mainForceWs && video) {
+    $('desktopPlaceholder').hidden = true;
+    canvas.hidden = true;
+    video.hidden = false;
+    $('liveFpsBadge').textContent = 'Connecting (WebRTC 60 FPS)...';
+    $('liveFpsBadge').className = 'tag';
+
+    // Dedicated zero-video control WebSocket for <1ms kernel touch / Win32 mouse
+    const ctlWs = new WebSocket(wsUrlFor(activeScreenId, quality, fps, 'h264', 'control'));
+    mainWs = ctlWs;
+    ctlWs.onopen = () => {
+      $('desktopHint').textContent = `Connected (WebRTC Hardware Video + <1ms Touch) to ${activeScreenId}`;
+    };
+    ctlWs.onmessage = (ev) => {
+      if (typeof ev.data === 'string') {
+        try {
+          const j = JSON.parse(ev.data);
+          if (j.error) msg(j.error);
+        } catch (_) {}
+      }
+    };
+
+    const rtcQ = quality === '1080' ? 'hd' : 'sd';
+    mainRtc = createWebRTCPlayer(
+      activeScreenId,
+      rtcQ,
+      video,
+      (realFps, w, h) => {
+        $('liveFpsBadge').textContent = `LIVE WebRTC · ${realFps} FPS · ${w}×${h}`;
+        $('liveFpsBadge').className = 'tag ok';
+      },
+      (reason) => {
+        if (!desktopViewing || page !== 'desktop') return;
+        $('desktopHint').textContent = `WebRTC fallback (${reason}) — switching to H.264 WebSocket...`;
+        stopDesktopStream();
+        startDesktopWsStream();
+      },
+    );
+    return;
+  }
+
+  startDesktopWsStream();
+}
+
+function switchActiveScreen(screenId) {
+  activeScreenId = screenId;
+  renderScreenSwitchers();
+  if (desktopViewing && page === 'desktop') {
+    startDesktopView();
+  }
+}
+
+async function openScreenInConsole(screenId, goFullscreen = false) {
+  activeScreenId = screenId;
+  desktopViewing = true;
+  desktopManual = true;
+  $('desktopToggle').textContent = 'Stop live feed';
+  updateFsButtons();
+  switchPage('desktop');
+  if (goFullscreen) {
+    setTimeout(() => $('desktopFullscreen').click(), 120);
+  }
+}
+
+let fsBarCollapsed = false;
+let fsFillScreen = false;
+
+function syncFsViewportSize() {
+  const stage = $('desktopStage');
+  const isFs = !!document.fullscreenElement || desktopPseudoFs;
+  if (isFs) {
+    stage.style.height = `${window.innerHeight}px`;
+    stage.style.width = `${window.innerWidth}px`;
+    document.body.style.overflow = 'hidden';
+  } else {
+    stage.style.height = '';
+    stage.style.width = '';
+    document.body.style.overflow = '';
+  }
+}
+
+function updateFsButtons() {
+  const isFs = !!document.fullscreenElement || desktopPseudoFs;
+  const stage = $('desktopStage');
+  stage.classList.toggle('pseudo-fs', desktopPseudoFs);
+  stage.classList.toggle('fs-fill', fsFillScreen);
+  syncFsViewportSize();
+  if (!isFs) {
+    $('fsBar').hidden = true;
+    $('fsMenuToggle').hidden = true;
+    $('fsKbBar').hidden = true;
+  } else {
+    $('fsBar').hidden = fsBarCollapsed;
+    $('fsMenuToggle').hidden = !fsBarCollapsed;
+  }
+  if ($('fsScaleBtn')) $('fsScaleBtn').textContent = fsFillScreen ? 'Fill' : 'Fit';
+  $('fsInputToggle').textContent = desktopManual ? 'Touch: ON' : 'Touch: OFF';
+  $('inputToggle').textContent = desktopManual ? 'Touch control: ON' : 'Touch control: OFF';
+}
+
+window.addEventListener('resize', () => {
+  if (!!document.fullscreenElement || desktopPseudoFs) syncFsViewportSize();
+});
+window.addEventListener('orientationchange', () => {
+  setTimeout(syncFsViewportSize, 150);
+});
+
+$('desktopToggle').addEventListener('click', () => {
+  desktopViewing = !desktopViewing;
+  $('desktopToggle').textContent = desktopViewing ? 'Stop live feed' : 'Start live feed';
+  if (desktopViewing) startDesktopView();
+  else {
+    stopDesktopStream();
+    $('desktopCanvas').hidden = true;
+    if ($('desktopVideo')) $('desktopVideo').hidden = true;
+    $('desktopPlaceholder').hidden = false;
+  }
+});
+
+$('desktopQuality').addEventListener('change', () => {
+  if (desktopViewing) switchActiveScreen(activeScreenId);
+});
+
+$('desktopMode').addEventListener('change', () => {
+  if (desktopViewing) switchActiveScreen(activeScreenId);
+});
+
+$('desktopFullscreen').addEventListener('click', async () => {
+  if (!desktopViewing) {
+    desktopViewing = true;
+    $('desktopToggle').textContent = 'Stop live feed';
+    startDesktopView();
+  }
+  // On mobile/narrow viewports, start with floating bar collapsed so 100% of Clash of Clans is unobstructed
+  fsBarCollapsed = window.innerWidth <= 1024;
+  // Default Fill mode on wide phone screens (20:9) when viewing an emulator so it feels native edge-to-edge,
+  // while keeping Fit one tap away in the menu pill.
+  if (activeScreenId.startsWith('emu:') && window.innerWidth <= 1024) {
+    fsFillScreen = false; // Fit guarantees 100% of troops/spells + exact 16:9 ratio; tap Fill in menu for full 20:9 stretch
+  }
+  const stage = $('desktopStage');
+  try {
+    if (stage.requestFullscreen) {
+      await stage.requestFullscreen();
+      if (screen.orientation && screen.orientation.lock) {
+        screen.orientation.lock('landscape').catch(() => {});
+      }
+    } else {
+      desktopPseudoFs = true;
+    }
+  } catch (_) {
+    desktopPseudoFs = true;
+  }
+  updateFsButtons();
+});
+
+$('fsMenuToggle').addEventListener('click', () => {
+  fsBarCollapsed = false;
+  updateFsButtons();
+});
+
+$('fsHideBarBtn').addEventListener('click', () => {
+  fsBarCollapsed = true;
+  updateFsButtons();
+});
+
+$('fsScaleBtn').addEventListener('click', () => {
+  fsFillScreen = !fsFillScreen;
+  updateFsButtons();
+});
+
+$('fsExitBtn').addEventListener('click', async () => {
+  desktopPseudoFs = false;
+  if (document.fullscreenElement && document.exitFullscreen) {
+    await document.exitFullscreen().catch(() => {});
+  }
+  updateFsButtons();
+});
+
+$('fsKbToggle').addEventListener('click', () => {
+  const kb = $('fsKbBar');
+  kb.hidden = !kb.hidden;
+  if (!kb.hidden) $('fsKbInput').focus();
+});
+
+$('fsKbClose').addEventListener('click', () => {
+  $('fsKbBar').hidden = true;
+});
+
+$('fsKbSend').addEventListener('click', () => {
+  const val = $('fsKbInput').value;
+  if (!val) return;
+  if (!sendWsInput({ type: 'text', text: val })) post('/api/input', { kind: 'text', text: val }, '');
+  $('fsKbInput').value = '';
+});
+
+$('fsKbEnter').addEventListener('click', () => {
+  if (!sendWsInput({ type: 'key', key: 'enter' })) post('/api/input', { kind: 'key', key: 'enter' }, '');
+});
+
+$('releaseHumanBtn').addEventListener('click', () => post('/api/release-human', { serial: 'all' }, 'Bot resumed'));
+$('fsResumeBotBtn').addEventListener('click', () => post('/api/release-human', { serial: 'all' }, 'Bot resumed'));
+
+$('fsBackBtn').addEventListener('click', () => {
+  const k = activeScreenId.startsWith('emu:') ? 'back' : 'esc';
+  sendWsInput({ type: 'key', key: k });
+});
+
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement) desktopPseudoFs = false;
+  updateFsButtons();
+});
+
+$('inputToggle').addEventListener('click', () => {
+  desktopManual = !desktopManual;
+  updateFsButtons();
+});
+
+$('fsInputToggle').addEventListener('click', () => {
+  desktopManual = !desktopManual;
+  updateFsButtons();
+});
+
+// Video Zoom In / Zoom Out + 2-Finger Pinch & Pan (accurate taps even at 4x zoom!)
+function applyVideoTransform() {
+  videoZoom = Math.max(1.0, Math.min(4.0, videoZoom));
+  if (videoZoom <= 1.01) {
+    videoZoom = 1.0;
+    videoPanX = 0;
+    videoPanY = 0;
+  } else {
+    const stage = $('desktopStage');
+    const maxX = (stage.clientWidth * (videoZoom - 1)) / 2;
+    const maxY = (stage.clientHeight * (videoZoom - 1)) / 2;
+    videoPanX = Math.max(-maxX, Math.min(maxX, videoPanX));
+    videoPanY = Math.max(-maxY, Math.min(maxY, videoPanY));
+  }
+  const tf = `translate(${videoPanX}px, ${videoPanY}px) scale(${videoZoom})`;
+  for (const el of [$('desktopCanvas'), $('desktopVideo')]) {
+    if (!el) continue;
+    el.style.transformOrigin = 'center center';
+    el.style.transform = tf;
+  }
+  const lbl = videoZoom.toFixed(1) + '×';
+  if ($('zoomResetBtn')) $('zoomResetBtn').textContent = lbl;
+  if ($('fsZoomReset')) $('fsZoomReset').textContent = lbl;
+}
+
+$('zoomInBtn').addEventListener('click', () => { videoZoom += 0.5; applyVideoTransform(); });
+$('zoomOutBtn').addEventListener('click', () => { videoZoom -= 0.5; applyVideoTransform(); });
+$('zoomResetBtn').addEventListener('click', () => { videoZoom = 1.0; applyVideoTransform(); });
+$('fsZoomIn').addEventListener('click', () => { videoZoom += 0.5; applyVideoTransform(); });
+$('fsZoomOut').addEventListener('click', () => { videoZoom -= 0.5; applyVideoTransform(); });
+$('fsZoomReset').addEventListener('click', () => { videoZoom = 1.0; applyVideoTransform(); });
+
+// Unified OSLink Touch + Mouse Gestures on #desktopVideo & #desktopCanvas (Tap, Drag/Swipe, 2-Finger Pinch-Zoom/Pan, Long-Press Right Click)
+function canvasNormRect(el, clientX, clientY) {
+  const r = el.getBoundingClientRect();
+  if ($('desktopStage')?.classList.contains('fs-fill') && (!!document.fullscreenElement || desktopPseudoFs)) {
+    return [
+      Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width))),
+      Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height))),
+    ];
+  }
+  const natW = el.videoWidth || el.width || 1920;
+  const natH = el.videoHeight || el.height || 1080;
+  const aspectMedia = natW / Math.max(1, natH);
+  const aspectBox = r.width / Math.max(1, r.height);
+  let drawW = r.width;
+  let drawH = r.height;
+  let offX = r.left;
+  let offY = r.top;
+  if (aspectBox > aspectMedia) {
+    drawW = r.height * aspectMedia;
+    offX = r.left + (r.width - drawW) / 2;
+  } else {
+    drawH = r.width / aspectMedia;
+    offY = r.top + (r.height - drawH) / 2;
+  }
+  return [
+    Math.max(0, Math.min(1, (clientX - offX) / Math.max(1, drawW))),
+    Math.max(0, Math.min(1, (clientY - offY) / Math.max(1, drawH))),
+  ];
+}
+
+let lastMoveSent = 0;
+let livePointerDown = false;
+
+function bindSurfaceGestures(surfaceEl) {
+  if (!surfaceEl) return;
+  surfaceEl.addEventListener('pointerdown', (e) => {
+    if (!desktopViewing) return;
+    e.preventDefault();
+    try { surfaceEl.setPointerCapture(e.pointerId); } catch (_) {}
+    activePointers.set(e.pointerId, { cx: e.clientX, cy: e.clientY });
+
+    if (activePointers.size >= 2) {
+      clearTimeout(longPressTimer);
+      if (livePointerDown) {
+        sendWsInput({ type: 'pup', x: touchStartInfo ? touchStartInfo.x : 0.5, y: touchStartInfo ? touchStartInfo.y : 0.5 });
+        livePointerDown = false;
+      }
+      touchStartInfo = null;
+      const pts = [...activePointers.values()];
+      const dist = Math.hypot(pts[1].cx - pts[0].cx, pts[1].cy - pts[0].cy);
+      const midX = (pts[0].cx + pts[1].cx) / 2;
+      const midY = (pts[0].cy + pts[1].cy) / 2;
+      pinchState = { dist: Math.max(10, dist), midX, midY, startZoom: videoZoom, startPanX: videoPanX, startPanY: videoPanY };
+      return;
+    }
+
+    if (!desktopManual) return;
+    const [x, y] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+    showTouchRipple(e.clientX, e.clientY);
+    const cm = $('clickMode').value;
+    touchStartInfo = { x, y, cx: e.clientX, cy: e.clientY, t: performance.now(), rightTriggered: false, moved: false, mode: cm };
+    clearTimeout(longPressTimer);
+
+    if (activeScreenId.startsWith('emu:') || cm === 'left') {
+      const btn = cm === 'right' ? 'right' : 'left';
+      livePointerDown = sendWsInput({ type: 'pdown', x, y, button: btn });
+      lastMoveSent = performance.now();
+    }
+
+    if (activeScreenId.startsWith('monitor:') && cm === 'left') {
+      longPressTimer = setTimeout(() => {
+        if (touchStartInfo && !touchStartInfo.moved && activePointers.size === 1) {
+          touchStartInfo.rightTriggered = true;
+          if (livePointerDown) {
+            sendWsInput({ type: 'pup', x: touchStartInfo.x, y: touchStartInfo.y, button: 'left' });
+            livePointerDown = false;
+          }
+          sendWsInput({ type: 'tap', x: touchStartInfo.x, y: touchStartInfo.y, button: 'right', clicks: 1 });
+          showTouchRipple(touchStartInfo.cx, touchStartInfo.cy);
+        }
+      }, 450);
+    }
+  });
+
+  surfaceEl.addEventListener('pointermove', (e) => {
+    if (activePointers.has(e.pointerId)) {
+      activePointers.set(e.pointerId, { cx: e.clientX, cy: e.clientY });
+    }
+    if (pinchState && activePointers.size >= 2) {
+      const pts = [...activePointers.values()];
+      const dist = Math.hypot(pts[1].cx - pts[0].cx, pts[1].cy - pts[0].cy);
+      const midX = (pts[0].cx + pts[1].cx) / 2;
+      const midY = (pts[0].cy + pts[1].cy) / 2;
+      videoZoom = pinchState.startZoom * (dist / pinchState.dist);
+      videoPanX = pinchState.startPanX + (midX - pinchState.midX);
+      videoPanY = pinchState.startPanY + (midY - pinchState.midY);
+      applyVideoTransform();
+      return;
+    }
+    if (!touchStartInfo || !desktopManual) return;
+    if (Math.hypot(e.clientX - touchStartInfo.cx, e.clientY - touchStartInfo.cy) > 12) {
+      touchStartInfo.moved = true;
+      clearTimeout(longPressTimer);
+    }
+    if (livePointerDown) {
+      const now = performance.now();
+      if (now - lastMoveSent >= 16) {
+        lastMoveSent = now;
+        const [mx, my] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+        sendWsInput({ type: 'pmove', x: mx, y: my });
+      }
+    }
+  });
+
+  const handlePointerEnd = (e) => {
+    activePointers.delete(e.pointerId);
+    clearTimeout(longPressTimer);
+    if (pinchState) {
+      if (activePointers.size < 2) pinchState = null;
+      touchStartInfo = null;
+      livePointerDown = false;
+      return;
+    }
+    if (!touchStartInfo || !desktopManual || !desktopViewing) {
+      if (livePointerDown) {
+        sendWsInput({ type: 'pup', x: 0.5, y: 0.5 });
+        livePointerDown = false;
+      }
+      touchStartInfo = null;
+      return;
+    }
+    const start = touchStartInfo;
+    touchStartInfo = null;
+    if (start.rightTriggered) return;
+
+    const [x2, y2] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+    if (livePointerDown) {
+      livePointerDown = false;
+      sendWsInput({ type: 'pup', x: x2, y: y2, button: start.mode === 'right' ? 'right' : 'left' });
+      return;
+    }
+
+    const payload = {
+      type: 'tap',
+      x: x2,
+      y: y2,
+      button: start.mode === 'right' ? 'right' : 'left',
+      clicks: start.mode === 'double' ? 2 : 1,
+    };
+    if (!sendWsInput(payload)) {
+      if (activeScreenId.startsWith('emu:')) {
+        post('/api/emulator-tap', { serial: activeScreenId.slice(4), x: x2, y: y2 }, '');
+      } else {
+        post('/api/input', { kind: 'click', monitor: Number(activeScreenId.slice(8)), x: x2, y: y2, button: payload.button, clicks: payload.clicks }, '');
+      }
+    }
+  };
+
+  surfaceEl.addEventListener('pointerup', handlePointerEnd);
+  surfaceEl.addEventListener('pointercancel', handlePointerEnd);
+
+  surfaceEl.addEventListener('wheel', (e) => {
+    if (!desktopManual || !desktopViewing || !activeScreenId.startsWith('monitor:')) return;
+    e.preventDefault();
+    const [x, y] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+    sendWsInput({ type: 'scroll', amount: e.deltaY < 0 ? 3 : -3, x, y });
+  }, { passive: false });
+}
+
+bindSurfaceGestures($('desktopCanvas'));
+bindSurfaceGestures($('desktopVideo'));
+
+$('sendText').addEventListener('click', () => {
+  if (!desktopManual) return msg('Enable touch control first');
+  const txt = $('typeText').value;
+  if (!txt) return;
+  if (!sendWsInput({ type: 'text', text: txt })) post('/api/input', { kind: 'text', text: txt }, 'Text sent');
+  $('typeText').value = '';
+});
+
+function desktopFrame() {
+  // WebSocket handles live video; kept as no-op for compatibility
+}
+
+// Navigation & Global Event Delegation
+function switchPage(nextPage) {
+  if (page === 'desktop' && nextPage !== 'desktop' && desktopViewing) {
+    stopDesktopStream();
+  }
+  if (page === 'previews' && nextPage !== 'previews') {
+    stopAllPreviewStreams();
+  }
+  page = nextPage;
+  document.querySelectorAll('.page').forEach((p) => (p.hidden = p.id !== page));
+  document.querySelectorAll('[data-page]').forEach((btn) => btn.classList.toggle('active', btn.dataset.page === page));
+  if (page === 'overview') {
+    renderOverview();
+    refreshLdplayer(false);
+  }
+  if (page === 'previews') renderPreviewsTab(true);
+  if (page === 'accounts') loadSettings();
+  if (page === 'strategy') loadStrategy(false);
+  if (page === 'analytics') {
+    renderAnalytics();
+    refreshChart(true);
+  }
+  if (page === 'desktop') {
+    fetchScreensList().then(() => {
+      if (desktopViewing) startDesktopView();
+    });
+  }
+  if (page === 'logs') refreshCaptureGallery(false);
+  if (page === 'diagnostics') loadDiagnostics(false);
+  refresh();
+}
+
+document.addEventListener('click', async (e) => {
+  const spellRow = e.target.closest('[data-select-spell]');
+  if (spellRow && !e.target.closest('button')) {
+    selectedSpellIdx = Number(spellRow.dataset.selectSpell);
+    setStrategyMode('spell');
+    renderPlanList();
+    return;
+  }
+
+  const capCard = e.target.closest('[data-view-cap]');
+  if (capCard) {
+    openModal({
+      title: capCard.dataset.capName || 'Error screenshot',
+      message: 'Full 1920×1080 error/debug capture from worker:',
+      bodyHtml: `<img class="lightbox-img" src="${esc(capCard.dataset.viewCap)}" alt="">`,
+      confirmText: 'Close',
+    });
+    return;
+  }
+
+  const btn = e.target.closest('button');
+  if (!btn) return;
+
+  if (btn.dataset.releaseHuman) {
+    post('/api/release-human', { serial: btn.dataset.releaseHuman }, 'Bot resumed');
+    return;
+  }
+  if (btn.dataset.switchScreen) {
+    switchActiveScreen(btn.dataset.switchScreen);
+    return;
+  }
+  if (btn.dataset.openConsole) {
+    openScreenInConsole(btn.dataset.openConsole, false);
+    return;
+  }
+  if (btn.dataset.openConsoleFs) {
+    openScreenInConsole(btn.dataset.openConsoleFs, true);
+    return;
+  }
+
+  if (btn.dataset.ldAct) {
+    const idx = Number(btn.dataset.ldIdx);
+    const act = btn.dataset.ldAct;
+    const ok = await openModal({
+      title: `LDPlayer ${act}`,
+      message: `Confirm ${act} on LDPlayer instance #${idx}?`,
+      confirmText: act.charAt(0).toUpperCase() + act.slice(1),
+      danger: act === 'quit',
+    });
+    if (!ok) return;
+    await post('/api/ldplayer', { index: idx, action: act }, `LDPlayer ${act} requested`);
+    setTimeout(() => refreshLdplayer(true), 2500);
+    return;
+  }
+
+  if (btn.dataset.page) {
+    switchPage(btn.dataset.page);
+    return;
+  }
+  if (btn.dataset.mode) {
+    setStrategyMode(btn.dataset.mode);
+    return;
+  }
+  if (btn.dataset.saveName) {
+    const serial = btn.dataset.saveName;
+    const card = overviewCardsBuilt.get(serial);
+    const nameVal = card ? card.querySelector('[data-field="nameInput"]').value : '';
+    post('/api/rename', { serial, name: nameVal }, 'Account name saved');
+    return;
+  }
+  if (btn.dataset.openSettings) {
+    $('accountSelect').value = btn.dataset.openSettings;
+    switchPage('accounts');
+    loadSettings();
+    return;
+  }
+  if (btn.dataset.clearPending) {
+    const serial = btn.dataset.clearPending;
+    const ok = await openModal({
+      title: 'Clear unverified wall purchase?',
+      message: `Only confirm after you have checked ${serial} in-game and verified your gold/elixir balances and wall state.`,
+      confirmText: 'Clear pending marker',
+      danger: true,
+    });
+    if (ok) post('/api/clear-pending', { serial, confirm: true }, 'Pending marker cleared');
+    return;
+  }
+  if (btn.dataset.rmTroop != null && strategy) {
+    strategy.troop_points.splice(Number(btn.dataset.rmTroop), 1);
+    renderPlanList();
+    drawStrategy();
+    return;
+  }
+  if (btn.dataset.rmRef && strategy) {
+    const [kind, idxStr] = btn.dataset.rmRef.split(':');
+    const res = await post('/api/delete-ref', { serial: strategySerial, kind, index: Number(idxStr) }, 'Reference removed');
+    if (res && res.profile) {
+      strategy = JSON.parse(JSON.stringify(res.profile));
+      selectedSpellIdx = Math.min(selectedSpellIdx, Math.max(0, strategy.spells.length - 1));
+      $('spells').value = JSON.stringify(strategy.spells, null, 2);
+      renderPlanList();
+      drawStrategy();
+    }
+    return;
+  }
+  if (btn.dataset.act) {
+    const action = btn.dataset.act;
+    const serial = btn.dataset.serial;
+    if (action === 'start' || action === 'resume') {
+      const ok = await openModal({
+        title: action === 'start' ? 'Start worker(s)?' : 'Resume worker(s)?',
+        message: `Confirm ${action} for ${serial === 'all' ? 'both accounts' : serial}. Run and test-wall modes can perform attacks and spend gold/elixir.`,
+        confirmText: action === 'start' ? 'Start' : 'Resume',
+      });
+      if (!ok) return;
+    } else if (action === 'force_stop') {
+      const ok = await openModal({
+        title: 'Emergency Force Stop',
+        message: `Immediately terminate ${serial}? If a wall upgrade was in progress, inspect balances before restarting.`,
+        confirmText: 'Force stop now',
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    post('/api/action', { serial, action }, `${action.replace('_', ' ')} requested`);
+    return;
+  }
+  if (btn.dataset.key) {
+    if (!desktopManual) return msg('Enable touch control first');
+    if (!sendWsInput({ type: 'key', key: btn.dataset.key })) {
+      post('/api/input', { kind: 'key', key: btn.dataset.key }, '');
+    }
+    return;
+  }
+  if (btn.dataset.scroll) {
+    if (!desktopManual) return msg('Enable touch control first');
+    if (!sendWsInput({ type: 'scroll', amount: Number(btn.dataset.scroll) })) {
+      post('/api/input', { kind: 'scroll', amount: Number(btn.dataset.scroll) }, '');
+    }
+    return;
+  }
+  if (btn.dataset.hot) {
+    if (!desktopManual) return msg('Enable touch control first');
+    if (!sendWsInput({ type: 'hotkey', keys: btn.dataset.hot.split(',') })) {
+      post('/api/input', { kind: 'hotkey', keys: btn.dataset.hot.split(',') }, '');
+    }
+  }
+});
+
+// Form & Select Listeners
+$('pairForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    await api('/api/pair', { token: $('token').value.trim() });
+    $('token').value = '';
+    await refresh();
+    msg('Connected to FarmBot 5 PC host');
+  } catch (err) {
+    msg(err.message);
+  }
+});
+
+$('accountSelect').addEventListener('change', loadSettings);
+$('strategySelect').addEventListener('change', () => loadStrategy(true));
+$('scope').addEventListener('change', async () => {
+  await refresh();
+  await refreshChart(true);
+});
+$('logSelect').addEventListener('change', refresh);
+
+// Main Polling Loop
+async function refresh() {
+  if (busy) return;
+  busy = true;
+  try {
+    const scope = $('scope').value || 'Current reset period';
+    data = await api('/api/status?scope=' + encodeURIComponent(scope));
+    setConnection('ok', 'PC connected');
+    $('pair').hidden = true;
+    $('app').hidden = false;
+    const heldAccounts = data.accounts.filter((a) => a.running && a.human_hold > 0);
+    $('humanHoldBanner').hidden = heldAccounts.length === 0;
+    $('fsResumeBotBtn').hidden = heldAccounts.length === 0;
+    if (heldAccounts.length > 0) {
+      const maxRem = Math.ceil(Math.max(...heldAccounts.map((a) => a.human_hold)));
+      $('humanHoldText').textContent = `Human touch active — holding worker(s) (${maxRem}s left before auto-resume)`;
+    }
+    $('sleepBadge').hidden = !data.sleep_guard_active;
+    $('footerText').textContent = `FarmBot ${data.version} · Verified ledger accounting`;
+
+    const labels = data.accounts.map((a) => `${a.name} · ${a.serial}`);
+    const serials = data.accounts.map((a) => a.serial);
+    syncSelect('accountSelect', labels, serials);
+    syncSelect('strategySelect', labels, serials);
+    syncSelect('logSelect', [...labels, 'Host System Log (PC)'], [...serials, '__host__']);
+    syncSelect('scope', data.periods);
+
+    if (page === 'overview') {
+      renderOverview();
+      refreshLdplayer(false);
+    }
+    if (page === 'previews') renderPreviewsTab();
+    if (page === 'accounts') {
+      if (!$('settings').children.length) {
+        loadSettings();
+      } else {
+        const cur = getAccount($('accountSelect').value);
+        if (cur) {
+          $('accountRunningBadge').hidden = !cur.running;
+          const submitBtn = $('settings').querySelector('button[type="submit"]');
+          if (submitBtn) submitBtn.disabled = !!cur.running;
+        }
+      }
+    }
+    if (page === 'strategy' && !strategy) loadStrategy(true);
+    if (page === 'analytics') {
+      renderAnalytics();
+      refreshChart(false);
+    }
+    if (page === 'logs') {
+      const sel = $('logSelect').value;
+      const logRes = sel === '__host__'
+        ? await api('/api/host-log?lines=400')
+        : await api('/api/log?serial=' + encodeURIComponent(sel));
+      lastLogLines = logRes.lines || [];
+      renderLogs();
+      refreshCaptureGallery(false);
+    }
+  } catch (e) {
+    if (e.message !== 'Pair with PC') {
+      setConnection('err', 'Disconnected · retrying');
+    }
+  } finally {
+    busy = false;
+  }
+}
+
+window.addEventListener('resize', () => {
+  if (page === 'analytics' && chartCache) drawLootChart(chartCache);
+});
+
+window.addEventListener('online', () => {
+  setConnection('', 'Reconnecting...');
+  refresh();
+  if (desktopViewing && page === 'desktop') startDesktopView();
+  if (previewStreaming && page === 'previews') renderPreviewsTab(true);
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    refresh();
+    if (desktopViewing && page === 'desktop') startDesktopView();
+    if (previewStreaming && page === 'previews') renderPreviewsTab(true);
+  }
+});
+
+// 1-Tap Magic Link auto-pairing: https://<pc>.ts.net/?pair=<token>
+async function bootstrap() {
+  const params = new URLSearchParams(window.location.search);
+  const autoToken = params.get('pair');
+  if (autoToken) {
+    try {
+      await api('/api/pair', { token: autoToken.trim() });
+      history.replaceState({}, document.title, window.location.pathname);
+      msg('Auto-paired with your PC!');
+    } catch (e) {
+      msg('Auto-pair failed: ' + e.message);
+    }
+  }
+  setInterval(refresh, 2000);
+  setInterval(desktopFrame, 550);
+  refresh();
+}
+bootstrap();

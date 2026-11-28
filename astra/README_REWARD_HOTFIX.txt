@@ -1,0 +1,4 @@
+FarmBot GUI 2.4.1 reward recognition hotfix (requires GUI 2.3 or 2.4).
+Stop both workers, close FarmBot, extract into the parent cocbot directory and replace overlapping files. Run the existing astra/run_gui2.bat. The GUI title still says 2.4 (or 2.3); only the reward recognition module and assets change.
+The supplied two-star chest was not recognized by the older five-star face template or golden pin crop. The detector now accepts a new last-pin crop, two-star face crop, or Tap prompt, only when both background props also match. The existing nine-tap bound, animation settling, two-second wait before Continue, and verified Continue are unchanged. Skip is not automatically clicked. No settings, database, GUI or farming engine changes.
+Tested offline using the supplied images and mocked reward transitions. No live emulator test was performed. If it remains stuck after updating, send the worker log and the full reward screenshot.

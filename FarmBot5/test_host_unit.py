@@ -1,0 +1,229 @@
+"""Comprehensive in-process HTTP & controller tests for FarmBot5/host.py."""
+import base64
+import csv
+import email.parser
+import io
+import json
+import shutil
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from host import Controller, Handler, discover_worker_python, probe_python
+
+ASTRA = Path(__file__).resolve().parent.parent / 'astra'
+
+
+class _MockSocket:
+    def __init__(self, raw_request: bytes):
+        self._rfile = io.BytesIO(raw_request)
+        self._wfile = io.BytesIO()
+
+    def makefile(self, mode, *args, **kwargs):
+        return self._rfile if 'r' in mode else self._wfile
+
+    def sendall(self, data):
+        self._wfile.write(data)
+
+    def close(self):
+        pass
+
+
+def dispatch(ctrl, method, path, body=None, headers=None, client_ip='127.0.0.1'):
+    hdrs = {'Host': '127.0.0.1:8765'}
+    if headers:
+        hdrs.update(headers)
+    payload = b''
+    if body is not None:
+        payload = json.dumps(body).encode('utf-8')
+        hdrs.setdefault('Content-Type', 'application/json; charset=utf-8')
+        hdrs['Content-Length'] = str(len(payload))
+    lines = [f'{method} {path} HTTP/1.1'] + [f'{k}: {v}' for k, v in hdrs.items()] + ['', '']
+    raw = '\r\n'.join(lines).encode('utf-8') + payload
+    sock = _MockSocket(raw)
+    server = SimpleNamespace(ctrl=ctrl)
+    Handler(sock, (client_ip, 55000), server)
+    resp = sock._wfile.getvalue()
+    head, _, content = resp.partition(b'\r\n\r\n')
+    status_line, _, header_block = head.decode('iso-8859-1').partition('\r\n')
+    status = int(status_line.split()[1])
+    parsed_headers = email.parser.Parser().parsestr(header_block)
+    return status, content, parsed_headers
+
+
+class HostStep2Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        for name in ('farmbot_core.py', 'farmbot_stats.py', 'farmbot_sessions.py', 'config.json', 'wall_limits.json'):
+            shutil.copy2(ASTRA / name, self.root / name)
+        (self.root / 'farmbot_worker.py').write_text(
+            "import json, sys, time\n"
+            "from pathlib import Path\n"
+            "c = Path(sys.argv[sys.argv.index('--controls') + 1])\n"
+            "print('2026-11-27 01:00:00 [s] WARNING Battle recovery attempt 1', flush=True)\n"
+            "print('2026-11-27 01:00:01 [s] INFO STATE ' + json.dumps({'state': 'paused_error', 'error': 'temp glitch', 'storage': {'gold': 100}}), flush=True)\n"
+            "print('2026-11-27 01:00:02 [s] INFO STATE ' + json.dumps({'state': 'wall_upgraded', 'after': {'gold': 500, 'elixir': 600}}), flush=True)\n"
+            "while not (c / 'stop').exists():\n"
+            "    time.sleep(0.02)\n",
+            encoding='utf-8',
+        )
+        self.ctrl = Controller(self.root, sys.executable)
+        self.s0, self.s1 = self.ctrl.serials[0], self.ctrl.serials[1]
+        self.auth = {'Cookie': 'fb_session=' + self.ctrl.token}
+
+    def tearDown(self):
+        self.ctrl.stop_all(wait=True, timeout=3.0, force=True)
+        self.tmp.cleanup()
+
+    def test_auto_discover_finds_cv2_python(self):
+        found = discover_worker_python(ASTRA)
+        info = probe_python(found)
+        self.assertTrue(info['ok'], info)
+        self.assertTrue(info['packages']['cv2'])
+
+    def test_auth_cookie_bearer_and_proxy_origin(self):
+        st, _, _ = dispatch(self.ctrl, 'GET', '/api/status')
+        self.assertEqual(st, 401)
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/pair', {'token': 'bad'})
+        self.assertEqual(st, 403)
+        st, _, hdrs = dispatch(
+            self.ctrl, 'POST', '/api/pair', {'token': self.ctrl.token},
+            headers={'X-Forwarded-Proto': 'https', 'X-Forwarded-Host': 'pc.tail.ts.net', 'Origin': 'https://pc.tail.ts.net'},
+        )
+        self.assertEqual(st, 200)
+        self.assertIn('HttpOnly', hdrs['Set-Cookie'])
+        self.assertIn('Secure', hdrs['Set-Cookie'])
+
+        # Bearer auth works
+        st, _, _ = dispatch(self.ctrl, 'GET', '/api/status', headers={'Authorization': 'Bearer ' + self.ctrl.token})
+        self.assertEqual(st, 200)
+
+        # Cross-origin rejected
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/reset', {}, headers={**self.auth, 'Origin': 'https://evil.example'})
+        self.assertEqual(st, 400)
+
+        # Remote proxied client blocked from local-only settings
+        st, _, _ = dispatch(
+            self.ctrl, 'POST', '/api/remote-desktop', {'enabled': True},
+            headers={**self.auth, 'X-Forwarded-For': '100.64.0.2', 'X-Forwarded-Host': 'pc.tail.ts.net'},
+        )
+        self.assertEqual(st, 403)
+
+    def test_worker_recovery_ledger_after_storage_and_force_stop(self):
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/action', {'serial': self.s0, 'action': 'start'}, headers=self.auth)
+        self.assertEqual(st, 200)
+        end = time.monotonic() + 3
+        while self.ctrl.states[self.s0].get('state') != 'wall_upgraded' and time.monotonic() < end:
+            time.sleep(0.02)
+        self.assertEqual(self.ctrl.states[self.s0]['storage']['gold'], 500)
+        self.assertEqual(self.ctrl.states[self.s0]['storage']['elixir'], 600)
+        self.assertNotIn('error', self.ctrl.states[self.s0])
+
+        status = self.ctrl.status()
+        acc0 = status['accounts'][0]
+        self.assertEqual(acc0['current']['recovery_events'], 1)
+
+        # Rename allowed while running
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/rename', {'serial': self.s0, 'name': 'Main Farm'}, headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.ctrl.names[self.s0], 'Main Farm')
+
+        # Force stop terminates worker
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/action', {'serial': self.s0, 'action': 'force_stop'}, headers=self.auth)
+        self.assertEqual(st, 200)
+        self.ctrl.procs[self.s0].wait(timeout=3)
+        self.assertFalse(self.ctrl.running(self.s0))
+
+    def test_clear_pending_and_copy_profile(self):
+        self.ctrl.ctl(self.s0).mkdir(parents=True, exist_ok=True)
+        (self.ctrl.ctl(self.s0) / 'purchase_pending').write_text('check wall', encoding='utf-8')
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/action', {'serial': self.s0, 'action': 'start'}, headers=self.auth)
+        self.assertEqual(st, 400)
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/clear-pending', {'serial': self.s0, 'confirm': True}, headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertFalse((self.ctrl.ctl(self.s0) / 'purchase_pending').exists())
+
+        # Save distinct settings on s0, keep hero_refs on s1, copy s0 -> s1
+        self.ctrl.save(self.s0, {'profile': {'minimum_gold': 4200000, 'battle_seconds': 75}})
+        self.ctrl.save(self.s1, {'profile': {'hero_refs': [{'hero': 'Archer Queen', 'file': 'hero_1.png'}]}})
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/copy-profile', {'source': self.s0, 'target': self.s1}, headers=self.auth)
+        self.assertEqual(st, 200)
+        p1 = self.ctrl.profile(self.s1)
+        self.assertEqual(p1['minimum_gold'], 4200000)
+        self.assertEqual(p1['battle_seconds'], 75)
+        self.assertEqual(p1['hero_refs'], [{'hero': 'Archer Queen', 'file': 'hero_1.png'}])
+
+    def test_upload_capture_crop_and_delete_ref(self):
+        from PIL import Image
+        im = Image.new('RGB', (1920, 1080), '#112233')
+        buf = io.BytesIO()
+        im.save(buf, format='PNG')
+        b64 = 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
+
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/upload-capture', {'serial': self.s0, 'image': b64}, headers=self.auth)
+        self.assertEqual(st, 200)
+        st, png, _ = dispatch(self.ctrl, 'GET', f'/api/capture-image?serial={self.s0}', headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertTrue(png.startswith(b'\x89PNG'))
+
+        # Crop valid hero ref
+        st, body, _ = dispatch(
+            self.ctrl, 'POST', '/api/crop-ref',
+            {'serial': self.s0, 'kind': 'hero', 'hero': 'Archer Queen', 'box': [300, 940, 360, 1010]},
+            headers=self.auth,
+        )
+        self.assertEqual(st, 200, body)
+        entry = json.loads(body)['entry']
+        self.assertTrue((self.ctrl.refs_dir(self.s0) / entry['file']).is_file())
+
+        # Serve ref image & block traversal
+        st, _, _ = dispatch(self.ctrl, 'GET', f'/api/ref-image?serial={self.s0}&file={entry["file"]}', headers=self.auth)
+        self.assertEqual(st, 200)
+        st, _, _ = dispatch(self.ctrl, 'GET', f'/api/ref-image?serial={self.s0}&file=../profile.json', headers=self.auth)
+        self.assertEqual(st, 400)
+
+        # Delete ref cleans up profile and file
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/delete-ref', {'serial': self.s0, 'kind': 'hero_refs', 'index': 0}, headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(self.ctrl.profile(self.s0)['hero_refs'], [])
+        self.assertFalse((self.ctrl.refs_dir(self.s0) / entry['file']).exists())
+
+    def test_chart_csv_export_preview_204_and_dpi_desktop(self):
+        from farmbot_stats import Ledger
+        Ledger(self.ctrl.stats_path(self.root, self.s0)).apply('b1', {'loot_gold': 900000, 'loot_elixir': 800000, 'results_read': 1})
+
+        # Preview absent returns 204 instead of 400 JSON
+        st, _, _ = dispatch(self.ctrl, 'GET', f'/api/preview?serial={self.s0}', headers=self.auth)
+        self.assertEqual(st, 204)
+
+        # Chart bins populated
+        st, body, _ = dispatch(self.ctrl, 'GET', '/api/chart', headers=self.auth)
+        self.assertEqual(st, 200)
+        bins = json.loads(body)['bins']
+        self.assertEqual(len(bins), 1)
+        self.assertEqual(bins[0]['gold'], 900000)
+
+        # Structured CSV export
+        st, csv_bytes, _ = dispatch(self.ctrl, 'GET', '/api/export', headers=self.auth)
+        self.assertEqual(st, 200)
+        rows = list(csv.reader(io.StringIO(csv_bytes.decode('utf-8-sig'))))
+        self.assertEqual(rows[0][:3], ['account', 'timestamp', 'loot_gold'])
+        self.assertEqual(rows[1][0], self.s0)
+        self.assertEqual(rows[1][2], '900000')
+
+        # DPI-scaled desktop click (1920x1080 capture vs 1536x864 logical screen = 125% DPI)
+        self.ctrl.set_remote_desktop(True)
+        self.ctrl.last_bounds = (1920, 1080)
+        fake_pg = SimpleNamespace(size=lambda: (1536, 864), click=lambda *a, **k: None)
+        with patch.dict(sys.modules, {'pyautogui': fake_pg}):
+            st, _, _ = dispatch(self.ctrl, 'POST', '/api/input', {'kind': 'click', 'x': 0.5, 'y': 0.5}, headers=self.auth)
+            self.assertEqual(st, 200)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

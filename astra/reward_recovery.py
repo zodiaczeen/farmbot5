@@ -1,0 +1,117 @@
+"""Recognize the free Claim control and the observed reward chest scene.
+No generic green-button or blind screen tapping fallback.
+"""
+from functools import lru_cache
+from pathlib import Path
+import cv2
+import numpy as np
+ROOT=Path(__file__).resolve().parent
+
+@lru_cache(maxsize=1)
+def refs():
+    names=('reward_claim','reward_pancakes','reward_bowl','reward_pin','reward_continue','reward_delivered','reward_chest_face','reward_pin_last','reward_tap_prompt','reward_chest_two_star')
+    images=[cv2.imread(str(ROOT/'templates'/(n+'.png'))) for n in names]
+    if any(im is None for im in images):raise ValueError('Reward recognition templates missing')
+    return images
+
+def match(image,template,scales,box,minimum):
+    h,w=image.shape[:2]; x1,y1,x2,y2=[round(a*b) for a,b in zip(box,(w,h,w,h))]
+    region=image[y1:y2,x1:x2];best=(minimum,None)
+    for scale in scales:
+        q=cv2.resize(template,None,fx=scale,fy=scale,interpolation=cv2.INTER_AREA if scale<1 else cv2.INTER_LINEAR)
+        if q.shape[0]>region.shape[0] or q.shape[1]>region.shape[1]:continue
+        _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(region,q,cv2.TM_CCOEFF_NORMED))
+        if np.isfinite(score) and score>best[0]:best=(score,(x+x1+q.shape[1]//2,y+y1+q.shape[0]//2))
+    return best[1]
+
+@lru_cache(maxsize=1)
+def items_delivered_refs():
+    items = tuple(
+        cv2.imread(str(ROOT / 'templates' / (n + '.png')))
+        for n in ('reward_items_delivered_title', 'reward_items_okay')
+    )
+    return items if all(im is not None for im in items) else None
+
+
+def _items_delivered_okay(frame, im, hsv):
+    """Detect Supercell Store 'Items Delivered' modal with verified blue OKAY button."""
+    pair = items_delivered_refs()
+    if pair is None:
+        return None
+    title_tpl, okay_tpl = pair
+    h, w = frame.shape[:2]
+    ih, iw = im.shape[:2]
+    # Fast white-card header gate: Supercell Store 'Items Delivered' modal has a pure-white header band.
+    header_hsv = hsv[round(ih * 0.22):round(ih * 0.30), round(iw * 0.28):round(iw * 0.72)]
+    white_ratio = float(np.mean((header_hsv[:, :, 1] <= 24) & (header_hsv[:, :, 2] >= 228)))
+    if white_ratio < 0.55:
+        return None
+    title_scales = [round(0.45 + i * 0.03, 2) for i in range(21)]
+    if not match(im, title_tpl, title_scales, (0.28, 0.19, 0.72, 0.35), 0.72):
+        return None
+    # Locate the bright Supercell blue OKAY button in the lower half of the modal.
+    blue = cv2.inRange(hsv, (100, 115, 155), (125, 255, 255))
+    _, _, components, _ = cv2.connectedComponentsWithStats(blue)
+    for x, y, bw, bh, area in components[1:]:
+        if not (55 <= bw <= 260 and 22 <= bh <= 100 and 1.8 <= bw / bh <= 3.4 and area >= 0.55 * bw * bh):
+            continue
+        cx_n = (x + bw / 2) / iw
+        cy_n = (y + bh / 2) / ih
+        if not (0.34 <= cx_n <= 0.66 and 0.55 <= cy_n <= 0.88):
+            continue
+        pad = 8
+        rx, ry = max(0, x - pad), max(0, y - pad)
+        region = im[ry:min(ih, y + bh + pad), rx:min(iw, x + bw + pad)]
+        base_s = bw / okay_tpl.shape[1]
+        pos = match(region, okay_tpl, [base_s * f for f in (0.94, 0.98, 1.0, 1.04, 1.08)], (0, 0, 1, 1), 0.82)
+        if pos:
+            return 'items_okay', (round((pos[0] + rx) * w / iw), round((pos[1] + ry) * h / ih))
+    return None
+
+
+def reward_action(frame):
+    h,w=frame.shape[:2]
+    # Normalize width, preserving aspect. Reference crops use their original pixel sizes.
+    im=cv2.resize(frame,(960,round(h*960/w)),interpolation=cv2.INTER_AREA)
+    claim,pancakes,bowl,pin,cont,delivered,chest,last_pin,tap_prompt,two_star=refs()
+    s=960/1409
+    scales=[s*f for f in (.80,.90,1,1.10,1.20,1.30)]
+    # Continue requires both its button and the delivered-item label.
+    # Use the green button's observed dimensions rather than scanning dozens of scales.
+    hsv=cv2.cvtColor(im,cv2.COLOR_BGR2HSV)
+    items_hit = _items_delivered_okay(frame, im, hsv)
+    if items_hit:
+        return items_hit
+    mask=cv2.inRange(hsv,(32,55,95),(90,255,255))
+    _,_,components,_=cv2.connectedComponentsWithStats(mask)
+    for x,y,bw,bh,area in components[1:]:
+        if not (65<=bw<=280 and 20<=bh<=95 and 2.4<=bw/bh<=4.2 and area>=.5*bw*bh):continue
+        if not (.24*960<=x+bw/2<=.76*960 and .55*im.shape[0]<=y+bh/2<=.96*im.shape[0]):continue
+        pad=10;rx=max(0,x-pad);ry=max(0,y-pad)
+        region=im[ry:y+bh+pad,rx:x+bw+pad]
+        for scale in [bw/cont.shape[1]*f for f in (.98,1,1.02,1.04,1.06,1.08,1.12)]:
+            pos=match(region,cont,[scale],(0,0,1,1),.88)
+            if pos and match(im,delivered,[round(scale,2)+i*.005 for i in range(-8,9)],(.10,.43,.90,.83),.83):
+                return 'continue',(round((pos[0]+rx)*w/960),round((pos[1]+ry)*h/im.shape[0]))
+    # Two static props plus a remaining golden pin distinguish the chest from normal battle UI.
+    left=match(im,pancakes,scales,(0,.30,.30,.86),.82)
+    if left:
+        right=match(im,bowl,scales,(.65,.12,1,.65),.82)
+        if right and (
+            match(im,pin,scales,(.32,.60,.68,.98),.79)
+            or match(im,chest,[.50*f for f in (.85,.95,1,1.1,1.2,1.3)],(.32,.24,.68,.73),.84)
+            or match(im,last_pin,scales,(.32,.60,.68,.98),.84)
+            or match(im,two_star,scales,(.32,.24,.68,.73),.87)
+            or match(im,tap_prompt,scales,(.35,.08,.65,.38),.88)
+        ):
+            return 'chest',(round(w*.49),round(h*.43))
+    # The supplied Claim crop contains the chest icon AND label, not just a generic green button.
+    for x,y,bw,bh,area in components[1:]:
+        if not (65<=bw<=220 and 20<=bh<=85 and 2.4<=bw/bh<=3.4 and area>=.55*bw*bh):continue
+        # Candidate button's actual width supplies the scale; search only nearby.
+        pad=8;region=im[max(0,y-pad):y+bh+pad,max(0,x-pad):x+bw+pad]
+        scale=bw/claim.shape[1]
+        p=match(region,claim,[scale*f for f in (.96,1,1.04,1.08)],(0,0,1,1),.91)
+        if p:
+            return 'claim',(round((p[0]+max(0,x-pad))*w/960),round((p[1]+max(0,y-pad))*h/im.shape[0]))
+    return None

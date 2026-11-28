@@ -1,0 +1,18 @@
+test_assets (test_host.HostTests.test_assets) ... ok
+test_ledger_reset (test_host.HostTests.test_ledger_reset) ... ok
+test_origin (test_host.HostTests.test_origin) ... ok
+test_pair (test_host.HostTests.test_pair) ... ok
+test_pending (test_host.HostTests.test_pending) ... ok
+test_profile (test_host.HostTests.test_profile) ... ok
+test_security (test_host.HostTests.test_security) ... ok
+test_worker (test_host.HostTests.test_worker) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 4.791s
+
+OK
+
+Python compilation and node --check: PASS
+Chromium browser smoke test: BLOCKED (ERR_BLOCKED_BY_ADMINISTRATOR for localhost)
+Windows EXE / Android APK builds: NOT RUN (toolchains unavailable)
+Live engine integration: NOT RUN

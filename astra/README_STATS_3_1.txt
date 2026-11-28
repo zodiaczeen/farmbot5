@@ -1,0 +1,6 @@
+FarmBot 3.1 - Statistics patch (install over 3.0 or 3.0.1)
+Close the GUI and stop all workers. Extract into cocbot (merge astra folder).
+Launch astra/run_farmbot.bat. Rebuild the EXE if using a previously compiled version.
+Statistics tab: each account and combined totals; since installation or current/last GUI-started worker run. Current-run baselines are in-memory. Lifetime totals are stored per account in farmbot_profiles/<serial>/statistics.json. No prior sessions are imported. Direct CLI astra_bot.py runs are not counted by this GUI adapter.
+Read loot from the verified battle results immediately before Return Home. Includes verified league bonus separately. Unreadable results/bonuses are excluded and flagged; inspect loot_results captures if needed. No estimates from scouting or storage deltas. The current OCR layout was checked on one supplied victory screenshot and its resized variant; defeat and layout variants require live validation. Accounting failures do not stop farming. Wall events count only successful, verified purchases logged by the engine, not attempted purchases. A purchase that never emits its completion event will not count. Totals may be incomplete. Accounting does not modify existing engine actions.
+Tests: python -m unittest test_farmbot_stats -v (fixture optional, uses existing regression_fixtures).

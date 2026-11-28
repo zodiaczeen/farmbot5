@@ -1,0 +1,47 @@
+{
+  "adb": "C:/adb/adb.exe",
+  "tesseract": "C:/Program Files/Tesseract-OCR/tesseract.exe",
+  "minimum_combined_loot": 1000000,
+  "battle_seconds": 120,
+  "max_searches": 30,
+  "max_wall_upgrades_per_cycle": 100,
+  "gold_reserve": 1800,
+  "max_wall_candidates": 20,
+  "max_troop_holds": 20,
+  "deployment_point": [
+    0.1161,
+    0.4833
+  ],
+  "troops": [
+    "troops.png",
+    "eventroop.png"
+  ],
+  "heroes": [
+    "warden.png",
+    "duke.png",
+    "king.png",
+    "champion.png",
+    "queen.png",
+    "minion.png"
+  ],
+  "siege": "siege.png",
+  "wall_templates": [
+    "wall_level15",
+    "wall_level19"
+  ],
+  "instances": [
+    {
+      "serial": "emulator-5554",
+      "window": "LDPlayer",
+      "observed_gold_capacity": 29500000,
+      "observed_elixir_capacity": 29500000
+    },
+    {
+      "serial": "emulator-5556",
+      "window": "LDPlayer-1",
+      "observed_gold_capacity": 29500000,
+      "observed_elixir_capacity": 29000000
+    }
+  ],
+  "storage_check_interval": 5
+}
