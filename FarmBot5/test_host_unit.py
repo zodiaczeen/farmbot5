@@ -276,12 +276,22 @@ class HostStep2Tests(unittest.TestCase):
         self.assertIn('content', self.ctrl._build_webhook_payload(discord_url, 'Title', 'Body'))
         self.assertIn('text', self.ctrl._build_webhook_payload('https://example.com/hook', 'Title', 'Body'))
 
-        # State event notification triggers send_webhook_alert
-        with patch.object(self.ctrl, 'send_webhook_alert') as mock_send:
-            self.ctrl._notify_state_event(self.s0, 'stopped_full_no_builder', {})
-            self.ctrl._notify_state_event(self.s0, 'standby_waiting_builder', {})
-            self.ctrl._notify_state_event(self.s0, 'wall_batch_upgraded', {'count': 4, 'resource': 'elixir', 'cost': 16000000})
-            self.assertEqual(mock_send.call_count, 3)
+        # State event notification triggers push_alert & populates /api/alerts even without webhook
+        auth_new = {'Cookie': 'fb_session=' + self.ctrl.token}
+        self.ctrl.set_webhook('')
+        self.ctrl._notify_state_event(self.s0, 'stopped_full_no_builder', {})
+        self.ctrl._notify_state_event(self.s0, 'standby_waiting_builder', {})
+        self.ctrl._notify_state_event(self.s0, 'wall_batch_upgraded', {'count': 4, 'resource': 'elixir', 'cost': 16000000})
+        st, body, _ = dispatch(self.ctrl, 'GET', '/api/alerts?since=0', headers=auth_new)
+        self.assertEqual(st, 200)
+        parsed = json.loads(body)
+        self.assertEqual(len(parsed['alerts']), 3)
+        latest = parsed['latest_id']
+        st, body, _ = dispatch(self.ctrl, 'POST', '/api/alerts/test', {}, headers=auth_new)
+        self.assertEqual(st, 200)
+        st, body, _ = dispatch(self.ctrl, 'GET', f'/api/alerts?since={latest}', headers=auth_new)
+        self.assertEqual(st, 200)
+        self.assertEqual(len(json.loads(body)['alerts']), 1)
 
         # LDPlayer auto-start launches ldconsole.exe when ADB device is offline and waits until online
         fake_adb = self.root / 'adb.exe'

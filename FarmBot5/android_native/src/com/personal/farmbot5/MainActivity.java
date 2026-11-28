@@ -7,6 +7,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -15,6 +16,7 @@ import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.text.InputType;
@@ -128,6 +130,7 @@ public class MainActivity extends Activity {
         setContentView(rootContainer);
 
         registerNetworkAutoReconnect();
+        requestNotificationPermissionIfNeeded();
 
         if (!handleIncomingIntent(getIntent())) {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -276,6 +279,7 @@ public class MainActivity extends Activity {
                     offlineOverlay.setVisibility(View.GONE);
                     statusLabel.setText("  •  Connected");
                     statusLabel.setTextColor(STATUS_GREEN);
+                    syncAlertServiceCookie(url);
                 }
             }
 
@@ -542,6 +546,35 @@ public class MainActivity extends Activity {
             }
         } catch (Exception e) {
             Toast.makeText(this, "Could not open Tailscale", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1002);
+            }
+        }
+    }
+
+    private void syncAlertServiceCookie(String url) {
+        try {
+            String target = (currentUrl != null && !currentUrl.isEmpty()) ? currentUrl : url;
+            if (target == null || target.isEmpty()) return;
+            String cookie = CookieManager.getInstance().getCookie(target);
+            if (cookie != null && cookie.contains("fb_session=")) {
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .edit()
+                    .putString(AlertService.KEY_COOKIE, cookie)
+                    .apply();
+                Intent svc = new Intent(this, AlertService.class);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    startForegroundService(svc);
+                } else {
+                    startService(svc);
+                }
+            }
+        } catch (Exception ignored) {
         }
     }
 

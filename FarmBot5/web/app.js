@@ -1785,6 +1785,11 @@ $('pythonForm').addEventListener('submit', async (e) => {
   const res = await post('/api/diagnostics/python', { python: $('pythonPath').value.trim() }, 'Worker Python updated');
   if (res) loadDiagnostics(false);
 });
+if ($('testApkAlertBtn')) {
+  $('testApkAlertBtn').addEventListener('click', async () => {
+    await post('/api/alerts/test', {}, 'Test notification queued for your Android APK!');
+  });
+}
 if ($('webhookForm')) {
   $('webhookForm').addEventListener('submit', async (e) => {
     e.preventDefault();

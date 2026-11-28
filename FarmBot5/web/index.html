@@ -376,13 +376,16 @@
           </div>
         </div>
         <div class="panel">
-          <h2>Phone alerts (Discord / Telegram / Webhook)</h2>
-          <p class="small-note">Receive instant push alerts on your phone when storages hit 100% full, standby mode activates, walls upgrade, or a worker pauses on an error.</p>
+          <h2>Phone notifications (Android APK)</h2>
+          <p class="small-note">The FarmBot 5 Android app receives instant native push notifications automatically (no Discord/Telegram needed) when storages hit 100% full, standby activates, walls upgrade, or a worker pauses on an error.</p>
+          <div class="actions" style="margin-bottom:12px;">
+            <button id="testApkAlertBtn" type="button">Send test notification to Android APK</button>
+          </div>
           <form id="webhookForm" class="stack">
-            <input id="webhookUrl" type="url" placeholder="https://discord.com/api/webhooks/... (leave blank to disable)">
+            <input id="webhookUrl" type="url" placeholder="Optional webhook URL (leave blank if using Android APK)">
             <div class="actions">
-              <button type="submit">Save webhook</button>
-              <button id="testWebhookBtn" class="secondary" type="button">Send test alert</button>
+              <button type="submit" class="secondary">Save optional webhook</button>
+              <button id="testWebhookBtn" class="secondary" type="button">Test webhook</button>
             </div>
           </form>
         </div>

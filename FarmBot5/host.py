@@ -390,6 +390,9 @@ class Controller:
         self.remote = bool(settings.get('remote_desktop', False))
         self.webhook_url = str(settings.get('webhook_url', '') or '').strip()
         self._webhook_last_sent = {}
+        self.alerts = collections.deque(maxlen=100)
+        self._alert_seq = 0
+        self._alert_last_sent = {}
         self._save_host_settings()
 
         self.screen_lock = threading.Lock()
@@ -1090,19 +1093,48 @@ class Controller:
         threading.Thread(target=_bg, daemon=True).start()
         return True
 
+    def push_alert(self, event_key, title, message, serial=None, force=False):
+        """Record an alert for native Android APK notifications (and optional webhook)."""
+        with self.lock:
+            now = time.monotonic()
+            k = (serial or '*', event_key)
+            if not force and now - self._alert_last_sent.get(k, 0.0) < 60.0:
+                return None
+            self._alert_last_sent[k] = now
+            self._alert_seq += 1
+            item = {
+                'id': self._alert_seq,
+                'time': round(time.time(), 2),
+                'event': event_key,
+                'serial': serial or '',
+                'title': title,
+                'message': message,
+            }
+            self.alerts.append(item)
+        if self.webhook_url:
+            self.send_webhook_alert(event_key, title, message, serial=serial, force=force)
+        return item
+
+    def get_alerts(self, since=0):
+        try:
+            since_id = int(since)
+        except (TypeError, ValueError):
+            since_id = 0
+        with self.lock:
+            items = [a for a in self.alerts if a['id'] > since_id]
+            return {'latest_id': self._alert_seq, 'alerts': items}
+
     def _notify_state_event(self, serial, state, event):
-        if not self.webhook_url:
-            return
         acct = self.names.get(serial) or serial
         if state == 'stopped_full_no_builder':
-            self.send_webhook_alert(
+            self.push_alert(
                 state,
                 f'FarmBot 5 · {acct} Storages Full',
                 f'{acct} ({serial}) stopped because Gold & Elixir storages are full with 0 free builders.',
                 serial=serial,
             )
         elif state == 'standby_waiting_builder':
-            self.send_webhook_alert(
+            self.push_alert(
                 state,
                 f'FarmBot 5 · {acct} Standby Mode',
                 f'{acct} ({serial}) storages are full with 0 builders. Waiting in overnight standby and checking every 20m.',
@@ -1110,7 +1142,7 @@ class Controller:
             )
         elif state == 'paused_error':
             err = str(event.get('error') or event.get('reason') or 'Unknown error')[:220]
-            self.send_webhook_alert(
+            self.push_alert(
                 state,
                 f'FarmBot 5 · {acct} Paused on Error',
                 f'{acct} ({serial}) paused: {err}',
@@ -1120,7 +1152,7 @@ class Controller:
             count = event.get('count', 1)
             res = event.get('resource', 'resource')
             cost = event.get('cost', 0)
-            self.send_webhook_alert(
+            self.push_alert(
                 state,
                 f'FarmBot 5 · {acct} Walls Upgraded',
                 f'{acct} ({serial}) upgraded {count} wall(s) using {res} (cost: {cost:,}).',
@@ -2143,6 +2175,10 @@ class Handler(BaseHTTPRequestHandler):
                 refresh = q.get('refresh', ['0'])[0] == '1'
                 self.send(200, c.diagnostics(refresh_probe=refresh))
                 return
+            if path == '/api/alerts':
+                since = q.get('since', ['0'])[0]
+                self.send(200, c.get_alerts(since=since))
+                return
             if path == '/api/webrtc/status':
                 self.send(200, c.webrtc_status())
                 return
@@ -2248,6 +2284,15 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(403, {'error': 'Desktop access can only be toggled locally on the PC'})
                     return
                 self.send(200, c.set_remote_desktop(bool(b.get('enabled'))))
+                return
+            if path == '/api/alerts/test':
+                item = c.push_alert(
+                    'test',
+                    'FarmBot 5 · Test Notification',
+                    'Native Android APK notifications are connected and working!',
+                    force=True,
+                )
+                self.send(200, {'ok': True, 'alert': item})
                 return
             if path == '/api/webhook':
                 self.send(200, c.set_webhook(b.get('url', '')))
