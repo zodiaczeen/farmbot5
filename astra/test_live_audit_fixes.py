@@ -534,6 +534,13 @@ class LiveAuditFixedTests(unittest.TestCase):
             level, count = selection(self.vision, im)
             self.assertEqual((level, count), (15, 1), rel)
 
+    def test_17_batch_plus1_green_control_verified_on_level15_failure(self):
+        from batch_wall import control
+        im = cv2.imread(str(ROOT / 'astra/captures/emulator-5556/20261129_015328_913977_failure.png'))
+        self.assertIsNotNone(im)
+        pt = control(im, 'plus1')
+        self.assertTrue(950 <= pt[0] <= 1030 and 795 <= pt[1] <= 865, f'Unexpected plus1 pt: {pt}')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

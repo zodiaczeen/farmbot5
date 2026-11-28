@@ -248,8 +248,25 @@ def control(image, name):
         if t.shape[0]>search.shape[0] or t.shape[1]>search.shape[1]:continue
         _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(search,t,cv2.TM_CCOEFF_NORMED))
         if best is None or score>best[0]:best=(score,x+x1+t.shape[1]//2,y+y1+t.shape[0]//2)
-    if not best or best[0]<.36: raise BatchTitleFailure('Batch control not verified: '+name)
-    return best[1:]
+    if best and best[0]>=.36:
+        return best[1:]
+    # Wall-artwork-independent fallback for enabled lime-green '+1' badge (works across all wall levels 1-19+).
+    if name=='plus1':
+        gref=cv2.imread(str(ROOT/'templates'/'batch_plus1_green.png'))
+        if gref is not None:
+            gmask=lambda a:cv2.inRange(cv2.cvtColor(a,cv2.COLOR_BGR2HSV),(30,120,140),(70,255,255))
+            s_gm=gmask(image[y1:y2,x1:x2])
+            if np.count_nonzero(s_gm)>=80:
+                gbest=None
+                for scale in np.arange(.88,1.25,.035):
+                    t_gm=gmask(cv2.resize(gref,None,fx=float(scale),fy=float(scale)))
+                    if t_gm.shape[0]>s_gm.shape[0] or t_gm.shape[1]>s_gm.shape[1] or not np.any(t_gm):continue
+                    _,score,_,(x,y)=cv2.minMaxLoc(cv2.matchTemplate(s_gm,t_gm,cv2.TM_CCOEFF_NORMED))
+                    if np.isfinite(score) and (gbest is None or score>gbest[0]):
+                        gbest=(float(score),x+x1+t_gm.shape[1]//2,y+y1+t_gm.shape[0]//2)
+                if gbest and gbest[0]>=.78:
+                    return gbest[1:]
+    raise BatchTitleFailure('Batch control not verified: '+name)
 
 def dialog(image):
     """Return (currency, total, confirm point); reject unrelated/premium dialogs.
