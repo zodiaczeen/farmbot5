@@ -25,6 +25,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+APK_VERSION_CODE = 530
+APK_VERSION_NAME = '5.3.0'
 
 
 def _fc():
@@ -2178,6 +2180,32 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/alerts':
                 since = q.get('since', ['0'])[0]
                 self.send(200, c.get_alerts(since=since))
+                return
+            if path == '/api/apk/version':
+                apk_path = HERE / 'FarmBot5.apk'
+                if not apk_path.is_file():
+                    apk_path = HERE / 'Output' / 'FarmBot5.apk'
+                avail = apk_path.is_file()
+                self.send(200, {
+                    'version_code': APK_VERSION_CODE,
+                    'version_name': APK_VERSION_NAME,
+                    'available': avail,
+                    'size': apk_path.stat().st_size if avail else 0,
+                })
+                return
+            if path == '/api/apk/download':
+                apk_path = HERE / 'FarmBot5.apk'
+                if not apk_path.is_file():
+                    apk_path = HERE / 'Output' / 'FarmBot5.apk'
+                if not apk_path.is_file():
+                    self.send(404, {'error': 'FarmBot5.apk not found on PC'})
+                    return
+                self.send(
+                    200,
+                    apk_path.read_bytes(),
+                    'application/vnd.android.package-archive',
+                    {'Content-Disposition': 'attachment; filename="FarmBot5.apk"'},
+                )
                 return
             if path == '/api/webrtc/status':
                 self.send(200, c.webrtc_status())

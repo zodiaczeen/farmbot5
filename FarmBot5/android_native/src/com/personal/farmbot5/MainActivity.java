@@ -11,6 +11,8 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.hardware.biometrics.BiometricManager;
+import android.hardware.biometrics.BiometricPrompt;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -18,10 +20,12 @@ import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.CancellationSignal;
 import android.os.Environment;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -48,6 +52,7 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
+    private static final int APP_VERSION_CODE = 530;
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
     private static final int PANEL_BG = Color.parseColor("#1A1526");
@@ -62,13 +67,19 @@ public class MainActivity extends Activity {
     private FrameLayout rootContainer;
     private LinearLayout mainColumn;
     private LinearLayout topBar;
+    private LinearLayout updateBanner;
+    private TextView updateBannerText;
+    private Button lockBtn;
     private TextView statusLabel;
     private WebView webView;
     private LinearLayout offlineOverlay;
+    private LinearLayout lockOverlay;
     private ScrollView setupView;
     private EditText urlInput;
     private TextView setupError;
     private FrameLayout fullscreenContainer;
+    private long lastBackPressMs = 0L;
+    private boolean updateChecked = false;
 
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
@@ -102,9 +113,11 @@ public class MainActivity extends Activity {
         });
 
         buildTopBar();
+        buildUpdateBanner();
         buildWebView();
         buildOfflineOverlay();
         buildSetupView();
+        buildLockOverlay();
 
         FrameLayout contentStack = new FrameLayout(this);
         contentStack.addView(webView, new FrameLayout.LayoutParams(
@@ -115,6 +128,8 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         mainColumn.addView(topBar, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        mainColumn.addView(updateBanner, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         mainColumn.addView(contentStack, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
@@ -127,10 +142,15 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rootContainer.addView(fullscreenContainer, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootContainer.addView(lockOverlay, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(rootContainer);
 
         registerNetworkAutoReconnect();
         requestNotificationPermissionIfNeeded();
+        if (getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false)) {
+            showBiometricGate();
+        }
 
         if (!handleIncomingIntent(getIntent())) {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -202,7 +222,7 @@ public class MainActivity extends Activity {
         topBar.setPadding(dp(12), dp(8), dp(12), dp(8));
 
         TextView brand = new TextView(this);
-        brand.setText("FarmBot 5.2");
+        brand.setText("FarmBot 5.3");
         brand.setTextColor(TEXT_WHITE);
         brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
@@ -215,8 +235,20 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         topBar.addView(statusLabel, stLp);
 
+        boolean bioOn = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
+        lockBtn = makeCompactButton(bioOn ? "Locked" : "Lock", PANEL_BG, bioOn ? PURPLE_LIGHT : PANEL_LINE);
+        lockBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            toggleBiometricLock();
+        });
+        LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lLp.setMarginEnd(dp(6));
+        topBar.addView(lockBtn, lLp);
+
         Button reloadBtn = makeCompactButton("Reload", PANEL_BG, PANEL_LINE);
         reloadBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             if (!currentUrl.isEmpty()) {
                 pageHadError = false;
                 offlineOverlay.setVisibility(View.GONE);
@@ -227,12 +259,68 @@ public class MainActivity extends Activity {
         });
         LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rLp.setMarginEnd(dp(8));
+        rLp.setMarginEnd(dp(6));
         topBar.addView(reloadBtn, rLp);
 
         Button serverBtn = makeCompactButton("PC URL", PURPLE_DEEP, 0);
-        serverBtn.setOnClickListener(v -> showSetup(null));
+        serverBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            showSetup(null);
+        });
         topBar.addView(serverBtn);
+    }
+
+    private void buildUpdateBanner() {
+        updateBanner = new LinearLayout(this);
+        updateBanner.setOrientation(LinearLayout.HORIZONTAL);
+        updateBanner.setGravity(Gravity.CENTER_VERTICAL);
+        updateBanner.setBackgroundColor(Color.parseColor("#2E1A54"));
+        updateBanner.setPadding(dp(12), dp(8), dp(12), dp(8));
+        updateBanner.setVisibility(View.GONE);
+
+        updateBannerText = new TextView(this);
+        updateBannerText.setText("New FarmBot 5 APK available");
+        updateBannerText.setTextColor(TEXT_WHITE);
+        updateBannerText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        updateBannerText.setTypeface(Typeface.DEFAULT_BOLD);
+        updateBanner.addView(updateBannerText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button installBtn = makeCompactButton("Update Now", PURPLE_DEEP, 0);
+        installBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            downloadApkUpdate();
+        });
+        updateBanner.addView(installBtn);
+    }
+
+    private void buildLockOverlay() {
+        lockOverlay = new LinearLayout(this);
+        lockOverlay.setOrientation(LinearLayout.VERTICAL);
+        lockOverlay.setGravity(Gravity.CENTER);
+        lockOverlay.setBackgroundColor(BG_DARK);
+        lockOverlay.setPadding(dp(28), dp(28), dp(28), dp(28));
+        lockOverlay.setVisibility(View.GONE);
+
+        TextView title = new TextView(this);
+        title.setText("FarmBot 5 Locked");
+        title.setTextColor(TEXT_WHITE);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        lockOverlay.addView(title);
+
+        TextView sub = new TextView(this);
+        sub.setText("Authenticate with Fingerprint or Face Unlock to control your PC.");
+        sub.setTextColor(TEXT_MUTED);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        sub.setGravity(Gravity.CENTER);
+        sub.setPadding(0, dp(10), 0, dp(22));
+        lockOverlay.addView(sub);
+
+        Button unlockBtn = makeCompactButton("Unlock FarmBot 5", PURPLE_DEEP, 0);
+        unlockBtn.setPadding(dp(22), dp(12), dp(22), dp(12));
+        unlockBtn.setOnClickListener(v -> showBiometricGate());
+        lockOverlay.addView(unlockBtn);
     }
 
     private Button makeCompactButton(String text, int bgColor, int strokeColor) {
@@ -573,8 +661,123 @@ public class MainActivity extends Activity {
                 } else {
                     startService(svc);
                 }
+                if (!updateChecked) {
+                    updateChecked = true;
+                    checkForApkUpdate();
+                }
             }
         } catch (Exception ignored) {
+        }
+    }
+
+    private void checkForApkUpdate() {
+        new Thread(() -> {
+            org.json.JSONObject info = FarmBotApi.fetchApkVersion(this);
+            if (info == null) return;
+            int remoteCode = info.optInt("version_code", 0);
+            boolean avail = info.optBoolean("available", false);
+            String remoteName = info.optString("version_name", "");
+            if (avail && remoteCode > APP_VERSION_CODE) {
+                runOnUiThread(() -> {
+                    updateBannerText.setText("FarmBot " + remoteName + " APK available");
+                    updateBanner.setVisibility(View.VISIBLE);
+                });
+            }
+        }).start();
+    }
+
+    private void downloadApkUpdate() {
+        try {
+            String base = FarmBotApi.getCleanBaseUrl(this);
+            String cookie = FarmBotApi.getCookie(this);
+            if (base.isEmpty()) return;
+            String dlUrl = base + "/api/apk/download";
+            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(dlUrl));
+            if (!cookie.isEmpty()) req.addRequestHeader("Cookie", cookie);
+            req.setTitle("FarmBot 5 Update");
+            req.setDescription("Downloading latest FarmBot 5 APK...");
+            req.setMimeType("application/vnd.android.package-archive");
+            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "FarmBot5-update.apk");
+            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+            if (dm != null) {
+                dm.enqueue(req);
+                updateBanner.setVisibility(View.GONE);
+                Toast.makeText(this, "Downloading update... tap notification when done to install.", Toast.LENGTH_LONG).show();
+            }
+        } catch (Exception e) {
+            Toast.makeText(this, "Update download failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void toggleBiometricLock() {
+        if (Build.VERSION.SDK_INT < 28) {
+            Toast.makeText(this, "Biometric lock requires Android 9+", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        boolean next = !prefs.getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
+        prefs.edit().putBoolean(FarmBotApi.KEY_BIOMETRIC, next).apply();
+        lockBtn.setText(next ? "Locked" : "Lock");
+        lockBtn.setBackground(roundedBox(PANEL_BG, next ? PURPLE_LIGHT : PANEL_LINE, 8));
+        Toast.makeText(this, next ? "Biometric lock enabled" : "Biometric lock disabled", Toast.LENGTH_SHORT).show();
+    }
+
+    private void showBiometricGate() {
+        if (Build.VERSION.SDK_INT < 28) return;
+        lockOverlay.setVisibility(View.VISIBLE);
+        try {
+            BiometricPrompt.Builder b = new BiometricPrompt.Builder(this)
+                .setTitle("Unlock FarmBot 5")
+                .setSubtitle("Verify your identity to access your PC");
+            if (Build.VERSION.SDK_INT >= 30) {
+                b.setAllowedAuthenticators(
+                    BiometricManager.Authenticators.BIOMETRIC_STRONG
+                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                );
+            } else {
+                b.setNegativeButton("Cancel", getMainExecutor(), (d, w) -> {});
+            }
+            b.build().authenticate(
+                new CancellationSignal(),
+                getMainExecutor(),
+                new BiometricPrompt.AuthenticationCallback() {
+                    @Override
+                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                        runOnUiThread(() -> lockOverlay.setVisibility(View.GONE));
+                    }
+
+                    @Override
+                    public void onAuthenticationError(int errorCode, CharSequence errString) {
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this, errString, Toast.LENGTH_SHORT).show());
+                    }
+                }
+            );
+        } catch (Exception e) {
+            lockOverlay.setVisibility(View.GONE);
+        }
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (customView != null) {
+            exitCustomFullscreen();
+            return;
+        }
+        if (setupView.getVisibility() == View.VISIBLE && !currentUrl.isEmpty()) {
+            setupView.setVisibility(View.GONE);
+            return;
+        }
+        if (webView.canGoBack()) {
+            webView.goBack();
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastBackPressMs < 2000L) {
+            super.onBackPressed();
+        } else {
+            lastBackPressMs = now;
+            Toast.makeText(this, "Press back again to exit", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -687,22 +890,5 @@ public class MainActivity extends Activity {
             }
         }
         super.onDestroy();
-    }
-
-    @Override
-    public void onBackPressed() {
-        if (customView != null) {
-            exitCustomFullscreen();
-            return;
-        }
-        if (setupView.getVisibility() == View.VISIBLE && !currentUrl.isEmpty()) {
-            setupView.setVisibility(View.GONE);
-            return;
-        }
-        if (webView.canGoBack()) {
-            webView.goBack();
-            return;
-        }
-        super.onBackPressed();
     }
 }
