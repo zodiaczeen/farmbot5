@@ -792,7 +792,8 @@ class Bot:
                 image = self.snapshot()
                 if (gold, elixir) != self.read_loot(image):
                     raise GuardFailure('Loot changed between frames')
-                accepted = accept_loot(gold, elixir, resource, self.config['minimum_combined_loot'])
+                base_accepted = accept_loot(gold, elixir, resource, self.config['minimum_combined_loot'])
+                accepted = base_accepted
                 dark = None
                 if not accepted and min_de:
                     dark = self.read_dark_elixir(image)
@@ -810,6 +811,7 @@ class Bot:
                 accepted = False
             if accepted:
                 self.last_loot = (gold, elixir)
+                self.last_raid_dark_target = bool(not base_accepted)
                 return True
             if attempt + 1 < self.config['max_searches']:
                 self.tap_match(self.scout(self.snapshot()), 'skip opponent', 4)

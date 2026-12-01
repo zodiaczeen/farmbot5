@@ -41,13 +41,24 @@ def history(path,limit=1000):
 class Ledger:
     def __init__(self,path):
         self.path=Path(path);self.session=uuid.uuid4().hex
-    def apply(self,key,delta):
+    def clear_receipt(self):
+        db=db_path(self.path)
+        if not db.exists():return
+        with closing(sqlite3.connect(str(db),timeout=5)) as con, con:
+            con.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            con.execute("DELETE FROM meta WHERE key='last_result_receipt'")
+    def apply(self,key,delta,receipt=None):
         if any(k not in FIELDS or type(v) is not int or v<0 for k,v in delta.items()):raise ValueError('Invalid statistics event')
         self.path.parent.mkdir(parents=True,exist_ok=True)
         with closing(sqlite3.connect(str(db_path(self.path)),timeout=5)) as con, con:
             con.execute('CREATE TABLE IF NOT EXISTS totals (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL)')
             con.execute('CREATE TABLE IF NOT EXISTS events (key TEXT PRIMARY KEY, stamp REAL NOT NULL, data TEXT NOT NULL)')
+            con.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
             con.execute('BEGIN IMMEDIATE')
+            if receipt is not None:
+                prev=con.execute("SELECT value FROM meta WHERE key='last_result_receipt'").fetchone()
+                if prev and prev[0]==receipt:
+                    return False
             if not con.execute('SELECT 1 FROM totals WHERE id=1').fetchone():
                 con.execute('INSERT INTO totals VALUES (1,?)',(json.dumps(json_totals(self.path)),))
             event=self.session+':'+repr(key)
@@ -56,6 +67,8 @@ class Ledger:
             for k,v in delta.items():totals[k]+=v
             for r in RESOURCES:totals['tracked_'+r]+=delta.get('loot_'+r,0)+delta.get('bonus_'+r,0)
             con.execute('UPDATE totals SET data=? WHERE id=1',(json.dumps(totals),))
+            if receipt is not None:
+                con.execute("INSERT OR REPLACE INTO meta VALUES ('last_result_receipt',?)",(receipt,))
         return True
 
 def result_delta(loot,bonus):

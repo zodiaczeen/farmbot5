@@ -288,6 +288,10 @@ function ensureOverviewCard(a) {
       <div class="preview-empty" data-field="previewEmpty">No worker frame yet</div>
     </div>
     <small data-field="previewAge">Waiting for worker</small>
+    <details class="timeline-box">
+      <summary data-field="timelineSummary">Decision timeline</summary>
+      <div class="timeline-list" data-field="timelineList"></div>
+    </details>
     <div data-field="metrics"></div>
     <div class="actions">
       <button data-act="start" data-serial="${esc(a.serial)}">Start</button>
@@ -407,20 +411,26 @@ function renderOverview() {
       : (a.eta_full_minutes === 0 ? ' · Full' : ` · Full ~${a.eta_full_minutes}m`);
     q('builders').textContent = (storage.free_builders != null ? num(storage.free_builders) : '—') + etaStr;
 
-    // Smooth live Overview preview handled by overviewLiveLoop() below (5ms Win32 PrintWindow!)
-    if (!q('previewImg').dataset.liveBound) {
-      q('previewImg').dataset.liveBound = '1';
-      q('previewEmpty').hidden = true;
-      q('previewImg').hidden = false;
-      q('previewImg').src = `/api/preview?serial=${encodeURIComponent(a.serial)}&live=1&quality=720&t=${Date.now()}`;
-    }
+    // Smooth live Overview preview handled by overviewLiveLoop() below (never shows broken image icon!)
     q('previewAge').textContent = a.running ? 'LIVE · real-time Win32/ADB feed' : 'LIVE · idle real-time feed';
+
+    const tl = Array.isArray(a.timeline) ? a.timeline : [];
+    const tlSum = q('timelineSummary');
+    const tlList = q('timelineList');
+    if (tlSum && tlList) {
+      tlSum.textContent = tl.length
+        ? `Decision timeline · ${tl[tl.length - 1].detail}`
+        : 'Decision timeline (no events yet)';
+      tlList.innerHTML = tl.length
+        ? tl.slice().reverse().map((ev) => `<div class="timeline-row"><span class="timeline-time">${esc(ev.time)}</span><span>${esc(ev.detail)}</span></div>`).join('')
+        : '<span class="small-note">Waiting for first decision...</span>';
+    }
 
     q('metrics').innerHTML = renderMetricGrid(overviewMetricPairs(a.current));
   }
 }
 
-// Smooth live ~3-4 FPS Overview card refresh (zero flicker, non-overlapping requests, 5ms Win32 capture!)
+// Smooth live ~3 FPS Overview card refresh (zero flicker, automatic preview.jpg fallback, never broken img icon!)
 const overviewInFlight = new Set();
 setInterval(() => {
   if (page !== 'overview' || document.visibilityState !== 'visible' || !data || !data.accounts) return;
@@ -432,20 +442,38 @@ setInterval(() => {
     const emptyEl = card.querySelector('[data-field="previewEmpty"]');
     if (!imgEl) continue;
     overviewInFlight.add(a.serial);
-    const url = `/api/preview?serial=${encodeURIComponent(a.serial)}&live=1&quality=720&t=${Date.now()}`;
+    const liveUrl = `/api/preview?serial=${encodeURIComponent(a.serial)}&live=1&quality=720&t=${Date.now()}`;
     const loader = new Image();
     loader.onload = () => {
-      imgEl.src = url;
-      imgEl.hidden = false;
-      if (emptyEl) emptyEl.hidden = true;
+      if (loader.naturalWidth > 0) {
+        imgEl.src = liveUrl;
+        imgEl.hidden = false;
+        if (emptyEl) emptyEl.hidden = true;
+      }
       overviewInFlight.delete(a.serial);
     };
     loader.onerror = () => {
-      overviewInFlight.delete(a.serial);
+      // Seamless fallback to worker's latest saved preview.jpg if Win32/ADB live capture fails
+      if (imgEl.hidden && a.preview_mtime != null) {
+        const fbUrl = `/api/preview?serial=${encodeURIComponent(a.serial)}&m=${encodeURIComponent(a.preview_mtime)}`;
+        const fb = new Image();
+        fb.onload = () => {
+          if (fb.naturalWidth > 0) {
+            imgEl.src = fbUrl;
+            imgEl.hidden = false;
+            if (emptyEl) emptyEl.hidden = true;
+          }
+          overviewInFlight.delete(a.serial);
+        };
+        fb.onerror = () => overviewInFlight.delete(a.serial);
+        fb.src = fbUrl;
+      } else {
+        overviewInFlight.delete(a.serial);
+      }
     };
-    loader.src = url;
+    loader.src = liveUrl;
   }
-}, 320);
+}, 350);
 
 // All 4 Screens Live Quad View & Hardware 60 FPS WebRTC + H.264 WebCodecs Fallback
 const SUPPORTS_WEBCODECS =
@@ -921,10 +949,10 @@ const SETTINGS_GROUPS = [
   {
     title: 'Dark Elixir, Quiet Hours & Human Breaks',
     fields: [
-      ['minimum_dark_elixir', 'Min Dark Elixir override (optional)', 'number', '100'],
+      ['minimum_dark_elixir', 'Min Dark Elixir override (optional)', 'number', '1'],
       ['quiet_start', 'Quiet hours start (HH:MM, optional)', 'text', null],
       ['quiet_end', 'Quiet hours end (HH:MM, optional)', 'text', null],
-      ['break_every_minutes', 'Take break every N min (0 = off)', 'number', '5'],
+      ['break_every_minutes', 'Take break every N min (0 = off)', 'number', '1'],
       ['break_duration_minutes', 'Break duration (minutes)', 'number', '1'],
     ],
   },
@@ -1954,11 +1982,11 @@ async function loadHighlights() {
       const res = await api(`/api/highlights?serial=${encodeURIComponent(a.serial)}`);
       for (const h of (res.highlights || [])) {
         const imgUrl = `/api/highlight-image?serial=${encodeURIComponent(a.serial)}&file=${encodeURIComponent(h.file)}`;
-        cards.push(`<a href="${imgUrl}" target="_blank" style="display:block;width:240px;background:#161024;border:1px solid #342849;border-radius:10px;overflow:hidden;text-decoration:none;color:#f7f3ff;">
-          <img src="${imgUrl}" style="width:100%;height:135px;object-fit:cover;display:block;" loading="lazy">
-          <div style="padding:8px;font-size:12px;">
+        cards.push(`<a class="highlight-card" href="${imgUrl}" target="_blank">
+          <img src="${imgUrl}" loading="lazy" alt="Best raid">
+          <div class="highlight-meta">
             <b>${esc(a.name)}</b> · ${compact(h.total)} total<br>
-            <span style="color:#f5c542;">${compact(h.gold)} G</span> · <span style="color:#e07be0;">${compact(h.elixir)} E</span> · ${compact(h.dark_elixir)} DE
+            <span class="gold">${compact(h.gold)} G</span> · <span class="elixir">${compact(h.elixir)} E</span> · ${compact(h.dark_elixir)} DE
           </div>
         </a>`);
       }
@@ -2688,6 +2716,7 @@ function switchPage(nextPage) {
   if (page === 'analytics') {
     renderAnalytics();
     refreshChart(true);
+    loadHighlights();
   }
   if (page === 'desktop') {
     fetchScreensList().then(() => {

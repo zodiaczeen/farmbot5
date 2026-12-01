@@ -386,6 +386,12 @@ class ProfileBot(engine.Bot):
         return (controls / 'last_result_receipt.json') if controls is not None else None
 
     def _clear_result_receipt(self):
+        try:
+            ledger = getattr(self, 'ledger', None)
+            if ledger is not None and hasattr(ledger, 'clear_receipt'):
+                ledger.clear_receipt()
+        except Exception:
+            pass
         p = self._receipt_path()
         if p is not None:
             try:
@@ -443,10 +449,12 @@ class ProfileBot(engine.Bot):
         if self.combat_start is None or self.combat_end is None:return None
         return max(1,round(self.combat_end-self.combat_start))
 
-    def record_stats(self,key,delta):
+    def record_stats(self,key,delta,receipt=None):
         try:
-            if self.ledger.apply(key,delta):self.log.info('STATISTICS %s',delta)
-            return True
+            if self.ledger.apply(key,delta,receipt=receipt):
+                self.log.info('STATISTICS %s',delta)
+                return True
+            return False
         except Exception as exc:
             self.log.warning('Statistics not saved: %s',exc)
             return False
@@ -466,7 +474,15 @@ class ProfileBot(engine.Bot):
         elif bonus is None:self.log.warning('League bonus not verified; excluded from totals: %s',reason)
         delta=result_delta(loot,bonus)
         delta.update(combat_delta(loot,bonus,self.combat_duration()))
-        self.stats_result_seen=self.record_stats(('battle',self.stats_battle),delta)
+        import json as _json
+        receipt_key = _json.dumps({'loot': list(loot), 'bonus': list(bonus) if bonus is not None else None}, sort_keys=True) if loot is not None else None
+        applied = self.record_stats(('battle',self.stats_battle),delta,receipt=receipt_key)
+        if receipt_key is not None and not applied:
+            # Deduplicated atomically inside SQLite transaction (e.g. crash right after prior commit).
+            self.log.info('Result deduplicated atomically by SQLite receipt; skipping duplicate write')
+            self.stats_result_seen=True
+            return
+        self.stats_result_seen=applied
         if self.stats_result_seen and loot is not None:
             self._save_result_receipt(loot,bonus)
             self._record_highlight(evidence,loot,bonus)
@@ -511,30 +527,42 @@ class ProfileBot(engine.Bot):
             self.log.debug('Best-raid highlight skipped: %s',exc)
 
     def maybe_collect_resources(self):
-        """Optionally tap verified bright resource collector bubbles on home every 30m."""
+        """Optionally tap verified collector bubbles (colored icon inside white/cream pill) on home every 30m."""
         if not self.profile.get('auto_collect'): return
         now=time.monotonic()
         if now-getattr(self,'_last_collect_at',-float('inf'))<1800: return
         try:
             import cv2, numpy as np
-            frame=self.snapshot()
-            if not self.vision.home(frame): return
-            roi=frame[190:720,340:1580]
-            hsv=cv2.cvtColor(roi,cv2.COLOR_BGR2HSV)
-            # Bright yellow (gold) or vivid magenta (elixir) collector bubble icons
-            gold_m=cv2.inRange(hsv,(20,175,200),(34,255,255))
-            elix_m=cv2.inRange(hsv,(142,140,185),(168,255,255))
-            mask=cv2.bitwise_or(gold_m,elix_m)
-            _,_,stats,centroids=cv2.connectedComponentsWithStats(mask)
             taps=0
-            for i in range(1,len(stats)):
-                x,y,w,h,area=stats[i]
-                if not (18<=w<=54 and 18<=h<=54 and 0.7<=w/max(1,h)<=1.4 and area>=200): continue
-                cx,cy=int(centroids[i][0])+340,int(centroids[i][1])+190
-                self.device.tap(cx,cy,'collect home resource bubble',0.35)
+            tapped=[]
+            for _ in range(6):
+                frame=self.snapshot()
+                if not self.vision.home(frame): break
+                roi=frame[190:700,360:1560]
+                hsv=cv2.cvtColor(roi,cv2.COLOR_BGR2HSV)
+                gold_m=cv2.inRange(hsv,(20,175,200),(34,255,255))
+                elix_m=cv2.inRange(hsv,(142,140,185),(168,255,255))
+                mask=cv2.bitwise_or(gold_m,elix_m)
+                _,_,stats,centroids=cv2.connectedComponentsWithStats(mask)
+                chosen=None
+                for i in range(1,len(stats)):
+                    x,y,w,h,area=stats[i]
+                    if not (16<=w<=48 and 16<=h<=48 and 0.7<=w/max(1,h)<=1.4 and area>=160): continue
+                    # Require Clash's white/cream circular bubble ring around the colored resource icon.
+                    # Rejects plain solid yellow/magenta circles, buildings, or scenery!
+                    rx1,ry1=max(0,x-14),max(0,y-14)
+                    rx2,ry2=min(hsv.shape[1],x+w+14),min(hsv.shape[0],y+h+14)
+                    ring=hsv[ry1:ry2,rx1:rx2]
+                    white_pill=float(np.mean((ring[:,:,1]<=50)&(ring[:,:,2]>=205)))
+                    if not (0.20<=white_pill<=0.78): continue
+                    cx,cy=int(centroids[i][0])+360,int(centroids[i][1])+190
+                    if any((cx-px)**2+(cy-py)**2<55**2 for px,py in tapped): continue
+                    chosen=(cx,cy)
+                    break
+                if chosen is None: break
+                tapped.append(chosen)
+                self.device.tap(chosen[0],chosen[1],'collect home resource bubble',0.45)
                 taps+=1
-                if taps>=6: break
-                if not self.vision.home(self.snapshot()): break
             self._last_collect_at=now
             if taps: self.log.info('Auto-collected %d resource bubble(s)',taps)
         except Exception as exc:
@@ -791,6 +819,7 @@ class ProfileBot(engine.Bot):
         if self.cast_spells(): return
         self.status('battle_wait',seconds=self.config['battle_seconds'])
         early_end=bool(self.profile.get('early_end_battle',False))
+        want_de=bool(self.profile.get('minimum_dark_elixir')) or bool(getattr(self,'last_raid_dark_target',False))
         last_rem=None
         last_rem_at=time.monotonic()
         while time.monotonic()<deadline:
@@ -798,18 +827,21 @@ class ProfileBot(engine.Bot):
             if self.result(frame): return
             if early_end and self.combat_start is not None and (time.monotonic()-self.combat_start)>=12.0:
                 rem=self.read_battle_remaining_loot(frame)
+                rem_de=self.read_dark_elixir(frame) if want_de else None
                 if rem is not None:
-                    if rem[0]+rem[1]<=80000:
-                        self.log.info('Smart early-end battle: remaining loot low (%s)',rem)
-                        self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],reason='Remaining loot below 80k')
+                    de_still_high = want_de and (rem_de is None or rem_de > 800)
+                    if rem[0]+rem[1]<=80000 and not de_still_high:
+                        self.log.info('Smart early-end battle: remaining loot low (%s, de=%s)',rem,rem_de)
+                        self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],remaining_dark=rem_de,reason='Remaining loot below threshold')
                         return
-                    if rem==last_rem:
+                    sig=(rem[0],rem[1],rem_de)
+                    if sig==last_rem:
                         if time.monotonic()-last_rem_at>=9.0:
-                            self.log.info('Smart early-end battle: loot stalled for 9s at %s',rem)
-                            self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],reason='Loot unchanged for 9s')
+                            self.log.info('Smart early-end battle: loot stalled for 9s at %s',sig)
+                            self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],remaining_dark=rem_de,reason='Loot unchanged for 9s')
                             return
                     else:
-                        last_rem=rem
+                        last_rem=sig
                         last_rem_at=time.monotonic()
             self._interruptible_sleep(min(2.5 if early_end else 3,max(0,deadline-time.monotonic())))
 

@@ -46,6 +46,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -54,8 +55,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 542;
-    private static final String APP_VERSION_NAME = "5.4.2";
+    private static final int APP_VERSION_CODE = 543;
+    private static final String APP_VERSION_NAME = "5.4.3";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
     private static final int PANEL_BG = Color.parseColor("#1A1526");
@@ -83,6 +84,8 @@ public class MainActivity extends Activity {
     private FrameLayout fullscreenContainer;
     private long lastBackPressMs = 0L;
     private boolean updateChecked = false;
+    private boolean wasBackgrounded = false;
+    private boolean biometricPromptShowing = false;
     private long pendingUpdateDownloadId = -1L;
     private BroadcastReceiver downloadCompleteReceiver;
 
@@ -240,28 +243,6 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         topBar.addView(statusLabel, stLp);
 
-        Button updateBtn = makeCompactButton("Update", PANEL_BG, PANEL_LINE);
-        updateBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            Toast.makeText(this, "Checking for APK updates...", Toast.LENGTH_SHORT).show();
-            checkForApkUpdate(true);
-        });
-        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        uLp.setMarginEnd(dp(5));
-        topBar.addView(updateBtn, uLp);
-
-        boolean bioOn = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
-        lockBtn = makeCompactButton(bioOn ? "Locked" : "Lock", PANEL_BG, bioOn ? PURPLE_LIGHT : PANEL_LINE);
-        lockBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            toggleBiometricLock();
-        });
-        LinearLayout.LayoutParams lLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lLp.setMarginEnd(dp(6));
-        topBar.addView(lockBtn, lLp);
-
         Button reloadBtn = makeCompactButton("Reload", PANEL_BG, PANEL_LINE);
         reloadBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -278,12 +259,33 @@ public class MainActivity extends Activity {
         rLp.setMarginEnd(dp(6));
         topBar.addView(reloadBtn, rLp);
 
-        Button serverBtn = makeCompactButton("PC URL", PURPLE_DEEP, 0);
-        serverBtn.setOnClickListener(v -> {
+        // Clean native overflow menu so topBar NEVER crowds on Pixel 7a!
+        Button menuBtn = makeCompactButton("Menu", PURPLE_DEEP, 0);
+        menuBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            showSetup(null);
+            PopupMenu pm = new PopupMenu(this, v);
+            boolean bioNow = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
+            pm.getMenu().add(0, 1, 0, "Check for APK Update (v" + APP_VERSION_NAME + ")");
+            pm.getMenu().add(0, 2, 1, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
+            pm.getMenu().add(0, 3, 2, "Change PC URL");
+            pm.getMenu().add(0, 4, 3, "Open Tailscale VPN");
+            pm.setOnMenuItemClickListener(item -> {
+                int id = item.getItemId();
+                if (id == 1) {
+                    Toast.makeText(this, "Checking for APK updates...", Toast.LENGTH_SHORT).show();
+                    checkForApkUpdate(true);
+                } else if (id == 2) {
+                    toggleBiometricLock();
+                } else if (id == 3) {
+                    showSetup(null);
+                } else if (id == 4) {
+                    openTailscaleApp();
+                }
+                return true;
+            });
+            pm.show();
         });
-        topBar.addView(serverBtn);
+        topBar.addView(menuBtn);
     }
 
     private void buildUpdateBanner() {
@@ -786,13 +788,12 @@ public class MainActivity extends Activity {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         boolean next = !prefs.getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
         prefs.edit().putBoolean(FarmBotApi.KEY_BIOMETRIC, next).apply();
-        lockBtn.setText(next ? "Locked" : "Lock");
-        lockBtn.setBackground(roundedBox(PANEL_BG, next ? PURPLE_LIGHT : PANEL_LINE, 8));
         Toast.makeText(this, next ? "Biometric lock enabled" : "Biometric lock disabled", Toast.LENGTH_SHORT).show();
     }
 
     private void showBiometricGate() {
-        if (Build.VERSION.SDK_INT < 28) return;
+        if (Build.VERSION.SDK_INT < 28 || biometricPromptShowing) return;
+        biometricPromptShowing = true;
         lockOverlay.setVisibility(View.VISIBLE);
         try {
             BiometricPrompt.Builder b = new BiometricPrompt.Builder(this)
@@ -804,7 +805,9 @@ public class MainActivity extends Activity {
                         | BiometricManager.Authenticators.DEVICE_CREDENTIAL
                 );
             } else {
-                b.setNegativeButton("Cancel", getMainExecutor(), (d, w) -> {});
+                b.setNegativeButton("Cancel", getMainExecutor(), (d, w) -> {
+                    biometricPromptShowing = false;
+                });
             }
             b.build().authenticate(
                 new CancellationSignal(),
@@ -812,16 +815,24 @@ public class MainActivity extends Activity {
                 new BiometricPrompt.AuthenticationCallback() {
                     @Override
                     public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
-                        runOnUiThread(() -> lockOverlay.setVisibility(View.GONE));
+                        runOnUiThread(() -> {
+                            biometricPromptShowing = false;
+                            wasBackgrounded = false;
+                            lockOverlay.setVisibility(View.GONE);
+                        });
                     }
 
                     @Override
                     public void onAuthenticationError(int errorCode, CharSequence errString) {
-                        runOnUiThread(() -> Toast.makeText(MainActivity.this, errString, Toast.LENGTH_SHORT).show());
+                        runOnUiThread(() -> {
+                            biometricPromptShowing = false;
+                            Toast.makeText(MainActivity.this, errString, Toast.LENGTH_SHORT).show();
+                        });
                     }
                 }
             );
         } catch (Exception e) {
+            biometricPromptShowing = false;
             lockOverlay.setVisibility(View.GONE);
         }
     }
@@ -940,6 +951,22 @@ public class MainActivity extends Activity {
             }
             filePathCallback.onReceiveValue(results);
             filePathCallback = null;
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (wasBackgrounded && getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false)) {
+            showBiometricGate();
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        if (!isChangingConfigurations()) {
+            wasBackgrounded = true;
         }
     }
 

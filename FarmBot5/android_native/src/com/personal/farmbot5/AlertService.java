@@ -26,6 +26,7 @@ public class AlertService extends Service {
     public static final String KEY_URL = FarmBotApi.KEY_URL;
     public static final String KEY_COOKIE = FarmBotApi.KEY_COOKIE;
     public static final String KEY_LAST_ALERT_ID = FarmBotApi.KEY_LAST_ALERT_ID;
+    public static final String KEY_ALERT_EPOCH = "alert_epoch";
 
     public static final String ACTION_PAUSE_ALL = "com.personal.farmbot5.SVC_PAUSE_ALL";
     public static final String ACTION_RESUME_ALL = "com.personal.farmbot5.SVC_RESUME_ALL";
@@ -222,7 +223,11 @@ public class AlertService extends Service {
         }
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         int lastId = prefs.getInt(KEY_LAST_ALERT_ID, 0);
-        URL url = new URL(cleanBase + "/api/alerts?since=" + lastId);
+        String savedEpoch = prefs.getString(KEY_ALERT_EPOCH, "");
+        String epParam = savedEpoch != null && !savedEpoch.isEmpty()
+            ? "&epoch=" + java.net.URLEncoder.encode(savedEpoch, "UTF-8")
+            : "";
+        URL url = new URL(cleanBase + "/api/alerts?since=" + lastId + epParam);
         HttpURLConnection conn = (HttpURLConnection) url.openConnection();
         conn.setConnectTimeout(7000);
         conn.setReadTimeout(7000);
@@ -240,13 +245,16 @@ public class AlertService extends Service {
                 while ((line = br.readLine()) != null) sb.append(line);
             }
             JSONObject root = new JSONObject(sb.toString());
+            String remoteEpoch = root.optString("epoch", "");
             int latestId = root.optInt("latest_id", lastId);
-            if (latestId < lastId) {
-                prefs.edit().putInt(KEY_LAST_ALERT_ID, latestId).apply();
+            boolean epochChanged = !remoteEpoch.isEmpty() && !remoteEpoch.equals(savedEpoch);
+            if (!epochChanged && latestId < lastId) {
+                // Host restarted without epoch change; reset cursor to 0 and fetch immediately so alert #1 is never skipped!
+                prefs.edit().putInt(KEY_LAST_ALERT_ID, 0).apply();
                 return;
             }
             JSONArray alerts = root.optJSONArray("alerts");
-            int maxSeen = lastId;
+            int maxSeen = epochChanged ? 0 : lastId;
             if (alerts != null) {
                 for (int i = 0; i < alerts.length(); i++) {
                     JSONObject item = alerts.optJSONObject(i);
@@ -260,9 +268,10 @@ public class AlertService extends Service {
                     postAlertNotification(id, title, msg, serial, capture);
                 }
             }
-            if (maxSeen > lastId) {
-                prefs.edit().putInt(KEY_LAST_ALERT_ID, maxSeen).apply();
-            }
+            SharedPreferences.Editor ed = prefs.edit();
+            if (!remoteEpoch.isEmpty()) ed.putString(KEY_ALERT_EPOCH, remoteEpoch);
+            if (epochChanged || maxSeen > lastId) ed.putInt(KEY_LAST_ALERT_ID, maxSeen);
+            ed.apply();
         } finally {
             conn.disconnect();
         }

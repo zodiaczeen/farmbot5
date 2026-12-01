@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 542
-APK_VERSION_NAME = '5.4.2'
+APK_VERSION_CODE = 543
+APK_VERSION_NAME = '5.4.3'
 
 
 def _fc():
@@ -376,6 +376,7 @@ class Controller:
         self.procs = {}
         self.run_meta = {}
         self.logs = {s: collections.deque(maxlen=1500) for s in self.serials}
+        self.timelines = {s: collections.deque(maxlen=40) for s in self.serials}
         self.states = {s: {'state': 'idle', 'storage': {}} for s in self.serials}
         self.recovery_ledgers = {s: self.Ledger(self.stats_path(self.root, s)) for s in self.serials}
 
@@ -395,6 +396,7 @@ class Controller:
         self.watchdog_enabled = bool(settings.get('watchdog_enabled', False))
         self._webhook_last_sent = {}
         self.alerts = collections.deque(maxlen=100)
+        self.alert_epoch = secrets.token_hex(6)
         self._alert_seq = 0
         self._alert_last_sent = {}
         self._watchdog_misses = {}
@@ -520,6 +522,7 @@ class Controller:
                                 st['reason'] = event['reason']
                             elif new_state in HEALTHY_STATES:
                                 st.pop('reason', None)
+                            self._record_timeline_event(s, new_state, event)
                             self._notify_state_event(s, new_state, event)
         finally:
             try:
@@ -642,7 +645,8 @@ class Controller:
                 self.validate(self.profile(serial))
 
             try:
-                targets = stopped + running if action == 'resume' else stopped
+                # Resume All must ONLY resume already-running (paused) workers; never start stopped accounts!
+                targets = running if action == 'resume' else stopped
                 for serial in targets:
                     previous = self.procs.get(serial)
                     restore_pause = (serial in running and (self.ctl(serial) / 'pause').exists())
@@ -809,6 +813,7 @@ class Controller:
                     'pending_note': pending_note,
                     'has_capture': s in self.captures,
                     'eta_full_minutes': self._estimate_eta_full_minutes(self.states[s].get('storage'), stats),
+                    'timeline': list(self.timelines[s])[-10:],
                 })
             period_info = None
             if archive:
@@ -1127,14 +1132,54 @@ class Controller:
             self.send_webhook_alert(event_key, title, message, serial=serial, force=force)
         return item
 
-    def get_alerts(self, since=0):
+    def get_alerts(self, since=0, epoch=''):
         try:
             since_id = int(since)
         except (TypeError, ValueError):
             since_id = 0
         with self.lock:
+            # If the host restarted (epoch changed), deliver all alerts from the new epoch instead of skipping!
+            if epoch and str(epoch) != self.alert_epoch:
+                since_id = 0
             items = [a for a in self.alerts if a['id'] > since_id]
-            return {'latest_id': self._alert_seq, 'alerts': items}
+            return {'epoch': self.alert_epoch, 'latest_id': self._alert_seq, 'alerts': items}
+
+    def _record_timeline_event(self, serial, state, event):
+        ts = datetime.datetime.now().strftime('%H:%M:%S')
+        detail = ''
+        if state == 'scouting':
+            g = int(event.get('gold') or 0)
+            e = int(event.get('elixir') or 0)
+            de = event.get('dark_elixir')
+            verdict = 'Accepted' if event.get('accepted') else 'Skipped'
+            de_s = f' · {de:,} DE' if de is not None else ''
+            detail = f'{verdict} base #{event.get("attempt", "?")} ({g // 1000}K G + {e // 1000}K E{de_s})'
+        elif state == 'home' and isinstance(event.get('decision'), dict):
+            act = event['decision'].get('action', '')
+            res = event['decision'].get('resource')
+            detail = f'Storage verified -> {act}' + (f' ({res})' if res else '')
+        elif state in ('wall_upgraded', 'wall_batch_upgraded'):
+            cnt = event.get('count', 1)
+            res = event.get('resource', '')
+            cost = int(event.get('cost') or 0)
+            detail = f'Upgraded {cnt} wall(s) using {res} ({cost // 1000000:.1f}M)'
+        elif state == 'early_end_battle':
+            detail = str(event.get('reason') or 'Ended raid early')
+        elif event.get('error'):
+            detail = str(event['error'])[:120]
+        elif event.get('reason'):
+            detail = str(event['reason'])[:120]
+        else:
+            # Keep timeline focused on meaningful decisions & state transitions (skip noisy mid-step ticks)
+            if state not in (
+                'paused_by_user', 'paused_human', 'resuming_after_human', 'waiting_internet',
+                'waiting_attack_cooldown', 'standby_waiting_builder', 'quiet_hours_wait',
+                'human_break_wait', 'stopped_full_no_builder', 'search_exhausted',
+                'wall_resources_exhausted', 'game_reconnecting',
+            ):
+                return
+            detail = state.replace('_', ' ')
+        self.timelines[serial].append({'time': ts, 'state': state, 'detail': detail})
 
     def _notify_state_event(self, serial, state, event):
         acct = self.names.get(serial) or serial
@@ -1253,10 +1298,13 @@ class Controller:
             return 0
         g_rate = (float(stats.get('loot_gold') or 0) + float(stats.get('bonus_gold') or 0)) / (rt / 60.0)
         e_rate = (float(stats.get('loot_elixir') or 0) + float(stats.get('bonus_elixir') or 0)) / (rt / 60.0)
+        # Never promise a fill ETA if an unfilled storage has zero/negligible income!
+        if (rem_g > 0 and g_rate <= 1000) or (rem_e > 0 and e_rate <= 1000):
+            return None
         mins = []
-        if rem_g > 0 and g_rate > 1000:
+        if rem_g > 0:
             mins.append(rem_g / g_rate)
-        if rem_e > 0 and e_rate > 1000:
+        if rem_e > 0:
             mins.append(rem_e / e_rate)
         if not mins:
             return None
@@ -1463,10 +1511,16 @@ class Controller:
             return info
         info['git_available'] = True
         try:
-            subprocess.run(
+            fetch = subprocess.run(
                 ['git', '-C', str(repo), 'fetch', 'origin', 'main'],
                 capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW,
             )
+            if fetch.returncode != 0:
+                info['ok'] = False
+                info['up_to_date'] = False
+                err = (fetch.stderr or fetch.stdout or 'unknown git error').strip()[:200]
+                info['message'] = f'Could not check remote updates (git fetch failed): {err}'
+                return info
             cur = subprocess.check_output(
                 ['git', '-C', str(repo), 'rev-parse', '--short', 'HEAD'],
                 text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
@@ -2508,7 +2562,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/alerts':
                 since = q.get('since', ['0'])[0]
-                self.send(200, c.get_alerts(since=since))
+                epoch = q.get('epoch', [''])[0]
+                self.send(200, c.get_alerts(since=since, epoch=epoch))
                 return
             if path == '/api/system-health':
                 self.send(200, c.system_health())
@@ -2528,11 +2583,31 @@ class Handler(BaseHTTPRequestHandler):
                 if not apk_path.is_file():
                     apk_path = HERE / 'Output' / 'FarmBot5.apk'
                 avail = apk_path.is_file()
+                v_code = 0
+                v_name = ''
+                size = 0
+                if avail:
+                    size = apk_path.stat().st_size
+                    meta_path = apk_path.with_name(apk_path.name + '.json')
+                    if meta_path.is_file():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+                            actual_sha = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+                            if meta.get('sha256') == actual_sha:
+                                v_code = int(meta.get('version_code', 0))
+                                v_name = str(meta.get('version_name', ''))
+                            else:
+                                avail = False
+                        except Exception:
+                            avail = False
+                    else:
+                        v_code = APK_VERSION_CODE
+                        v_name = APK_VERSION_NAME
                 self.send(200, {
-                    'version_code': APK_VERSION_CODE,
-                    'version_name': APK_VERSION_NAME,
+                    'version_code': v_code,
+                    'version_name': v_name,
                     'available': avail,
-                    'size': apk_path.stat().st_size if avail else 0,
+                    'size': size,
                 })
                 return
             if path == '/api/apk/download':

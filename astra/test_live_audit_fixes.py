@@ -720,6 +720,38 @@ class LiveAuditFixedTests(unittest.TestCase):
         if home is not None:
             self.assertIsNone(reward_action(home))
 
+    def test_22_atomic_sqlite_receipt_and_safe_autocollect_rejects_plain_circle(self):
+        import numpy as np
+        from farmbot_stats import Ledger, read_totals
+
+        # Bug 7: Crash between SQLite commit and file receipt write cannot double-count a raid!
+        with tempfile.TemporaryDirectory() as tmp:
+            stats_file = Path(tmp) / 'statistics.json'
+            receipt = '{"bonus":[100,100,5],"loot":[500,600,10]}'
+            l1 = Ledger(stats_file)
+            self.assertTrue(l1.apply(('battle', 1), {'loot_gold': 500, 'results_read': 1}, receipt=receipt))
+            # Simulated restart with brand-new session UUID and NO json receipt file on disk
+            l2 = Ledger(stats_file)
+            self.assertFalse(l2.apply(('battle', 1), {'loot_gold': 500, 'results_read': 1}, receipt=receipt))
+            self.assertEqual(read_totals(stats_file)['loot_gold'], 500)
+            # Clearing receipt on returning home allows future identical raid to count
+            l2.clear_receipt()
+            self.assertTrue(l2.apply(('battle', 2), {'loot_gold': 500, 'results_read': 1}, receipt=receipt))
+            self.assertEqual(read_totals(stats_file)['loot_gold'], 1000)
+
+        # Bug 3: Plain yellow circle on green grass must NOT trigger an auto-collect tap
+        fake_home = np.full((1080, 1920, 3), (45, 130, 55), dtype=np.uint8)
+        cv2.circle(fake_home, (900, 450), 16, (20, 235, 250), -1)
+        bot = ProfileBot.__new__(ProfileBot)
+        bot.profile = {'auto_collect': True}
+        bot.vision = MagicMock()
+        bot.vision.home.return_value = True
+        bot.device = MagicMock()
+        bot.log = MagicMock()
+        bot.snapshot = MagicMock(return_value=fake_home)
+        bot.maybe_collect_resources()
+        bot.device.tap.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

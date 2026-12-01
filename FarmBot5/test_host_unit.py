@@ -356,10 +356,42 @@ class HostStep2Tests(unittest.TestCase):
             {'gold': 1000, 'elixir': 1000, 'gold_capacity': 30_000_000, 'elixir_capacity': 30_000_000},
             {'runtime_seconds': 50000, 'loot_gold': 100_000, 'bonus_gold': 0, 'loot_elixir': 100_000, 'bonus_elixir': 0},
         ))
-        # /api/update/check returns structured version status
+        # /api/update/check returns structured version status and reports failed git fetch honestly
         st, body, _ = dispatch(self.ctrl, 'POST', '/api/update/check', {}, headers=self.auth)
         self.assertEqual(st, 200)
         self.assertIn('current_version', json.loads(body))
+        with patch.object(self.ctrl, '_repo_dir', return_value=self.root), \
+             patch('host.shutil.which', return_value='git'), \
+             patch('host.subprocess.run', return_value=SimpleNamespace(returncode=128, stdout='', stderr='fatal: unable to access')):
+            res = self.ctrl.check_for_updates()
+            self.assertFalse(res['ok'])
+            self.assertFalse(res['up_to_date'])
+
+        # Bug 1: Resume All must NOT start stopped accounts (only resumes running/paused ones)
+        self.ctrl.action(self.s0, 'start')
+        self.ctrl.action(self.s0, 'pause')
+        self.assertTrue(self.ctrl.running(self.s0))
+        self.assertFalse(self.ctrl.running(self.s1))
+        self.ctrl.action_all('resume')
+        self.assertTrue(self.ctrl.running(self.s0))
+        self.assertFalse(self.ctrl.running(self.s1))
+        self.ctrl.stop_all(wait=True, timeout=2.0, force=True)
+
+        # Bug 2: Alert epoch prevents skipping alert #1 after a host restart
+        self.ctrl.push_alert('test', 'After Restart', 'Alert 1', force=True)
+        res = self.ctrl.get_alerts(since=99, epoch='old_epoch_before_restart')
+        self.assertTrue(any(a['title'] == 'After Restart' for a in res['alerts']))
+        self.assertEqual(res['epoch'], self.ctrl.alert_epoch)
+
+        # Bug 5: ETA returns None when one unfilled storage has zero income
+        self.assertIsNone(self.ctrl._estimate_eta_full_minutes(
+            {'gold': 0, 'elixir': 0, 'gold_capacity': 10_000_000, 'elixir_capacity': 10_000_000},
+            {'runtime_seconds': 600, 'loot_gold': 10_000_000, 'bonus_gold': 0, 'loot_elixir': 0, 'bonus_elixir': 0},
+        ))
+
+        # Decision timeline records scouting & wall decisions cleanly
+        self.ctrl._record_timeline_event(self.s0, 'scouting', {'attempt': 2, 'gold': 600000, 'elixir': 500000, 'accepted': True})
+        self.assertTrue(any('Accepted base #2' in x['detail'] for x in self.ctrl.timelines[self.s0]))
 
 
 if __name__ == '__main__':

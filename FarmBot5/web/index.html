@@ -16,7 +16,6 @@
       </div>
     </div>
     <div class="header-right">
-      <button id="headerUpdateBtn" class="secondary small-btn" type="button" title="Check GitHub & PC host for updates">Check update</button>
       <span id="sleepBadge" class="tag" hidden>PC Awake</span>
       <span id="connection" class="tag"><span class="dot"></span>Connecting</span>
     </div>
@@ -201,7 +200,7 @@
             <h2>Best-raid highlights (Top 5 per account)</h2>
             <button id="refreshHighlightsBtn" class="secondary small-btn" type="button">Refresh highlights</button>
           </div>
-          <div id="highlightsGrid" class="badge-row" style="gap:12px;flex-wrap:wrap;"></div>
+          <div id="highlightsGrid" class="highlights-grid"></div>
         </div>
       </section>
 
@@ -367,18 +366,9 @@
             <p class="small-note">Host binds to <code>127.0.0.1:8765</code>. Use Tailscale private HTTPS (<code>tailscale serve --bg 8765</code>) for remote Android access.</p>
             <div class="actions">
               <button id="toggleRemoteBtn" class="secondary" type="button">Toggle remote desktop</button>
-              <button id="toggleAutostartBtn" class="secondary" type="button">Start with Windows</button>
-              <button id="toggleWatchdogBtn" class="secondary" type="button">LDPlayer watchdog</button>
               <button id="rotateTokenBtn" class="danger-outline" type="button">Rotate pairing key</button>
               <button id="openRootFolder" class="secondary" type="button">Open engine folder</button>
             </div>
-            <div class="actions" style="margin-top:8px;">
-              <button id="checkPcUpdateBtn" class="small-btn" type="button">Check for updates</button>
-              <button id="applyPcUpdateBtn" class="accent-outline small-btn" type="button" hidden>Pull &amp; Hot-Reload PC</button>
-              <button id="lockPcBtn" class="secondary small-btn" type="button">Lock PC</button>
-              <button id="sleepPcBtn" class="danger-outline small-btn" type="button">Sleep PC (idle only)</button>
-            </div>
-            <p id="updateStatusLine" class="hint-line"></p>
             <p id="remoteStatusLine" class="hint-line"></p>
             <div id="pairQrBox" class="qr-card" hidden>
               <div id="pairQrSvg" class="qr-svg-wrap"></div>
@@ -389,6 +379,22 @@
                   <button id="copyMagicLinkBtn" class="small-btn" type="button">Copy 1-Tap Link</button>
                 </div>
               </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <h2>Updates &amp; PC automation</h2>
+            <p class="small-note">Pull updates from GitHub without manually restarting the app, enable boot auto-start, or control PC power when workers are idle.</p>
+            <div class="actions">
+              <button id="checkPcUpdateBtn" type="button">Check for updates</button>
+              <button id="applyPcUpdateBtn" class="accent-outline" type="button" hidden>Pull &amp; Hot-Reload PC</button>
+            </div>
+            <p id="updateStatusLine" class="hint-line"></p>
+            <div class="actions" style="margin-top:10px;">
+              <button id="toggleAutostartBtn" class="secondary" type="button">Windows auto-start</button>
+              <button id="toggleWatchdogBtn" class="secondary" type="button">LDPlayer watchdog</button>
+              <button id="lockPcBtn" class="secondary" type="button">Lock PC</button>
+              <button id="sleepPcBtn" class="danger-outline" type="button">Sleep PC</button>
             </div>
           </div>
         </div>
