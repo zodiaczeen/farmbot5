@@ -148,10 +148,10 @@ class WebRTCMediaManager:
         for tgt in targets:
             # HD: 1080p 60 FPS for full-screen interactive control
             hd_key = stream_key_for(tgt, 'hd')
-            hd_cmd = f'exec:{py} {script} --target {tgt} --width 1920 --height 1080 --fps 60 --bitrate 6500 --encoder {enc} --rtsp {{output}}'
-            # SD: 720p 60 FPS for silky-smooth 4-screen Quad View (hardware GPU encoded)
+            hd_cmd = f'exec:{py} {script} --target {tgt} --width 1920 --height 1080 --fps 60 --bitrate 4800 --encoder {enc} --rtsp {{output}}'
+            # SD: 640x360 30 FPS (750 kbps) for instant-start, silky-smooth 4-screen mobile Quad View
             sd_key = stream_key_for(tgt, 'sd')
-            sd_cmd = f'exec:{py} {script} --target {tgt} --width 1280 --height 720 --fps 60 --bitrate 3200 --encoder {enc} --rtsp {{output}}'
+            sd_cmd = f'exec:{py} {script} --target {tgt} --width 640 --height 360 --fps 30 --bitrate 750 --encoder {enc} --rtsp {{output}}'
             lines.append(f'  {hd_key}: {json.dumps(hd_cmd)}')
             lines.append(f'  {sd_key}: {json.dumps(sd_cmd)}')
         return '\n'.join(lines) + '\n'

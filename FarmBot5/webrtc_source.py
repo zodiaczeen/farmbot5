@@ -83,6 +83,7 @@ def _build_ffmpeg_cmd(ffmpeg_exe, width, height, fps, bitrate_kbps, use_qsv, rts
         '-i', 'pipe:0',
     ]
     out_args = ['-rtsp_transport', 'tcp', '-f', 'rtsp', rtsp_out] if rtsp_out else ['-f', 'h264', 'pipe:1']
+    gop = max(10, fps // 2)
     if use_qsv:
         return base + [
             '-pix_fmt', 'nv12',
@@ -91,8 +92,8 @@ def _build_ffmpeg_cmd(ffmpeg_exe, width, height, fps, bitrate_kbps, use_qsv, rts
             '-low_power', '1',
             '-profile:v', 'baseline',
             '-bf', '0',
-            '-g', str(fps),
-            '-keyint_min', str(fps),
+            '-g', str(gop),
+            '-keyint_min', str(gop),
             '-b:v', f'{bitrate}k',
             '-maxrate', f'{maxrate}k',
             '-bufsize', f'{bufsize}k',
@@ -107,8 +108,8 @@ def _build_ffmpeg_cmd(ffmpeg_exe, width, height, fps, bitrate_kbps, use_qsv, rts
         '-level', '4.2',
         '-pix_fmt', 'yuv420p',
         '-bf', '0',
-        '-g', str(fps),
-        '-keyint_min', str(fps),
+        '-g', str(gop),
+        '-keyint_min', str(gop),
         '-b:v', f'{bitrate}k',
         '-maxrate', f'{maxrate}k',
         '-bufsize', f'{bufsize}k',

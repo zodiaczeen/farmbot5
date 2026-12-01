@@ -216,8 +216,8 @@ class Shell(QMainWindow):
         self.cookie_loaded = False
 
         self.setWindowTitle('FarmBot 5.4 | Control Center')
-        self.resize(1180, 820)
-        self.setMinimumSize(420, 420)
+        self.setMinimumSize(420, 360)
+        self._fit_window_on_screen(initial=True)
 
         self.url = QUrl(f'http://127.0.0.1:{self.port}/')
         self.view = QWebEngineView()
@@ -277,8 +277,37 @@ class Shell(QMainWindow):
         ):
             self.bring_to_front()
 
+    def _fit_window_on_screen(self, initial=False):
+        """Ensure the title bar and all 4 resize borders stay inside the visible desktop at any Windows DPI."""
+        screen = self.screen() or QApplication.primaryScreen()
+        if not screen:
+            if initial:
+                self.resize(1024, 640)
+            return
+        avail = screen.availableGeometry()
+        max_w = max(420, int(avail.width() * 0.92))
+        max_h = max(360, int(avail.height() * 0.88))
+        if initial:
+            w = min(1160, max_w)
+            h = min(760, max_h)
+            self.resize(w, h)
+            x = avail.x() + max(0, (avail.width() - w) // 2)
+            y = avail.y() + max(0, (avail.height() - h) // 2)
+            self.move(x, y)
+            return
+        g = self.frameGeometry()
+        w = min(max(g.width(), 420), avail.width())
+        h = min(max(g.height(), 360), avail.height())
+        if g.width() > avail.width() or g.height() > avail.height():
+            self.resize(w, h)
+        nx = min(max(g.x(), avail.x()), avail.right() - min(w, avail.width()) + 1)
+        ny = min(max(g.y(), avail.y()), avail.bottom() - min(h, avail.height()) + 1)
+        if nx != g.x() or ny != g.y():
+            self.move(max(avail.x(), nx), max(avail.y(), ny))
+
     def bring_to_front(self):
         self.showNormal()
+        self._fit_window_on_screen(initial=False)
         self.raise_()
         self.activateWindow()
 

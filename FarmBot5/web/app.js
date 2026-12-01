@@ -599,10 +599,10 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      // Fast 3.5s first-frame watchdog -> instant WebSocket H.264/JPEG fallback over wss:// if UDP 8555 is blocked!
+      // 6s first-frame watchdog (gives go2rtc + QSV encoder time to spin up cleanly before wss:// fallback)
       connectTimer = setTimeout(() => {
         if (!firstFrameSeen) fail('WebRTC first-frame timed out');
-      }, 3500);
+      }, 6000);
 
       const headers = { 'Content-Type': 'application/json' };
       if (typeof token === 'string' && token) headers.Authorization = 'Bearer ' + token;
@@ -872,10 +872,22 @@ async function renderPreviewsTab(forceRestart = false) {
       };
 
       if (SUPPORTS_WEBRTC) {
-        // Keep canvas visible & video hidden until first real decoded WebRTC frame arrives (no gray play icon!)
+        // Paint an instant thumbnail on canvas while WebRTC locks on (feels instant, zero gray play icon!)
         canvas.hidden = false;
         video.hidden = true;
         pill.textContent = 'Connecting...';
+        if (sc.id.startsWith('emu:')) {
+          const serial = sc.id.slice(4);
+          const snap = new Image();
+          snap.onload = () => {
+            if (!canvas.hidden && snap.naturalWidth > 0) {
+              canvas.width = 640;
+              canvas.height = 360;
+              canvas.getContext('2d').drawImage(snap, 0, 0, 640, 360);
+            }
+          };
+          snap.src = `/api/preview?serial=${encodeURIComponent(serial)}&live=1&quality=720&t=${Date.now()}`;
+        }
         const rtcQ = quality === '1080' ? 'hd' : 'sd';
         const rtc = createWebRTCPlayer(
           sc.id,
