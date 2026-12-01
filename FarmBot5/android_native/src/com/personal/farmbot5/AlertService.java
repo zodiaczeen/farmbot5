@@ -42,16 +42,22 @@ public class AlertService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
-        ensureChannels();
+        ensureChannels(this);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         Notification fg = buildLiveStatusNotification(null);
-        if (Build.VERSION.SDK_INT >= 29) {
-            startForeground(FG_ID, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
-        } else {
-            startForeground(FG_ID, fg);
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                startForeground(FG_ID, fg, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+            } else {
+                startForeground(FG_ID, fg);
+            }
+        } catch (Exception e) {
+            AlertPollJobService.schedule(this);
+            stopSelf();
+            return START_NOT_STICKY;
         }
 
         if (intent != null && intent.getAction() != null) {
@@ -73,6 +79,17 @@ public class AlertService extends Service {
     }
 
     @Override
+    public void onTimeout(int startId, int fgsType) {
+        // Android 15 (API 35+) 6-hour dataSync FGS limit: hand off to JobScheduler and stop cleanly!
+        running = false;
+        if (pollThread != null) {
+            pollThread.interrupt();
+        }
+        AlertPollJobService.schedule(this);
+        stopSelf(startId);
+    }
+
+    @Override
     public void onDestroy() {
         running = false;
         if (pollThread != null) {
@@ -86,9 +103,9 @@ public class AlertService extends Service {
         return null;
     }
 
-    private void ensureChannels() {
+    public static void ensureChannels(Context ctx) {
         if (Build.VERSION.SDK_INT >= 26) {
-            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
             if (nm == null) return;
 
             NotificationChannel bg = new NotificationChannel(
@@ -179,7 +196,7 @@ public class AlertService extends Service {
             while (running) {
                 boolean active = false;
                 try {
-                    pollAlertsOnce();
+                    pollAlertsOnce(this);
                     // Refresh live status + widget every 2nd tick (or first tick)
                     if (tick % 2 == 0) {
                         FarmBotApi.StatusSnapshot snap = FarmBotApi.fetchStatus(this);
@@ -215,13 +232,13 @@ public class AlertService extends Service {
         pollThread.start();
     }
 
-    private void pollAlertsOnce() throws Exception {
-        String cleanBase = FarmBotApi.getCleanBaseUrl(this);
-        String cookie = FarmBotApi.getCookie(this);
+    public static void pollAlertsOnce(Context ctx) throws Exception {
+        String cleanBase = FarmBotApi.getCleanBaseUrl(ctx);
+        String cookie = FarmBotApi.getCookie(ctx);
         if (cleanBase.isEmpty() || !cookie.contains("fb_session=")) {
             return;
         }
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         int lastId = prefs.getInt(KEY_LAST_ALERT_ID, 0);
         String savedEpoch = prefs.getString(KEY_ALERT_EPOCH, "");
         String epParam = savedEpoch != null && !savedEpoch.isEmpty()
@@ -265,7 +282,7 @@ public class AlertService extends Service {
                     String msg = item.optString("message", "");
                     String serial = item.optString("serial", "");
                     String capture = item.optString("capture", "");
-                    postAlertNotification(id, title, msg, serial, capture);
+                    postAlertNotification(ctx, id, title, msg, serial, capture);
                 }
             }
             SharedPreferences.Editor ed = prefs.edit();
@@ -277,24 +294,24 @@ public class AlertService extends Service {
         }
     }
 
-    private void postAlertNotification(int alertId, String title, String message, String serial, String capture) {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+    public static void postAlertNotification(Context ctx, int alertId, String title, String message, String serial, String capture) {
+        NotificationManager nm = (NotificationManager) ctx.getSystemService(NOTIFICATION_SERVICE);
         if (nm == null) return;
 
-        Intent openIntent = new Intent(this, MainActivity.class);
+        Intent openIntent = new Intent(ctx, MainActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
         int piFlags = Build.VERSION.SDK_INT >= 23
             ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
             : PendingIntent.FLAG_UPDATE_CURRENT;
-        PendingIntent pi = PendingIntent.getActivity(this, 2000 + (alertId % 500), openIntent, piFlags);
+        PendingIntent pi = PendingIntent.getActivity(ctx, 2000 + (alertId % 500), openIntent, piFlags);
 
         android.graphics.Bitmap bmp = (capture != null && !capture.isEmpty())
-            ? FarmBotApi.fetchCaptureBitmap(this, serial, capture)
+            ? FarmBotApi.fetchCaptureBitmap(ctx, serial, capture)
             : null;
 
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
-            ? new Notification.Builder(this, CHANNEL_ALERTS)
-            : new Notification.Builder(this);
+            ? new Notification.Builder(ctx, CHANNEL_ALERTS)
+            : new Notification.Builder(ctx);
         b.setSmallIcon(R.drawable.ic_tile)
             .setContentTitle(title)
             .setContentText(message)

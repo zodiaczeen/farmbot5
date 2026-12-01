@@ -752,6 +752,128 @@ class LiveAuditFixedTests(unittest.TestCase):
         bot.maybe_collect_resources()
         bot.device.tap.assert_not_called()
 
+    def test_23_v544_highlights_index_sqlite_failure_quiet_hours_and_de_stall(self):
+        import json as _json
+        import tempfile
+        import numpy as np
+        from unittest.mock import MagicMock, patch
+        import farmbot_worker
+        from farmbot_worker import ProfileBot, StopRequested
+        from astra_bot import Bot
+
+        # 1. Highlights write highlights.json index and keep strictly top 5 JPEGs
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            bot = ProfileBot.__new__(ProfileBot)
+            bot.instance = {'serial': 'emulator-5554'}
+            bot.log = MagicMock()
+            frame = np.zeros((1080, 1920, 3), dtype=np.uint8)
+            with patch.object(farmbot_worker, 'ROOT', td):
+                for i in range(6):
+                    bot._record_highlight(frame, (300_000 + i * 50_000, 300_000, 5000), (100_000, 100_000, 500))
+                idx = td / 'best_raids' / 'emulator-5554' / 'highlights.json'
+                self.assertTrue(idx.is_file(), 'highlights.json must be written!')
+                entries = _json.loads(idx.read_text(encoding='utf-8'))
+                self.assertEqual(len(entries), 5)
+                jpgs = list((td / 'best_raids' / 'emulator-5554').glob('*.jpg'))
+                self.assertEqual(len(jpgs), 5)
+
+        # 2. Failed SQLite write must NOT be treated as duplicate (saves diagnostic screenshot)
+        bot = ProfileBot.__new__(ProfileBot)
+        bot.ledger = MagicMock()
+        bot.ledger.apply.side_effect = RuntimeError('database is locked')
+        bot.log = MagicMock()
+        bot.stats_battle = 1
+        bot.stats_result_seen = False
+        bot.combat_duration = MagicMock(return_value=30)
+        bot._matches_result_receipt = MagicMock(return_value=False)
+        bot._save_result_receipt = MagicMock()
+        bot._record_highlight = MagicMock()
+        with patch('farmbot_worker.read_result', return_value=((700_000, 700_000, 4000), (100_000, 100_000, 500))), \
+             patch('capture_policy.save_error_frame') as mock_save:
+            bot.account_result('frame', 'button')
+            self.assertFalse(bot.stats_result_seen)
+            mock_save.assert_called_once()
+            bot._save_result_receipt.assert_not_called()
+
+        # 3. Quiet hours at startup must NOT call home_storage(), and Pause interrupts quiet sleep
+        with tempfile.TemporaryDirectory() as tmp:
+            ctl = Path(tmp)
+            bot = ProfileBot.__new__(ProfileBot)
+            bot.mode = 'run'
+            bot.controls = ctl
+            bot.instance = {'serial': 'emulator-5554', 'name': 'test'}
+            bot.config = {'storage_check_interval': 5, 'farmbot_profile': {'quiet_start': '00:00', 'quiet_end': '23:59'}}
+            bot.profile = {'quiet_start': '00:00', 'quiet_end': '23:59'}
+            bot.exclusive = MagicMock()
+            bot.device = MagicMock()
+            bot.log = MagicMock()
+            bot.status = MagicMock()
+            bot.home_storage = MagicMock(side_effect=AssertionError('home_storage must not run during quiet hours!'))
+            bot.reconcile = MagicMock()
+            bot.reward_blocked = False
+            bot.transaction_pending = False
+
+            def _fake_sleep(secs, check_pause=False):
+                if not (ctl / 'pause').exists():
+                    (ctl / 'pause').touch()
+                    return
+                raise StopRequested()
+
+            def _fake_pause(self_bot, st):
+                if (ctl / 'pause').exists():
+                    self_bot.status('paused_by_user')
+                    raise StopRequested()
+                return None
+
+            bot._interruptible_sleep = _fake_sleep
+            with patch.object(ProfileBot, 'pause_boundary', _fake_pause), \
+                 patch('astra_bot.in_quiet_window', return_value=True):
+                with self.assertRaises(StopRequested):
+                    Bot.run(bot, 0)
+            states = [c.args[0] for c in bot.status.call_args_list]
+            self.assertIn('quiet_hours_wait', states)
+            self.assertIn('paused_by_user', states)
+            bot.home_storage.assert_not_called()
+
+        # 4. Dark Elixir raids must NOT stall-end early when DE OCR returns None
+        bot = ProfileBot.__new__(ProfileBot)
+        bot.profile = {
+            'early_end_battle': True, 'minimum_dark_elixir': 5000, 'improved_heroes': True,
+            'siege_point': [0.5, 0.5], 'hero_point': [0.5, 0.5],
+            'troop_points': [[0.5, 0.5]], 'spells': [], 'hero_abilities': False,
+        }
+        bot.config = {'battle_seconds': 30, 'max_troop_holds': 5, 'siege': 'siege', 'heroes': []}
+        bot.refs = []
+        bot.last_raid_dark_target = True
+        bot.log = MagicMock()
+        bot.status = MagicMock()
+        bot.device = MagicMock()
+        bot.vision = MagicMock()
+        bot.vision.match.return_value = None
+        bot.xy = lambda pt: (960, 540)
+        bot.zoom_out = MagicMock()
+        bot.scout = MagicMock(side_effect=[True, False])
+        bot.cast_spells = MagicMock(return_value=False)
+        bot.snapshot = MagicMock(return_value=np.zeros((1080, 1920, 3), dtype=np.uint8))
+        bot.result = MagicMock(return_value=False)
+        bot.read_battle_remaining_loot = MagicMock(return_value=(10_000, 10_000))
+        bot.read_dark_elixir = MagicMock(return_value=None)
+        bot.combat_start = None
+        bot.combat_end = None
+        clock = [0.0]
+        def _adv_sleep(secs, check_pause=False):
+            clock[0] += 5.0
+        bot._interruptible_sleep = _adv_sleep
+        badges_seq = [[(200, 900)], [(200, 900)], [], [], []]
+        with patch('farmbot_worker.time.monotonic', side_effect=lambda: clock[0]), \
+             patch('farmbot_worker.time.sleep'), \
+             patch('army_reader.troop_badges', side_effect=badges_seq):
+            bot.deploy()
+        states = [c.args[0] for c in bot.status.call_args_list]
+        self.assertIn('battle_wait', states)
+        self.assertNotIn('early_end_battle', states)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

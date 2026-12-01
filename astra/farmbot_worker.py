@@ -6,7 +6,7 @@ import time
 import os
 from pathlib import Path
 import astra_bot as engine
-from farmbot_core import apply_profile, load_json, validate_profile
+from farmbot_core import apply_profile, atomic_json, load_json, validate_profile
 from farmbot_heroes import references, find_heroes, match_face
 from policy import GuardFailure
 from farmbot_stats import Ledger, stats_path, read_result, result_delta, wall_delta, combat_delta
@@ -146,7 +146,7 @@ class ProfileBot(engine.Bot):
     def _sleep(self, seconds):
         return self._interruptible_sleep(seconds)
 
-    def _interruptible_sleep(self, seconds):
+    def _interruptible_sleep(self, seconds, check_pause=False):
         controls = getattr(self, 'controls', None)
         if controls is None:
             time.sleep(seconds)
@@ -155,6 +155,8 @@ class ProfileBot(engine.Bot):
         while True:
             if (controls/'stop').exists() and not getattr(self, 'transaction_pending', False):
                 raise StopRequested()
+            if check_pause and (controls/'pause').exists():
+                return
             self._wait_for_human(abort_stale_frame=False)
             remaining = end - time.monotonic()
             if remaining <= 0:
@@ -435,6 +437,8 @@ class ProfileBot(engine.Bot):
         if (self.controls/'stop').exists():raise StopRequested()
         self.reward_blocked=False
         self.reconcile()
+        if storage is None:
+            return None
         # Resume may follow manual gameplay, spending or a changed builder count.
         return self.home_storage()
 
@@ -450,10 +454,12 @@ class ProfileBot(engine.Bot):
         return max(1,round(self.combat_end-self.combat_start))
 
     def record_stats(self,key,delta,receipt=None):
+        self._last_stats_deduped=False
         try:
             if self.ledger.apply(key,delta,receipt=receipt):
                 self.log.info('STATISTICS %s',delta)
                 return True
+            self._last_stats_deduped=True
             return False
         except Exception as exc:
             self.log.warning('Statistics not saved: %s',exc)
@@ -477,12 +483,12 @@ class ProfileBot(engine.Bot):
         import json as _json
         receipt_key = _json.dumps({'loot': list(loot), 'bonus': list(bonus) if bonus is not None else None}, sort_keys=True) if loot is not None else None
         applied = self.record_stats(('battle',self.stats_battle),delta,receipt=receipt_key)
-        if receipt_key is not None and not applied:
+        if receipt_key is not None and not applied and getattr(self,'_last_stats_deduped',False) is True:
             # Deduplicated atomically inside SQLite transaction (e.g. crash right after prior commit).
             self.log.info('Result deduplicated atomically by SQLite receipt; skipping duplicate write')
             self.stats_result_seen=True
             return
-        self.stats_result_seen=applied
+        self.stats_result_seen=bool(applied)
         if self.stats_result_seen and loot is not None:
             self._save_result_receipt(loot,bonus)
             self._record_highlight(evidence,loot,bonus)
@@ -524,7 +530,7 @@ class ProfileBot(engine.Bot):
                 except OSError:pass
             atomic_json(index_path,keep)
         except Exception as exc:
-            self.log.debug('Best-raid highlight skipped: %s',exc)
+            self.log.warning('Best-raid highlight save failed: %s',exc)
 
     def maybe_collect_resources(self):
         """Optionally tap verified collector bubbles (colored icon inside white/cream pill) on home every 30m."""
@@ -834,15 +840,20 @@ class ProfileBot(engine.Bot):
                         self.log.info('Smart early-end battle: remaining loot low (%s, de=%s)',rem,rem_de)
                         self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],remaining_dark=rem_de,reason='Remaining loot below threshold')
                         return
-                    sig=(rem[0],rem[1],rem_de)
-                    if sig==last_rem:
-                        if time.monotonic()-last_rem_at>=9.0:
-                            self.log.info('Smart early-end battle: loot stalled for 9s at %s',sig)
-                            self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],remaining_dark=rem_de,reason='Loot unchanged for 9s')
-                            return
-                    else:
-                        last_rem=sig
+                    if want_de and rem_de is None:
+                        # Dark Elixir OCR failed; never treat repeated unreadable DE as stalled loot.
+                        last_rem=None
                         last_rem_at=time.monotonic()
+                    else:
+                        sig=(rem[0],rem[1],rem_de)
+                        if sig==last_rem:
+                            if time.monotonic()-last_rem_at>=9.0:
+                                self.log.info('Smart early-end battle: loot stalled for 9s at %s',sig)
+                                self.status('early_end_battle',remaining_gold=rem[0],remaining_elixir=rem[1],remaining_dark=rem_de,reason='Loot unchanged for 9s')
+                                return
+                        else:
+                            last_rem=sig
+                            last_rem_at=time.monotonic()
             self._interruptible_sleep(min(2.5 if early_end else 3,max(0,deadline-time.monotonic())))
 
     def cast_spells(self):

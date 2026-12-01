@@ -278,32 +278,48 @@ class Shell(QMainWindow):
             self.bring_to_front()
 
     def _fit_window_on_screen(self, initial=False):
-        """Ensure the title bar and all 4 resize borders stay inside the visible desktop at any Windows DPI."""
+        """Ensure the title bar and all 4 outer frame borders stay inside the visible desktop at any Windows DPI."""
         screen = self.screen() or QApplication.primaryScreen()
         if not screen:
             if initial:
                 self.resize(1024, 640)
             return
         avail = screen.availableGeometry()
-        max_w = max(420, int(avail.width() * 0.92))
-        max_h = max(360, int(avail.height() * 0.88))
+        fg = self.frameGeometry()
+        cg = self.geometry()
+        chrome_w = max(0, fg.width() - cg.width())
+        chrome_h = max(0, fg.height() - cg.height())
+        max_client_w = max(1, avail.width() - chrome_w)
+        max_client_h = max(1, avail.height() - chrome_h)
+        min_client_w = min(420, max_client_w)
+        min_client_h = min(360, max_client_h)
         if initial:
-            w = min(1160, max_w)
-            h = min(760, max_h)
-            self.resize(w, h)
-            x = avail.x() + max(0, (avail.width() - w) // 2)
-            y = avail.y() + max(0, (avail.height() - h) // 2)
+            target_outer_w = min(1160, max(min_client_w + chrome_w, int(avail.width() * 0.92)))
+            target_outer_h = min(760, max(min_client_h + chrome_h, int(avail.height() * 0.88)))
+            cw = max(min_client_w, min(target_outer_w - chrome_w, max_client_w))
+            ch = max(min_client_h, min(target_outer_h - chrome_h, max_client_h))
+            self.resize(cw, ch)
+            outer_w = cw + chrome_w
+            outer_h = ch + chrome_h
+            x = avail.x() + max(0, (avail.width() - outer_w) // 2)
+            y = avail.y() + max(0, (avail.height() - outer_h) // 2)
             self.move(x, y)
             return
-        g = self.frameGeometry()
-        w = min(max(g.width(), 420), avail.width())
-        h = min(max(g.height(), 360), avail.height())
-        if g.width() > avail.width() or g.height() > avail.height():
-            self.resize(w, h)
-        nx = min(max(g.x(), avail.x()), avail.right() - min(w, avail.width()) + 1)
-        ny = min(max(g.y(), avail.y()), avail.bottom() - min(h, avail.height()) + 1)
-        if nx != g.x() or ny != g.y():
-            self.move(max(avail.x(), nx), max(avail.y(), ny))
+        cur_outer_w = fg.width()
+        cur_outer_h = fg.height()
+        if cur_outer_w > avail.width() or cur_outer_h > avail.height():
+            cw = max(min_client_w, min(cg.width(), max_client_w))
+            ch = max(min_client_h, min(cg.height(), max_client_h))
+            self.resize(cw, ch)
+            fg = self.frameGeometry()
+            cur_outer_w = min(fg.width(), avail.width())
+            cur_outer_h = min(fg.height(), avail.height())
+        max_x = avail.x() + max(0, avail.width() - cur_outer_w)
+        max_y = avail.y() + max(0, avail.height() - cur_outer_h)
+        nx = min(max(fg.x(), avail.x()), max_x)
+        ny = min(max(fg.y(), avail.y()), max_y)
+        if nx != fg.x() or ny != fg.y():
+            self.move(nx, ny)
 
     def bring_to_front(self):
         self.showNormal()

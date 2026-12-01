@@ -19,6 +19,18 @@ public class FarmBotWidget extends AppWidgetProvider {
     public static final String ACTION_REFRESH = "com.personal.farmbot5.WIDGET_REFRESH";
     public static final String ACTION_PAUSE = "com.personal.farmbot5.WIDGET_PAUSE";
     public static final String ACTION_RESUME = "com.personal.farmbot5.WIDGET_RESUME";
+    private static final String KEY_WIDGET_TOKEN = "widget_action_token";
+    private static final String EXTRA_WIDGET_TOKEN = "com.personal.farmbot5.EXTRA_WIDGET_TOKEN";
+
+    private static synchronized String getWidgetToken(Context ctx) {
+        SharedPreferences prefs = ctx.getSharedPreferences(FarmBotApi.PREFS_NAME, Context.MODE_PRIVATE);
+        String tok = prefs.getString(KEY_WIDGET_TOKEN, "");
+        if (tok == null || tok.isEmpty()) {
+            tok = java.util.UUID.randomUUID().toString();
+            prefs.edit().putString(KEY_WIDGET_TOKEN, tok).apply();
+        }
+        return tok;
+    }
 
     @Override
     public void onUpdate(Context context, AppWidgetManager appWidgetManager, int[] appWidgetIds) {
@@ -37,6 +49,12 @@ public class FarmBotWidget extends AppWidgetProvider {
         if (intent == null || intent.getAction() == null) return;
         String act = intent.getAction();
         if (ACTION_REFRESH.equals(act) || ACTION_PAUSE.equals(act) || ACTION_RESUME.equals(act)) {
+            // Reject forged broadcasts from external apps by requiring our private per-install widget token.
+            String provided = intent.getStringExtra(EXTRA_WIDGET_TOKEN);
+            String expected = getWidgetToken(context);
+            if (provided == null || !provided.equals(expected)) {
+                return;
+            }
             PendingResult pr = goAsync();
             new Thread(() -> {
                 try {
@@ -163,6 +181,7 @@ public class FarmBotWidget extends AppWidgetProvider {
     private static PendingIntent broadcastPi(Context ctx, String action, int reqCode, int flags) {
         Intent i = new Intent(ctx, FarmBotWidget.class);
         i.setAction(action);
+        i.putExtra(EXTRA_WIDGET_TOKEN, getWidgetToken(ctx));
         return PendingIntent.getBroadcast(ctx, reqCode, i, flags);
     }
 }

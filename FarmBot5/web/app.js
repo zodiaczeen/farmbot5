@@ -411,8 +411,17 @@ function renderOverview() {
       : (a.eta_full_minutes === 0 ? ' · Full' : ` · Full ~${a.eta_full_minutes}m`);
     q('builders').textContent = (storage.free_builders != null ? num(storage.free_builders) : '—') + etaStr;
 
-    // Smooth live Overview preview handled by overviewLiveLoop() below (never shows broken image icon!)
-    q('previewAge').textContent = a.running ? 'LIVE · real-time Win32/ADB feed' : 'LIVE · idle real-time feed';
+    // Smooth live Overview preview status reflects actual capture state (never shows frozen frame as LIVE)
+    const pMode = overviewPreviewMode.get(a.serial);
+    if (pMode === 'live') {
+      q('previewAge').textContent = a.running ? 'LIVE · real-time Win32/ADB feed' : 'LIVE · idle real-time feed';
+    } else if (pMode === 'saved') {
+      q('previewAge').textContent = 'Saved snapshot · live capture unavailable';
+    } else if (pMode === 'offline') {
+      q('previewAge').textContent = 'Live preview unavailable';
+    } else {
+      q('previewAge').textContent = 'Connecting live preview...';
+    }
 
     const tl = Array.isArray(a.timeline) ? a.timeline : [];
     const tlSum = q('timelineSummary');
@@ -431,8 +440,9 @@ function renderOverview() {
   tickOverviewPreviews();
 }
 
-// Smooth live ~3 FPS Overview card refresh (zero flicker, automatic preview.jpg fallback, never broken img icon!)
+// Smooth live ~3 FPS Overview card refresh (zero flicker, automatic preview.jpg fallback, never frozen LIVE!)
 const overviewInFlight = new Set();
+const overviewPreviewMode = new Map();
 function tickOverviewPreviews() {
   if (page !== 'overview' || document.visibilityState !== 'visible' || !data || !data.accounts) return;
   for (const a of data.accounts) {
@@ -441,6 +451,7 @@ function tickOverviewPreviews() {
     if (!card) continue;
     const imgEl = card.querySelector('[data-field="previewImg"]');
     const emptyEl = card.querySelector('[data-field="previewEmpty"]');
+    const ageEl = card.querySelector('[data-field="previewAge"]');
     if (!imgEl) continue;
     overviewInFlight.add(a.serial);
     const liveUrl = `/api/preview?serial=${encodeURIComponent(a.serial)}&live=1&quality=720&t=${Date.now()}`;
@@ -450,11 +461,13 @@ function tickOverviewPreviews() {
         imgEl.src = liveUrl;
         imgEl.hidden = false;
         if (emptyEl) emptyEl.hidden = true;
+        overviewPreviewMode.set(a.serial, 'live');
+        if (ageEl) ageEl.textContent = a.running ? 'LIVE · real-time Win32/ADB feed' : 'LIVE · idle real-time feed';
       }
       overviewInFlight.delete(a.serial);
     };
     loader.onerror = () => {
-      if (imgEl.hidden && a.preview_mtime != null) {
+      if (a.preview_mtime != null) {
         const fbUrl = `/api/preview?serial=${encodeURIComponent(a.serial)}&m=${encodeURIComponent(a.preview_mtime)}`;
         const fb = new Image();
         fb.onload = () => {
@@ -462,12 +475,20 @@ function tickOverviewPreviews() {
             imgEl.src = fbUrl;
             imgEl.hidden = false;
             if (emptyEl) emptyEl.hidden = true;
+            overviewPreviewMode.set(a.serial, 'saved');
+            if (ageEl) ageEl.textContent = 'Saved snapshot · live capture unavailable';
           }
           overviewInFlight.delete(a.serial);
         };
-        fb.onerror = () => overviewInFlight.delete(a.serial);
+        fb.onerror = () => {
+          overviewPreviewMode.set(a.serial, 'offline');
+          if (ageEl) ageEl.textContent = 'Live preview unavailable';
+          overviewInFlight.delete(a.serial);
+        };
         fb.src = fbUrl;
       } else {
+        overviewPreviewMode.set(a.serial, 'offline');
+        if (ageEl) ageEl.textContent = 'Live preview unavailable';
         overviewInFlight.delete(a.serial);
       }
     };
@@ -493,6 +514,7 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
   let firstFrameSeen = false;
   let fallbackFired = false;
   let connectTimer = null;
+  let disconnectTimer = null;
   let framePollTimer = null;
   let statsTimer = null;
   let rvfcId = null;
@@ -510,6 +532,7 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
     if (closed) return;
     closed = true;
     clearTimeout(connectTimer);
+    clearTimeout(disconnectTimer);
     clearInterval(framePollTimer);
     clearInterval(statsTimer);
     if (rvfcId !== null && videoEl && typeof videoEl.cancelVideoFrameCallback === 'function') {
@@ -589,12 +612,33 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
         }
         framePollTimer = setInterval(checkRealFrame, 200);
       };
-      pc.oniceconnectionstatechange = () => {
+      const handleStateDrop = () => {
         if (!pc || closed) return;
-        if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
-          if (!firstFrameSeen) fail('ICE connection failed');
+        const ice = pc.iceConnectionState;
+        const conn = pc.connectionState;
+        if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+          clearTimeout(disconnectTimer);
+          disconnectTimer = null;
+          return;
+        }
+        if (ice === 'failed' || ice === 'closed' || conn === 'failed' || conn === 'closed') {
+          fail('WebRTC connection failed');
+          return;
+        }
+        if (ice === 'disconnected' || conn === 'disconnected') {
+          if (!disconnectTimer) {
+            disconnectTimer = setTimeout(() => {
+              disconnectTimer = null;
+              if (!pc || closed) return;
+              if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed' || pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
+                fail('WebRTC disconnected');
+              }
+            }, firstFrameSeen ? 2500 : 1200);
+          }
         }
       };
+      pc.oniceconnectionstatechange = handleStateDrop;
+      pc.onconnectionstatechange = handleStateDrop;
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
@@ -888,7 +932,7 @@ async function renderPreviewsTab(forceRestart = false) {
           };
           snap.src = `/api/preview?serial=${encodeURIComponent(serial)}&live=1&quality=720&t=${Date.now()}`;
         }
-        const rtcQ = quality === '1080' ? 'hd' : 'sd';
+        const rtcQ = quality === '1080' ? 'hd' : (quality === '720' ? 'md' : 'sd');
         const rtc = createWebRTCPlayer(
           sc.id,
           rtcQ,
@@ -2291,7 +2335,7 @@ function startDesktopView() {
       }
     };
 
-    const rtcQ = quality === '1080' ? 'hd' : 'sd';
+    const rtcQ = quality === '1080' ? 'hd' : (quality === '720' ? 'md' : 'sd');
     mainRtc = createWebRTCPlayer(
       activeScreenId,
       rtcQ,
@@ -2896,6 +2940,9 @@ $('pairForm').addEventListener('submit', async (e) => {
   try {
     await api('/api/pair', { token: $('token').value.trim() });
     $('token').value = '';
+    if (window.FarmBotNative && typeof window.FarmBotNative.onPaired === 'function') {
+      try { window.FarmBotNative.onPaired(); } catch (_) {}
+    }
     await refresh();
     msg('Connected to FarmBot 5 PC host');
   } catch (err) {

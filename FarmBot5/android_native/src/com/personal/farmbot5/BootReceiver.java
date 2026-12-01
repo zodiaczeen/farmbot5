@@ -11,7 +11,13 @@ public class BootReceiver extends BroadcastReceiver {
         if (intent == null || intent.getAction() == null) return;
         String base = FarmBotApi.getCleanBaseUrl(context);
         String cookie = FarmBotApi.getCookie(context);
-        if (!base.isEmpty() && cookie.contains("fb_session=")) {
+        if (base.isEmpty() || !cookie.contains("fb_session=")) return;
+
+        // Always schedule the Android 15-safe JobScheduler poller so alerts & widget work reliably after boot.
+        AlertPollJobService.schedule(context);
+
+        // Android 15 (API 35+) forbids starting a dataSync foreground service directly from BOOT_COMPLETED.
+        if (Build.VERSION.SDK_INT < 35) {
             try {
                 Intent svc = new Intent(context, AlertService.class);
                 if (Build.VERSION.SDK_INT >= 26) {

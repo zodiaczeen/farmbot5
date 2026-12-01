@@ -1088,11 +1088,27 @@ class Bot:
             return
         completed = 0
         failed_searches = 0
-        storage = self.home_storage()
+        storage = None
         interval = self.config.get('storage_check_interval', 10)
         since_check = 0
         potential_gold = potential_elixir = 0
         last_break_at = time.monotonic()
+
+        def _scheduled_sleep(seconds):
+            intr = getattr(self, '_interruptible_sleep', None)
+            if intr is not None:
+                try:
+                    intr(seconds, check_pause=True)
+                    return
+                except TypeError:
+                    intr(seconds)
+                    return
+            self._sleep(seconds)
+
+        def _pause_pending():
+            ctl = getattr(self, 'controls', None)
+            return ctl is not None and (ctl / 'pause').exists()
+
         while True:
             if cycles and completed >= cycles:
                 self.status('finished', completed_cycles=completed)
@@ -1105,18 +1121,19 @@ class Bot:
                     storage = resumed
                     since_check = 0
                     potential_gold = potential_elixir = 0
-            # Scheduled Quiet Hours & Human-Like Breaks (run mode only).
+            # Scheduled Quiet Hours & Human-Like Breaks (run mode only, before touching game!).
             if self.mode == 'run':
                 prof = getattr(self, 'profile', None) or self.config.get('farmbot_profile', {})
                 q_start = prof.get('quiet_start', '')
                 q_end = prof.get('quiet_end', '')
-                sleep_fn = getattr(self, '_interruptible_sleep', self._sleep)
                 if in_quiet_window(q_start, q_end):
                     self.status('quiet_hours_wait', quiet_start=q_start, quiet_end=q_end,
                                 reason=f'Scheduled quiet hours ({q_start}-{q_end}); waiting to resume')
                     while in_quiet_window(q_start, q_end):
-                        sleep_fn(60)
-                    storage = self.home_storage()
+                        _scheduled_sleep(60)
+                        if _pause_pending():
+                            break
+                    storage = None
                     since_check = 0
                     potential_gold = potential_elixir = 0
                     last_break_at = time.monotonic()
@@ -1126,12 +1143,14 @@ class Bot:
                 if brk_every > 0 and (time.monotonic() - last_break_at) >= brk_every * 60:
                     self.status('human_break_wait', minutes=brk_dur,
                                 reason=f'Scheduled {brk_dur}m human-like break')
-                    sleep_fn(brk_dur * 60)
+                    _scheduled_sleep(brk_dur * 60)
                     last_break_at = time.monotonic()
-                    storage = self.home_storage()
+                    storage = None
                     since_check = 0
                     potential_gold = potential_elixir = 0
                     continue
+            if storage is None:
+                storage = self.home_storage()
             decision = decide(storage)
             if decision.action == 'stop':
                 standby = bool(
@@ -1145,9 +1164,8 @@ class Bot:
                         storage=asdict(storage),
                         reason='Storages full with 0 builders; checking again in 20m',
                     )
-                    sleep_fn = getattr(self, '_interruptible_sleep', self._sleep)
-                    sleep_fn(int(self.config.get('standby_poll_seconds', 1200)))
-                    storage = self.home_storage()
+                    _scheduled_sleep(int(self.config.get('standby_poll_seconds', 1200)))
+                    storage = None
                     since_check = 0
                     potential_gold = potential_elixir = 0
                     continue

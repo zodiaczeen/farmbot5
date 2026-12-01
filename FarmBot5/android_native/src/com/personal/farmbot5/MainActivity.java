@@ -34,6 +34,7 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
+import android.webkit.JavascriptInterface;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
@@ -55,8 +56,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 543;
-    private static final String APP_VERSION_NAME = "5.4.3";
+    private static final int APP_VERSION_CODE = 544;
+    private static final String APP_VERSION_NAME = "5.4.4";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
     private static final int PANEL_BG = Color.parseColor("#1A1526");
@@ -179,6 +180,35 @@ public class MainActivity extends Activity {
         handleIncomingIntent(intent);
     }
 
+    private void saveServerUrl(String newBaseUrl) {
+        String clean = newBaseUrl == null ? "" : newBaseUrl.trim();
+        while (clean.endsWith("/")) clean = clean.substring(0, clean.length() - 1);
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String prev = prefs.getString(KEY_URL, "");
+        if (prev == null) prev = "";
+        while (prev.endsWith("/")) prev = prev.substring(0, prev.length() - 1);
+        SharedPreferences.Editor ed = prefs.edit().putString(KEY_URL, clean);
+        if (!prev.isEmpty() && !prev.equalsIgnoreCase(clean)) {
+            // Never carry pairing credentials or alert cursors over to a different server!
+            ed.remove(AlertService.KEY_COOKIE)
+              .remove(AlertService.KEY_LAST_ALERT_ID)
+              .remove(AlertService.KEY_ALERT_EPOCH);
+            try { stopService(new Intent(this, AlertService.class)); } catch (Exception ignored) {}
+            AlertPollJobService.cancel(this);
+        }
+        ed.apply();
+    }
+
+    private class NativeBridge {
+        @JavascriptInterface
+        public void onPaired() {
+            runOnUiThread(() -> {
+                CookieManager.getInstance().flush();
+                syncAlertServiceCookie(currentUrl);
+            });
+        }
+    }
+
     private boolean handleIncomingIntent(Intent intent) {
         if (intent == null || intent.getData() == null) return false;
         Uri data = intent.getData();
@@ -188,7 +218,7 @@ public class MainActivity extends Activity {
             if (u != null && !u.trim().isEmpty()) {
                 String cleanBase = u.trim();
                 while (cleanBase.endsWith("/")) cleanBase = cleanBase.substring(0, cleanBase.length() - 1);
-                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_URL, cleanBase).apply();
+                saveServerUrl(cleanBase);
                 urlInput.setText(cleanBase);
                 String target = (k != null && !k.trim().isEmpty())
                     ? cleanBase + "/?pair=" + Uri.encode(k.trim())
@@ -376,6 +406,7 @@ public class MainActivity extends Activity {
         CookieManager cm = CookieManager.getInstance();
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);
+        webView.addJavascriptInterface(new NativeBridge(), "FarmBotNative");
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -565,7 +596,7 @@ public class MainActivity extends Activity {
             // Strip ?pair= when saving permanent base URL, but load full magic link once to auto-pair!
             String baseUrl = parsed.getScheme() + "://" + parsed.getAuthority();
             setupError.setVisibility(View.GONE);
-            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_URL, baseUrl).apply();
+            saveServerUrl(baseUrl);
             currentUrl = baseUrl;
             pageHadError = false;
             setupView.setVisibility(View.GONE);
@@ -683,11 +714,15 @@ public class MainActivity extends Activity {
                     .edit()
                     .putString(AlertService.KEY_COOKIE, cookie)
                     .apply();
+                AlertPollJobService.schedule(this);
                 Intent svc = new Intent(this, AlertService.class);
-                if (Build.VERSION.SDK_INT >= 26) {
-                    startForegroundService(svc);
-                } else {
-                    startService(svc);
+                try {
+                    if (Build.VERSION.SDK_INT >= 26) {
+                        startForegroundService(svc);
+                    } else {
+                        startService(svc);
+                    }
+                } catch (Exception ignored) {
                 }
                 if (!updateChecked) {
                     updateChecked = true;
@@ -959,6 +994,10 @@ public class MainActivity extends Activity {
         super.onResume();
         if (wasBackgrounded && getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false)) {
             showBiometricGate();
+        }
+        // Re-ensure live alert service is running when user returns to app (e.g. after Android 15 6h FGS timeout)
+        if (!currentUrl.isEmpty() && FarmBotApi.getCookie(this).contains("fb_session=")) {
+            syncAlertServiceCookie(currentUrl);
         }
     }
 

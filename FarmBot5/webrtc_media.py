@@ -73,8 +73,14 @@ def _detect_local_ips():
 
 
 def stream_key_for(target, quality='hd'):
-    """Convert ('emu:emulator-5554', 'hd') -> 'emu_emulator-5554_hd'."""
-    q = 'sd' if str(quality).lower() in ('sd', 'quad', 'low') else 'hd'
+    """Convert ('emu:emulator-5554', 'hd'|'md'|'sd') -> 'emu_emulator-5554_<tier>'."""
+    ql = str(quality).lower()
+    if ql in ('sd', 'quad', 'low', '360'):
+        q = 'sd'
+    elif ql in ('md', '720'):
+        q = 'md'
+    else:
+        q = 'hd'
     clean = re.sub(r'[^a-zA-Z0-9_-]+', '_', str(target)).strip('_')
     return f'{clean}_{q}'
 
@@ -149,10 +155,14 @@ class WebRTCMediaManager:
             # HD: 1080p 60 FPS for full-screen interactive control
             hd_key = stream_key_for(tgt, 'hd')
             hd_cmd = f'exec:{py} {script} --target {tgt} --width 1920 --height 1080 --fps 60 --bitrate 4800 --encoder {enc} --rtsp {{output}}'
+            # MD: 1280x720 30 FPS (1800 kbps) for crisp 720p HD Quad View
+            md_key = stream_key_for(tgt, 'md')
+            md_cmd = f'exec:{py} {script} --target {tgt} --width 1280 --height 720 --fps 30 --bitrate 1800 --encoder {enc} --rtsp {{output}}'
             # SD: 640x360 30 FPS (750 kbps) for instant-start, silky-smooth 4-screen mobile Quad View
             sd_key = stream_key_for(tgt, 'sd')
             sd_cmd = f'exec:{py} {script} --target {tgt} --width 640 --height 360 --fps 30 --bitrate 750 --encoder {enc} --rtsp {{output}}'
             lines.append(f'  {hd_key}: {json.dumps(hd_cmd)}')
+            lines.append(f'  {md_key}: {json.dumps(md_cmd)}')
             lines.append(f'  {sd_key}: {json.dumps(sd_cmd)}')
         return '\n'.join(lines) + '\n'
 

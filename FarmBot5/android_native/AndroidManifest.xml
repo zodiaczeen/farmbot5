@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.personal.farmbot5"
-    android:versionCode="543"
-    android:versionName="5.4.3">
+    android:versionCode="544"
+    android:versionName="5.4.4">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -48,6 +48,11 @@
             android:foregroundServiceType="dataSync" />
 
         <service
+            android:name=".AlertPollJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+
+        <service
             android:name=".FarmBotTileService"
             android:exported="true"
             android:icon="@drawable/ic_tile"
@@ -64,9 +69,6 @@
             android:label="FarmBot 5 Live">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
-                <action android:name="com.personal.farmbot5.WIDGET_REFRESH" />
-                <action android:name="com.personal.farmbot5.WIDGET_PAUSE" />
-                <action android:name="com.personal.farmbot5.WIDGET_RESUME" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

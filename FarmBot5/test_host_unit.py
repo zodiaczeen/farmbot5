@@ -15,6 +15,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+
 from host import Controller, Handler, discover_worker_python, probe_python
 
 ASTRA = Path(__file__).resolve().parent.parent / 'astra'
@@ -389,9 +393,90 @@ class HostStep2Tests(unittest.TestCase):
             {'runtime_seconds': 600, 'loot_gold': 10_000_000, 'bonus_gold': 0, 'loot_elixir': 0, 'bonus_elixir': 0},
         ))
 
-        # Decision timeline records scouting & wall decisions cleanly
+        # Decision timeline records scouting & wall decisions cleanly (including fractional M wall costs)
         self.ctrl._record_timeline_event(self.s0, 'scouting', {'attempt': 2, 'gold': 600000, 'elixir': 500000, 'accepted': True})
         self.assertTrue(any('Accepted base #2' in x['detail'] for x in self.ctrl.timelines[self.s0]))
+        self.ctrl._record_timeline_event(self.s0, 'wall_upgraded', {'count': 1, 'resource': 'gold', 'cost': 4_500_000})
+        self.assertTrue(any('4.5M' in x['detail'] for x in self.ctrl.timelines[self.s0]))
+
+    def test_v544_audit_regressions(self):
+        import host as host_mod
+        import webrtc_media
+
+        # 1. Stopped account with purchase_pending must NOT block Resume All on another paused account
+        self.ctrl.action(self.s0, 'start')
+        self.ctrl.action(self.s0, 'pause')
+        self.ctrl.ctl(self.s1).mkdir(parents=True, exist_ok=True)
+        (self.ctrl.ctl(self.s1) / 'purchase_pending').write_text('pending', encoding='utf-8')
+        try:
+            self.ctrl.action_all('resume')
+            self.assertTrue(self.ctrl.running(self.s0))
+            self.assertFalse((self.ctrl.ctl(self.s0) / 'pause').exists())
+            self.assertFalse(self.ctrl.running(self.s1))
+        finally:
+            (self.ctrl.ctl(self.s1) / 'purchase_pending').unlink(missing_ok=True)
+            self.ctrl.stop_all(wait=True, timeout=2.0, force=True)
+
+        # 2. Timed-out git check never returns ok=True / up_to_date=True
+        with patch.object(self.ctrl, '_repo_dir', return_value=self.root), \
+             patch('host.shutil.which', return_value='git'), \
+             patch('host.subprocess.run', side_effect=subprocess.TimeoutExpired(['git'], 15)):
+            res = self.ctrl.check_for_updates()
+            self.assertFalse(res['ok'])
+            self.assertFalse(res['up_to_date'])
+
+        # 3. apply_update aborts restart if a worker starts while git pull is running
+        def _pull_while_worker_starts(*args, **kwargs):
+            self.ctrl.action(self.s0, 'start')
+            return SimpleNamespace(returncode=0, stdout='Already up to date.', stderr='')
+
+        try:
+            with patch.object(self.ctrl, '_repo_dir', return_value=self.root), \
+                 patch('host.shutil.which', return_value='git'), \
+                 patch('host.subprocess.run', side_effect=_pull_while_worker_starts):
+                with self.assertRaises(ValueError):
+                    self.ctrl.apply_update(restart=True)
+        finally:
+            self.ctrl.stop_all(wait=True, timeout=2.0, force=True)
+
+        # 4. /api/apk/version must NOT advertise an unverified APK without .apk.json sidecar
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            (td / 'FarmBot5.apk').write_bytes(b'fake-apk-bytes')
+            with patch.object(host_mod, 'HERE', td):
+                st, body, _ = dispatch(self.ctrl, 'GET', '/api/apk/version', headers=self.auth)
+                self.assertEqual(st, 200)
+                info = json.loads(body)
+                self.assertFalse(info['available'])
+                self.assertEqual(info['version_code'], 0)
+                self.assertEqual(info['version_name'], '')
+
+        # 5. Watchdog re-checks purchase_pending right before reboot (no race)
+        self.ctrl.action(self.s0, 'start')
+        self.ctrl.ldconsole = 'ldconsole.exe'
+        self.ctrl._watchdog_misses[self.s0] = 1
+        def _probe_starts_purchase(serial, adb):
+            (self.ctrl.ctl(serial) / 'purchase_pending').write_text('pending', encoding='utf-8')
+            return False
+        try:
+            with patch.object(self.ctrl, '_probe_emulator_health', side_effect=_probe_starts_purchase), \
+                 patch('host.subprocess.Popen') as mock_popen:
+                self.ctrl._watchdog_tick('adb')
+                mock_popen.assert_not_called()
+        finally:
+            (self.ctrl.ctl(self.s0) / 'purchase_pending').unlink(missing_ok=True)
+            self.ctrl.stop_all(wait=True, timeout=2.0, force=True)
+
+        # 6. WebRTC 720p ('md') maps to its own 1280x720 stream preset distinct from 360p ('sd')
+        self.assertEqual(webrtc_media.stream_key_for('emu:emulator-5554', 'sd'), 'emu_emulator-5554_sd')
+        self.assertEqual(webrtc_media.stream_key_for('emu:emulator-5554', 'md'), 'emu_emulator-5554_md')
+        self.assertEqual(webrtc_media.stream_key_for('emu:emulator-5554', 'hd'), 'emu_emulator-5554_hd')
+        mgr = webrtc_media.WebRTCMediaManager(self.root, sys.executable)
+        with patch.object(mgr, '_detect_encoder_once', return_value='x264'):
+            yml = mgr._build_yaml()
+        self.assertIn('emu_emulator-5554_md:', yml)
+        self.assertIn('--width 1280 --height 720', yml)
+        self.assertIn('--width 640 --height 360', yml)
 
 
 if __name__ == '__main__':

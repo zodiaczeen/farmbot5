@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 543
-APK_VERSION_NAME = '5.4.3'
+APK_VERSION_CODE = 544
+APK_VERSION_NAME = '5.4.4'
 
 
 def _fc():
@@ -633,20 +633,23 @@ class Controller:
             running = []
             stopped = []
             for serial in self.serials:
-                controls = self.ctl(serial)
-                if (controls / 'purchase_pending').exists():
-                    raise ValueError(f'{serial}: Unverified wall purchase pending; inspect and clear first.')
                 if self.running(serial):
-                    if (controls / 'stop').exists():
-                        raise ValueError(f'{serial}: Worker is stopping; wait until it exits.')
                     running.append(serial)
                 else:
                     stopped.append(serial)
+
+            # Resume All must ONLY inspect and resume already-running (paused) workers;
+            # a purchase_pending marker or invalid profile on a stopped account must NOT block resuming another account!
+            targets = running if action == 'resume' else stopped
+            for serial in targets:
+                controls = self.ctl(serial)
+                if (controls / 'purchase_pending').exists():
+                    raise ValueError(f'{serial}: Unverified wall purchase pending; inspect and clear first.')
+                if serial in running and (controls / 'stop').exists():
+                    raise ValueError(f'{serial}: Worker is stopping; wait until it exits.')
                 self.validate(self.profile(serial))
 
             try:
-                # Resume All must ONLY resume already-running (paused) workers; never start stopped accounts!
-                targets = running if action == 'resume' else stopped
                 for serial in targets:
                     previous = self.procs.get(serial)
                     restore_pause = (serial in running and (self.ctl(serial) / 'pause').exists())
@@ -1162,7 +1165,7 @@ class Controller:
             cnt = event.get('count', 1)
             res = event.get('resource', '')
             cost = int(event.get('cost') or 0)
-            detail = f'Upgraded {cnt} wall(s) using {res} ({cost // 1000000:.1f}M)'
+            detail = f'Upgraded {cnt} wall(s) using {res} ({cost / 1000000.0:.1f}M)'
         elif state == 'early_end_battle':
             detail = str(event.get('reason') or 'Ended raid early')
         elif event.get('error'):
@@ -1399,6 +1402,81 @@ class Controller:
                 pass
         return info
 
+    def _probe_emulator_health(self, s, adb):
+        """Return True if emulator ADB responds AND active game/worker is not frozen."""
+        try:
+            st = subprocess.run(
+                [adb, '-s', s, 'get-state'],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if st.returncode != 0 or st.stdout.strip() != 'device':
+                return False
+            # Also verify Android shell + Clash of Clans activity/responsiveness isn't hung.
+            win = subprocess.run(
+                [adb, '-s', s, 'shell', 'dumpsys', 'window', 'windows'],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if win.returncode != 0 or not win.stdout.strip():
+                return False
+        except Exception:
+            return False
+        # Check worker status heartbeat staleness for active (non-paused/non-waiting) states.
+        st_path = self.status_path(s)
+        try:
+            if st_path.is_file():
+                age = time.time() - st_path.stat().st_mtime
+                if age > 240:
+                    ev = self.load(st_path, {})
+                    cur_state = str(ev.get('state') or '')
+                    idle_states = {
+                        'paused_by_user', 'paused_human', 'paused_error', 'waiting_internet',
+                        'waiting_attack_cooldown', 'standby_waiting_builder', 'quiet_hours_wait',
+                        'human_break_wait', 'stopped', 'finished',
+                    }
+                    if cur_state not in idle_states:
+                        return False
+        except Exception:
+            pass
+        return True
+
+    def _watchdog_tick(self, adb):
+        """Run one watchdog pass across all serials (safe against purchase_pending races)."""
+        for s in list(self.serials):
+            if not self.running(s) or (self.ctl(s) / 'purchase_pending').exists():
+                self._watchdog_misses[s] = 0
+                continue
+            ok = self._probe_emulator_health(s, adb)
+            if ok:
+                self._watchdog_misses[s] = 0
+                continue
+            self._watchdog_misses[s] = self._watchdog_misses.get(s, 0) + 1
+            if self._watchdog_misses[s] >= 2:
+                # Re-check purchase_pending and running state under lock RIGHT before rebooting!
+                with self.lock:
+                    if not self.running(s) or (self.ctl(s) / 'purchase_pending').exists():
+                        self._watchdog_misses[s] = 0
+                        continue
+                    self._watchdog_misses[s] = 0
+                    port = int(str(s).split('-')[-1])
+                    idx = max(0, (port - 5554) // 2)
+                    self.logs[s].append(f'Watchdog: {s} unresponsive/frozen for 3m; rebooting LDPlayer instance {idx}')
+                try:
+                    self.push_alert(
+                        'watchdog_reboot',
+                        f'FarmBot 5 · Watchdog Reboot ({self.names.get(s) or s})',
+                        f'{s} was unresponsive or frozen for 3 minutes; automatically rebooting LDPlayer instance {idx}.',
+                        serial=s,
+                    )
+                    subprocess.Popen([self.ldconsole, 'reboot', '--index', str(idx)], creationflags=CREATE_NO_WINDOW)
+                except Exception:
+                    pass
+
     def _watchdog_loop(self):
         """Optional LDPlayer freeze watchdog (runs quietly every 90s when enabled)."""
         while True:
@@ -1408,41 +1486,7 @@ class Controller:
             adb = self.cfg.get('adb') or 'adb'
             if not (Path(adb).is_file() or shutil.which(adb)):
                 continue
-            for s in list(self.serials):
-                if not self.running(s) or (self.ctl(s) / 'purchase_pending').exists():
-                    self._watchdog_misses[s] = 0
-                    continue
-                try:
-                    st = subprocess.run(
-                        [adb, '-s', s, 'get-state'],
-                        capture_output=True,
-                        text=True,
-                        timeout=4,
-                        creationflags=CREATE_NO_WINDOW,
-                    )
-                    ok = st.returncode == 0 and st.stdout.strip() == 'device'
-                except Exception:
-                    ok = False
-                if ok:
-                    self._watchdog_misses[s] = 0
-                    continue
-                self._watchdog_misses[s] = self._watchdog_misses.get(s, 0) + 1
-                if self._watchdog_misses[s] >= 2:
-                    self._watchdog_misses[s] = 0
-                    try:
-                        port = int(str(s).split('-')[-1])
-                        idx = max(0, (port - 5554) // 2)
-                        with self.lock:
-                            self.logs[s].append(f'Watchdog: {s} unresponsive for 3m; rebooting LDPlayer instance {idx}')
-                        self.push_alert(
-                            'watchdog_reboot',
-                            f'FarmBot 5 · Watchdog Reboot ({self.names.get(s) or s})',
-                            f'{s} was unresponsive for 3 minutes; automatically rebooting LDPlayer instance {idx}.',
-                            serial=s,
-                        )
-                        subprocess.Popen([self.ldconsole, 'reboot', '--index', str(idx)], creationflags=CREATE_NO_WINDOW)
-                    except Exception:
-                        pass
+            self._watchdog_tick(adb)
 
     def list_highlights(self, serial):
         s = self.check(serial)
@@ -1546,6 +1590,8 @@ class Controller:
                 ),
             )
         except Exception as exc:
+            info['ok'] = False
+            info['up_to_date'] = False
             info['message'] = f'Update check failed: {exc}'
         return info
 
@@ -1566,7 +1612,7 @@ class Controller:
         src_fb = repo / 'FarmBot5'
         synced = []
         if src_fb.is_dir() and src_fb.resolve() != HERE.resolve():
-            for rel in ('host.py', 'fast_capture.py', 'webrtc_media.py', 'webrtc_source.py', 'FarmBot5.apk', 'web/index.html', 'web/app.js', 'web/style.css'):
+            for rel in ('host.py', 'fast_capture.py', 'webrtc_media.py', 'webrtc_source.py', 'FarmBot5.apk', 'FarmBot5.apk.json', 'web/index.html', 'web/app.js', 'web/style.css'):
                 sp = src_fb / rel
                 dp = HERE / rel
                 if sp.is_file():
@@ -1575,7 +1621,10 @@ class Controller:
                     synced.append(rel)
         restarting = False
         if restart and os.name == 'nt':
-            restarting = True
+            with self.lock:
+                if any(self.running(s) for s in self.serials):
+                    raise ValueError('A worker started during the update pull; restart aborted to protect the running worker.')
+                restarting = True
             exe = HERE / 'FarmBot5.exe'
             def _relaunch():
                 time.sleep(0.8)
@@ -2601,8 +2650,11 @@ class Handler(BaseHTTPRequestHandler):
                         except Exception:
                             avail = False
                     else:
-                        v_code = APK_VERSION_CODE
-                        v_name = APK_VERSION_NAME
+                        # Never advertise an unverified APK without a matching SHA-256 metadata sidecar.
+                        avail = False
+                        v_code = 0
+                        v_name = ''
+                        size = 0
                 self.send(200, {
                     'version_code': v_code,
                     'version_name': v_name,
