@@ -3,12 +3,14 @@ package com.personal.farmbot5;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.app.PendingIntent;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageInstaller;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -24,6 +26,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.Environment;
+import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -56,8 +59,9 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 544;
-    private static final String APP_VERSION_NAME = "5.4.4";
+    private static final int APP_VERSION_CODE = 545;
+    private static final String APP_VERSION_NAME = "5.4.5";
+    private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
     private static final int PANEL_BG = Color.parseColor("#1A1526");
@@ -760,59 +764,119 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void registerApkDownloadReceiver() {
+    private void registerApkInstallReceiver() {
         if (downloadCompleteReceiver != null) return;
         downloadCompleteReceiver = new BroadcastReceiver() {
             @Override
             public void onReceive(Context context, Intent intent) {
-                long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L);
-                if (id != -1L && id == pendingUpdateDownloadId) {
-                    try {
-                        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-                        Uri apkUri = dm != null ? dm.getUriForDownloadedFile(id) : null;
-                        if (apkUri != null) {
-                            Intent install = new Intent(Intent.ACTION_VIEW);
-                            install.setDataAndType(apkUri, "application/vnd.android.package-archive");
-                            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                            startActivity(install);
+                if (intent == null || !ACTION_INSTALL_STATUS.equals(intent.getAction())) return;
+                int status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE);
+                if (status == PackageInstaller.STATUS_PENDING_USER_ACTION) {
+                    Intent confirm = intent.getParcelableExtra(Intent.EXTRA_INTENT);
+                    if (confirm != null) {
+                        confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        try {
+                            startActivity(confirm);
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this, "Could not open installer: " + e.getMessage(), Toast.LENGTH_LONG).show();
                         }
-                    } catch (Exception e) {
-                        Toast.makeText(MainActivity.this, "Tap the download notification to finish installing.", Toast.LENGTH_LONG).show();
                     }
+                } else if (status == PackageInstaller.STATUS_SUCCESS) {
+                    Toast.makeText(MainActivity.this, "FarmBot 5 updated!", Toast.LENGTH_SHORT).show();
+                } else if (status != PackageInstaller.STATUS_FAILURE_ABORTED) {
+                    String err = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE);
+                    updateBanner.setVisibility(View.VISIBLE);
+                    Toast.makeText(MainActivity.this, "Update failed" + (err != null && !err.isEmpty() ? ": " + err : ""), Toast.LENGTH_LONG).show();
+                } else {
+                    updateBanner.setVisibility(View.VISIBLE);
                 }
             }
         };
-        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        IntentFilter filter = new IntentFilter(ACTION_INSTALL_STATUS);
         if (Build.VERSION.SDK_INT >= 33) {
-            registerReceiver(downloadCompleteReceiver, filter, Context.RECEIVER_EXPORTED);
+            registerReceiver(downloadCompleteReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
         } else {
             registerReceiver(downloadCompleteReceiver, filter);
         }
     }
 
     private void downloadApkUpdate() {
-        try {
-            registerApkDownloadReceiver();
-            String base = FarmBotApi.getCleanBaseUrl(this);
-            String cookie = FarmBotApi.getCookie(this);
-            if (base.isEmpty()) return;
-            String dlUrl = base + "/api/apk/download";
-            DownloadManager.Request req = new DownloadManager.Request(Uri.parse(dlUrl));
-            if (!cookie.isEmpty()) req.addRequestHeader("Cookie", cookie);
-            req.setTitle("FarmBot 5 Update");
-            req.setDescription("Downloading latest FarmBot 5 APK...");
-            req.setMimeType("application/vnd.android.package-archive");
-            req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "FarmBot5-update.apk");
-            DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
-            if (dm != null) {
-                pendingUpdateDownloadId = dm.enqueue(req);
-                updateBanner.setVisibility(View.GONE);
-                Toast.makeText(this, "Downloading update... installer will open automatically.", Toast.LENGTH_LONG).show();
+        if (Build.VERSION.SDK_INT >= 26 && !getPackageManager().canRequestPackageInstalls()) {
+            Toast.makeText(this, "Enable 'Allow from this source' for FarmBot 5, then tap Update again.", Toast.LENGTH_LONG).show();
+            try {
+                Intent perm = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
+                startActivity(perm);
+            } catch (Exception e) {
+                Toast.makeText(this, "Open Android Settings -> Apps -> FarmBot 5 -> Install unknown apps -> Allow.", Toast.LENGTH_LONG).show();
             }
-        } catch (Exception e) {
-            Toast.makeText(this, "Update download failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            return;
         }
+        registerApkInstallReceiver();
+        String base = FarmBotApi.getCleanBaseUrl(this);
+        String cookie = FarmBotApi.getCookie(this);
+        if (base.isEmpty()) {
+            Toast.makeText(this, "PC URL not configured.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        updateBanner.setVisibility(View.GONE);
+        Toast.makeText(this, "Downloading update...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            java.net.HttpURLConnection conn = null;
+            PackageInstaller.Session session = null;
+            try {
+                java.net.URL u = new java.net.URL(base + "/api/apk/download");
+                conn = (java.net.HttpURLConnection) u.openConnection();
+                conn.setConnectTimeout(10000);
+                conn.setReadTimeout(30000);
+                conn.setRequestMethod("GET");
+                if (!cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+                int code = conn.getResponseCode();
+                if (code != 200) {
+                    throw new java.io.IOException("PC returned HTTP " + code);
+                }
+                java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[16384];
+                try (java.io.InputStream in = conn.getInputStream()) {
+                    int n;
+                    while ((n = in.read(buf)) > 0) baos.write(buf, 0, n);
+                }
+                byte[] apkBytes = baos.toByteArray();
+                if (apkBytes.length < 4096) {
+                    throw new java.io.IOException("Downloaded APK is invalid (" + apkBytes.length + " bytes)");
+                }
+                PackageInstaller pi = getPackageManager().getPackageInstaller();
+                PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(
+                    PackageInstaller.SessionParams.MODE_FULL_INSTALL);
+                params.setAppPackageName(getPackageName());
+                int sessionId = pi.createSession(params);
+                session = pi.openSession(sessionId);
+                try (java.io.OutputStream out = session.openWrite("farmbot5_update.apk", 0, apkBytes.length)) {
+                    out.write(apkBytes);
+                    session.fsync(out);
+                }
+                Intent statusIntent = new Intent(ACTION_INSTALL_STATUS);
+                statusIntent.setPackage(getPackageName());
+                int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (Build.VERSION.SDK_INT >= 31) {
+                    flags |= PendingIntent.FLAG_MUTABLE;
+                }
+                PendingIntent callback = PendingIntent.getBroadcast(this, 4401, statusIntent, flags);
+                session.commit(callback.getIntentSender());
+                session.close();
+                session = null;
+            } catch (Exception e) {
+                if (session != null) {
+                    try { session.abandon(); } catch (Exception ignored) {}
+                }
+                final String msg = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                runOnUiThread(() -> {
+                    updateBanner.setVisibility(View.VISIBLE);
+                    Toast.makeText(MainActivity.this, "Update download failed: " + msg, Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "FarmBot5-ApkUpdater").start();
     }
 
     private void toggleBiometricLock() {
