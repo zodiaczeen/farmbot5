@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <title>FarmBot 5 · Control Center</title>
-  <link rel="stylesheet" href="/style.css?v=54">
+  <link rel="stylesheet" href="/style.css?v=543">
 </head>
 <body>
   <header>
@@ -381,21 +381,20 @@
               </div>
             </div>
           </div>
-
-          <div class="panel">
-            <h2>Updates &amp; PC automation</h2>
-            <p class="small-note">Pull updates from GitHub without manually restarting the app, enable boot auto-start, or control PC power when workers are idle.</p>
-            <div class="actions">
-              <button id="checkPcUpdateBtn" type="button">Check for updates</button>
-              <button id="applyPcUpdateBtn" class="accent-outline" type="button" hidden>Pull &amp; Hot-Reload PC</button>
-            </div>
-            <p id="updateStatusLine" class="hint-line"></p>
-            <div class="actions" style="margin-top:10px;">
-              <button id="toggleAutostartBtn" class="secondary" type="button">Windows auto-start</button>
-              <button id="toggleWatchdogBtn" class="secondary" type="button">LDPlayer watchdog</button>
-              <button id="lockPcBtn" class="secondary" type="button">Lock PC</button>
-              <button id="sleepPcBtn" class="danger-outline" type="button">Sleep PC</button>
-            </div>
+        </div>
+        <div class="panel">
+          <h2>Updates &amp; PC automation</h2>
+          <p class="small-note">Pull updates from GitHub without manually restarting the app, enable boot auto-start, or control PC power when workers are idle.</p>
+          <div class="actions">
+            <button id="checkPcUpdateBtn" type="button">Check for updates</button>
+            <button id="applyPcUpdateBtn" class="accent-outline" type="button" hidden>Pull &amp; Hot-Reload PC</button>
+          </div>
+          <p id="updateStatusLine" class="hint-line"></p>
+          <div class="actions" style="margin-top:10px;">
+            <button id="toggleAutostartBtn" class="secondary" type="button">Windows auto-start</button>
+            <button id="toggleWatchdogBtn" class="secondary" type="button">LDPlayer watchdog</button>
+            <button id="lockPcBtn" class="secondary" type="button">Lock PC</button>
+            <button id="sleepPcBtn" class="danger-outline" type="button">Sleep PC</button>
           </div>
         </div>
         <div class="panel">

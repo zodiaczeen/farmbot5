@@ -21,8 +21,11 @@
   box-sizing: border-box;
 }
 
+html,
 body {
   margin: 0;
+  overflow-x: hidden;
+  max-width: 100%;
   background: radial-gradient(ellipse at top right, var(--bg-accent) 0%, transparent 52%), var(--bg);
   color: var(--white);
   font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -75,6 +78,9 @@ header {
   font-weight: 650;
   color: var(--purple);
   user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .timeline-list {
@@ -124,21 +130,6 @@ header {
 .highlight-meta {
   padding: 8px 10px;
   font-size: 12px;
-}
-
-@media (max-width: 640px) {
-  .brand strong {
-    font-size: 17px;
-  }
-  .logo {
-    width: 34px;
-    height: 34px;
-    font-size: 20px;
-  }
-  .tag {
-    padding: 4px 9px;
-    font-size: 11px;
-  }
 }
 
 .brand {
@@ -1229,7 +1220,8 @@ footer {
 @media (max-width: 980px) {
   .strategy-layout,
   .analytics-grid,
-  .diag-grid {
+  .diag-grid,
+  .accounts {
     grid-template-columns: 1fr;
   }
   .metrics {
@@ -1242,7 +1234,20 @@ footer {
     padding: 12px;
   }
   header {
-    padding: 12px 14px;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+  .brand strong {
+    font-size: 17px;
+  }
+  .logo {
+    width: 34px;
+    height: 34px;
+    font-size: 20px;
+  }
+  .tag {
+    padding: 4px 9px;
+    font-size: 11px;
   }
   .accounts,
   .formgrid,

@@ -428,15 +428,16 @@ function renderOverview() {
 
     q('metrics').innerHTML = renderMetricGrid(overviewMetricPairs(a.current));
   }
+  tickOverviewPreviews();
 }
 
 // Smooth live ~3 FPS Overview card refresh (zero flicker, automatic preview.jpg fallback, never broken img icon!)
 const overviewInFlight = new Set();
-setInterval(() => {
+function tickOverviewPreviews() {
   if (page !== 'overview' || document.visibilityState !== 'visible' || !data || !data.accounts) return;
   for (const a of data.accounts) {
     if (overviewInFlight.has(a.serial)) continue;
-    const card = document.querySelector(`[data-card="${CSS.escape(a.serial)}"]`);
+    const card = overviewCardsBuilt.get(a.serial) || document.querySelector(`[data-serial="${CSS.escape(a.serial)}"]`);
     if (!card) continue;
     const imgEl = card.querySelector('[data-field="previewImg"]');
     const emptyEl = card.querySelector('[data-field="previewEmpty"]');
@@ -453,7 +454,6 @@ setInterval(() => {
       overviewInFlight.delete(a.serial);
     };
     loader.onerror = () => {
-      // Seamless fallback to worker's latest saved preview.jpg if Win32/ADB live capture fails
       if (imgEl.hidden && a.preview_mtime != null) {
         const fbUrl = `/api/preview?serial=${encodeURIComponent(a.serial)}&m=${encodeURIComponent(a.preview_mtime)}`;
         const fb = new Image();
@@ -473,7 +473,8 @@ setInterval(() => {
     };
     loader.src = liveUrl;
   }
-}, 350);
+}
+setInterval(tickOverviewPreviews, 450);
 
 // All 4 Screens Live Quad View & Hardware 60 FPS WebRTC + H.264 WebCodecs Fallback
 const SUPPORTS_WEBCODECS =

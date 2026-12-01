@@ -215,9 +215,9 @@ class Shell(QMainWindow):
         self.qt = None
         self.cookie_loaded = False
 
-        self.setWindowTitle('FarmBot 5.2 | Control Center')
-        self.resize(1280, 860)
-        self.setMinimumSize(760, 540)
+        self.setWindowTitle('FarmBot 5.4 | Control Center')
+        self.resize(1180, 820)
+        self.setMinimumSize(420, 420)
 
         self.url = QUrl(f'http://127.0.0.1:{self.port}/')
         self.view = QWebEngineView()
