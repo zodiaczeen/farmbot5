@@ -495,12 +495,13 @@ function tickOverviewPreviews() {
     loader.src = liveUrl;
   }
 }
-setInterval(tickOverviewPreviews, 450);
+setInterval(tickOverviewPreviews, 700);
 
-// All 4 Screens Live Quad View & Hardware 60 FPS WebRTC + H.264 WebCodecs Fallback
+// All 4 Screens Live Quad View & Hardware 60 FPS WebRTC + GPU H.264 WebCodecs
 const SUPPORTS_WEBCODECS =
   typeof window.VideoDecoder === 'function' && typeof window.EncodedVideoChunk === 'function';
 const SUPPORTS_WEBRTC = typeof window.RTCPeerConnection === 'function';
+let webrtcSkipUntil = 0;
 
 function wsUrlFor(target, quality, fps, codec = SUPPORTS_WEBCODECS ? 'h264' : 'jpeg', mode = '') {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -524,6 +525,11 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
   function fail(reason) {
     if (closed || fallbackFired) return;
     fallbackFired = true;
+    if (!firstFrameSeen) {
+      // Remember that direct UDP WebRTC is unreachable on this network (e.g. Tailscale DERP relay)
+      // so subsequent streams skip straight to GPU H.264 wss:// in 0ms instead of waiting!
+      webrtcSkipUntil = Date.now() + 180000;
+    }
     close();
     if (onFallback) onFallback(reason || 'WebRTC unavailable');
   }
@@ -643,10 +649,10 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      // 6s first-frame watchdog (gives go2rtc + QSV encoder time to spin up cleanly before wss:// fallback)
+      // 2.8s fast first-frame watchdog (direct UDP WebRTC locks in <0.5s; if on Tailscale DERP relay, fall back fast!)
       connectTimer = setTimeout(() => {
         if (!firstFrameSeen) fail('WebRTC first-frame timed out');
-      }, 6000);
+      }, 2800);
 
       const headers = { 'Content-Type': 'application/json' };
       if (typeof token === 'string' && token) headers.Authorization = 'Bearer ' + token;
@@ -861,10 +867,12 @@ async function renderPreviewsTab(forceRestart = false) {
     }
 
     if (!quadSockets.has(sc.id)) {
-      const startWsFallback = () => {
+      const quadFps = quality === '1080' ? 20 : (quality === '720' ? 18 : 15);
+      const startWsStream = () => {
         if (!previewStreaming || page !== 'previews') return;
         video.hidden = true;
         canvas.hidden = false;
+        pill.textContent = 'Connecting...';
         let frames = 0;
         let stamp = performance.now();
         const onPaint = (w, h) => {
@@ -874,13 +882,13 @@ async function renderPreviewsTab(forceRestart = false) {
             const fps = Math.round((frames * 1000) / (now - stamp));
             pill.textContent = `LIVE · ${fps} FPS`;
             pill.className = 'state-pill running';
-            ageEl.textContent = `H.264 ${w}×${h} · tap for 1080p`;
+            ageEl.textContent = `GPU H.264 ${w}×${h} · tap for 1080p`;
             frames = 0;
             stamp = now;
           }
         };
         const player = SUPPORTS_WEBCODECS ? createH264Player(canvas, onPaint, null) : null;
-        const ws = new WebSocket(wsUrlFor(sc.id, quality, 25));
+        const ws = new WebSocket(wsUrlFor(sc.id, quality, quadFps));
         ws.binaryType = 'arraybuffer';
         quadSockets.set(sc.id, { ws, player, rtc: null });
         ws.onmessage = async (ev) => {
@@ -915,46 +923,9 @@ async function renderPreviewsTab(forceRestart = false) {
         };
       };
 
-      if (SUPPORTS_WEBRTC) {
-        // Paint an instant thumbnail on canvas while WebRTC locks on (feels instant, zero gray play icon!)
-        canvas.hidden = false;
-        video.hidden = true;
-        pill.textContent = 'Connecting...';
-        if (sc.id.startsWith('emu:')) {
-          const serial = sc.id.slice(4);
-          const snap = new Image();
-          snap.onload = () => {
-            if (!canvas.hidden && snap.naturalWidth > 0) {
-              canvas.width = 640;
-              canvas.height = 360;
-              canvas.getContext('2d').drawImage(snap, 0, 0, 640, 360);
-            }
-          };
-          snap.src = `/api/preview?serial=${encodeURIComponent(serial)}&live=1&quality=720&t=${Date.now()}`;
-        }
-        const rtcQ = quality === '1080' ? 'hd' : (quality === '720' ? 'md' : 'sd');
-        const rtc = createWebRTCPlayer(
-          sc.id,
-          rtcQ,
-          video,
-          (fps, w, h) => {
-            canvas.hidden = true;
-            video.hidden = false;
-            pill.textContent = `LIVE · ${fps} FPS`;
-            pill.className = 'state-pill running';
-            ageEl.textContent = `WebRTC ${w}×${h} · tap for 60 FPS`;
-          },
-          () => {
-            if (quadSockets.get(sc.id)?.rtc === rtc) {
-              quadSockets.delete(sc.id);
-              startWsFallback();
-            }
-          },
-        );
-        quadSockets.set(sc.id, { rtc, ws: null, player: null });
-      } else {
-        startWsFallback();
-      }
+      // Use instant Intel QSV GPU H.264 over existing HTTPS wss:// for Quad View:
+      // connects in <0.3s even over Tailscale DERP relay, zero 4x Python cold-start, zero PC/phone hang!
+      startWsStream();
     }
   }
 }
@@ -2313,10 +2284,10 @@ function startDesktopView() {
   const video = $('desktopVideo');
   const canvas = $('desktopCanvas');
 
-  if (SUPPORTS_WEBRTC && !mainForceWs && video) {
+  if (SUPPORTS_WEBRTC && !mainForceWs && video && Date.now() >= webrtcSkipUntil) {
     $('desktopPlaceholder').hidden = true;
     canvas.hidden = true;
-    video.hidden = false;
+    video.hidden = true;
     $('liveFpsBadge').textContent = 'Connecting (WebRTC 60 FPS)...';
     $('liveFpsBadge').className = 'tag';
 

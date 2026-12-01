@@ -10,14 +10,23 @@ import struct
 import subprocess
 import threading
 import time
+from pathlib import Path
 import cv2
 import numpy as np
 
+HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 AUD_MARKER = b'\x00\x00\x00\x01\x09'
+_QSV_CACHE = None
 
 
 def find_ffmpeg():
+    bundled = HERE / 'bin' / 'ffmpeg.exe'
+    if bundled.is_file():
+        return str(bundled)
+    exe = shutil.which('ffmpeg')
+    if exe:
+        return exe
     try:
         import imageio_ffmpeg
         exe = imageio_ffmpeg.get_ffmpeg_exe()
@@ -25,7 +34,30 @@ def find_ffmpeg():
             return exe
     except Exception:
         pass
-    return shutil.which('ffmpeg') or ''
+    return ''
+
+
+def _qsv_available(ffmpeg_exe):
+    global _QSV_CACHE
+    if _QSV_CACHE is not None:
+        return _QSV_CACHE
+    try:
+        r = subprocess.run(
+            [
+                ffmpeg_exe, '-hide_banner', '-loglevel', 'error',
+                '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=15:d=0.15',
+                '-pix_fmt', 'nv12', '-c:v', 'h264_qsv', '-preset', 'veryfast',
+                '-low_power', '1', '-profile:v', 'baseline', '-bf', '0', '-aud', '1',
+                '-f', 'h264', 'pipe:1',
+            ],
+            capture_output=True,
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        _QSV_CACHE = (r.returncode == 0 and AUD_MARKER in r.stdout)
+    except Exception:
+        _QSV_CACHE = False
+    return _QSV_CACHE
 
 
 def _is_keyframe_au(au_bytes):
@@ -59,7 +91,8 @@ class H264Encoder:
         self.closed = False
         self.start_ts = time.monotonic()
 
-        cmd = [
+        use_qsv = _qsv_available(self.ffmpeg)
+        base = [
             self.ffmpeg,
             '-hide_banner', '-loglevel', 'error',
             '-fflags', 'nobuffer', '-flags', 'low_delay',
@@ -67,23 +100,43 @@ class H264Encoder:
             '-s', f'{self.width}x{self.height}',
             '-r', str(self.fps),
             '-i', 'pipe:0',
-            '-c:v', 'libx264',
-            '-preset', 'ultrafast',
-            '-tune', 'zerolatency',
-            '-threads', '4',
-            '-profile:v', 'baseline',
-            '-level', '4.2',
-            '-pix_fmt', 'yuv420p',
-            '-bf', '0',
-            '-g', str(self.fps),
-            '-keyint_min', str(self.fps),
-            '-b:v', f'{self.bitrate}k',
-            '-maxrate', f'{self.maxrate}k',
-            '-bufsize', f'{self.bufsize}k',
-            '-x264-params', 'repeat-headers=1:annexb=1:aud=1:sliced-threads=1',
-            '-f', 'h264',
-            'pipe:1',
         ]
+        if use_qsv:
+            cmd = base + [
+                '-pix_fmt', 'nv12',
+                '-c:v', 'h264_qsv',
+                '-preset', 'veryfast',
+                '-low_power', '1',
+                '-profile:v', 'baseline',
+                '-bf', '0',
+                '-g', str(self.fps),
+                '-keyint_min', str(self.fps),
+                '-aud', '1',
+                '-b:v', f'{self.bitrate}k',
+                '-maxrate', f'{self.maxrate}k',
+                '-bufsize', f'{self.bufsize}k',
+                '-f', 'h264',
+                'pipe:1',
+            ]
+        else:
+            cmd = base + [
+                '-c:v', 'libx264',
+                '-preset', 'ultrafast',
+                '-tune', 'zerolatency',
+                '-threads', '2',
+                '-profile:v', 'baseline',
+                '-level', '4.2',
+                '-pix_fmt', 'yuv420p',
+                '-bf', '0',
+                '-g', str(self.fps),
+                '-keyint_min', str(self.fps),
+                '-b:v', f'{self.bitrate}k',
+                '-maxrate', f'{self.maxrate}k',
+                '-bufsize', f'{self.bufsize}k',
+                '-x264-params', 'repeat-headers=1:annexb=1:aud=1:sliced-threads=1',
+                '-f', 'h264',
+                'pipe:1',
+            ]
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,

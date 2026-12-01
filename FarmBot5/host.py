@@ -3004,9 +3004,9 @@ class Handler(BaseHTTPRequestHandler):
         if use_h264:
             _fc().ensure_1ms_timer()
             presets = {
-                '1080': (1920, 1080, 2600),
-                '720': (1280, 720, 1500),
-                '360': (640, 360, 480),
+                '1080': (1920, 1080, 2400),
+                '720': (1280, 720, 1200),
+                '360': (640, 360, 350),
             }
             try:
                 while not closed.is_set():
