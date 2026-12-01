@@ -407,24 +407,45 @@ function renderOverview() {
       : (a.eta_full_minutes === 0 ? ' · Full' : ` · Full ~${a.eta_full_minutes}m`);
     q('builders').textContent = (storage.free_builders != null ? num(storage.free_builders) : '—') + etaStr;
 
-    const nowMs = Date.now();
-    if (!a.running && nowMs - lastOverviewLiveTick > 4500) {
+    // Smooth live Overview preview handled by overviewLiveLoop() below (5ms Win32 PrintWindow!)
+    if (!q('previewImg').dataset.liveBound) {
+      q('previewImg').dataset.liveBound = '1';
       q('previewEmpty').hidden = true;
       q('previewImg').hidden = false;
-      q('previewImg').src = `/api/preview?serial=${encodeURIComponent(a.serial)}&live=1&quality=720&t=${nowMs}`;
-      q('previewAge').textContent = 'LIVE · idle direct ADB feed';
-    } else {
-      updatePreviewImage(q('previewImg'), q('previewEmpty'), a.serial, a.preview_mtime, previewMtimes);
-      q('previewAge').textContent =
-        a.preview_age == null
-          ? 'No snapshot available yet'
-          : `${a.running ? 'LIVE worker' : 'LIVE frame'} · ${Math.round(a.preview_age)}s old`;
+      q('previewImg').src = `/api/preview?serial=${encodeURIComponent(a.serial)}&live=1&quality=720&t=${Date.now()}`;
     }
+    q('previewAge').textContent = a.running ? 'LIVE · real-time Win32/ADB feed' : 'LIVE · idle real-time feed';
 
     q('metrics').innerHTML = renderMetricGrid(overviewMetricPairs(a.current));
   }
-  if (Date.now() - lastOverviewLiveTick > 4500) lastOverviewLiveTick = Date.now();
 }
+
+// Smooth live ~3-4 FPS Overview card refresh (zero flicker, non-overlapping requests, 5ms Win32 capture!)
+const overviewInFlight = new Set();
+setInterval(() => {
+  if (page !== 'overview' || document.visibilityState !== 'visible' || !data || !data.accounts) return;
+  for (const a of data.accounts) {
+    if (overviewInFlight.has(a.serial)) continue;
+    const card = document.querySelector(`[data-card="${CSS.escape(a.serial)}"]`);
+    if (!card) continue;
+    const imgEl = card.querySelector('[data-field="previewImg"]');
+    const emptyEl = card.querySelector('[data-field="previewEmpty"]');
+    if (!imgEl) continue;
+    overviewInFlight.add(a.serial);
+    const url = `/api/preview?serial=${encodeURIComponent(a.serial)}&live=1&quality=720&t=${Date.now()}`;
+    const loader = new Image();
+    loader.onload = () => {
+      imgEl.src = url;
+      imgEl.hidden = false;
+      if (emptyEl) emptyEl.hidden = true;
+      overviewInFlight.delete(a.serial);
+    };
+    loader.onerror = () => {
+      overviewInFlight.delete(a.serial);
+    };
+    loader.src = url;
+  }
+}, 320);
 
 // All 4 Screens Live Quad View & Hardware 60 FPS WebRTC + H.264 WebCodecs Fallback
 const SUPPORTS_WEBCODECS =
@@ -440,9 +461,10 @@ function wsUrlFor(target, quality, fps, codec = SUPPORTS_WEBCODECS ? 'h264' : 'j
 function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
   let pc = null;
   let closed = false;
-  let connected = false;
+  let firstFrameSeen = false;
   let fallbackFired = false;
   let connectTimer = null;
+  let framePollTimer = null;
   let statsTimer = null;
   let rvfcId = null;
   let frames = 0;
@@ -459,6 +481,7 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
     if (closed) return;
     closed = true;
     clearTimeout(connectTimer);
+    clearInterval(framePollTimer);
     clearInterval(statsTimer);
     if (rvfcId !== null && videoEl && typeof videoEl.cancelVideoFrameCallback === 'function') {
       try { videoEl.cancelVideoFrameCallback(rvfcId); } catch (_) {}
@@ -470,7 +493,17 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
     if (videoEl) {
       try { videoEl.pause(); } catch (_) {}
       videoEl.srcObject = null;
+      videoEl.hidden = true;
     }
+  }
+
+  function markFirstFrame() {
+    if (closed || firstFrameSeen) return;
+    firstFrameSeen = true;
+    clearTimeout(connectTimer);
+    clearInterval(framePollTimer);
+    videoEl.hidden = false;
+    startFpsLoop();
   }
 
   function startFpsLoop() {
@@ -511,27 +544,36 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
         if (closed) return;
         const stream = (ev.streams && ev.streams[0]) || new MediaStream([ev.track]);
         videoEl.srcObject = stream;
-        videoEl.hidden = false;
+        videoEl.muted = true;
+        videoEl.playsInline = true;
         videoEl.play().catch(() => {});
-        if (!connected) {
-          connected = true;
-          clearTimeout(connectTimer);
-          startFpsLoop();
+        // Keep <video> hidden until a REAL decoded frame renders (prevents Android WebView gray Play icon!)
+        const checkRealFrame = () => {
+          if (closed || firstFrameSeen) return;
+          if (videoEl.videoWidth > 0 && videoEl.readyState >= 2) {
+            markFirstFrame();
+          }
+        };
+        videoEl.addEventListener('loadeddata', checkRealFrame, { once: true });
+        if (typeof videoEl.requestVideoFrameCallback === 'function') {
+          videoEl.requestVideoFrameCallback(() => markFirstFrame());
         }
+        framePollTimer = setInterval(checkRealFrame, 200);
       };
       pc.oniceconnectionstatechange = () => {
         if (!pc || closed) return;
         if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'disconnected') {
-          if (!connected) fail('ICE connection failed');
+          if (!firstFrameSeen) fail('ICE connection failed');
         }
       };
 
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
+      // Fast 3.5s first-frame watchdog -> instant WebSocket H.264/JPEG fallback over wss:// if UDP 8555 is blocked!
       connectTimer = setTimeout(() => {
-        if (!connected) fail('WebRTC handshake timed out');
-      }, 9000);
+        if (!firstFrameSeen) fail('WebRTC first-frame timed out');
+      }, 3500);
 
       const headers = { 'Content-Type': 'application/json' };
       if (typeof token === 'string' && token) headers.Authorization = 'Bearer ' + token;
@@ -715,7 +757,7 @@ async function renderPreviewsTab(forceRestart = false) {
           <span class="state-pill running" data-p="state">LIVE</span>
         </div>
         <div class="preview-box" data-p="stage">
-          <video class="quad-video" data-p="video" autoplay muted playsinline hidden></video>
+          <video class="quad-video" data-p="video" autoplay muted playsinline poster="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" hidden></video>
           <canvas class="quad-canvas" data-p="canvas" width="640" height="360"></canvas>
           <div class="preview-empty" data-p="empty" hidden>Connecting...</div>
         </div>
@@ -801,15 +843,18 @@ async function renderPreviewsTab(forceRestart = false) {
       };
 
       if (SUPPORTS_WEBRTC) {
-        canvas.hidden = true;
-        video.hidden = false;
-        pill.textContent = 'WebRTC...';
+        // Keep canvas visible & video hidden until first real decoded WebRTC frame arrives (no gray play icon!)
+        canvas.hidden = false;
+        video.hidden = true;
+        pill.textContent = 'Connecting...';
         const rtcQ = quality === '1080' ? 'hd' : 'sd';
         const rtc = createWebRTCPlayer(
           sc.id,
           rtcQ,
           video,
           (fps, w, h) => {
+            canvas.hidden = true;
+            video.hidden = false;
             pill.textContent = `LIVE · ${fps} FPS`;
             pill.className = 'state-pill running';
             ageEl.textContent = `WebRTC ${w}×${h} · tap for 60 FPS`;
@@ -1851,6 +1896,42 @@ if ($('lockPcBtn')) {
     await post('/api/pc-action', { action: 'lock' }, 'PC screen locked');
   });
 }
+
+async function runPcUpdateCheck() {
+  msg('Checking GitHub for updates...');
+  try {
+    const res = await api('/api/update/check', {});
+    if ($('updateStatusLine')) $('updateStatusLine').textContent = res.message || '';
+    if ($('applyPcUpdateBtn')) $('applyPcUpdateBtn').hidden = !res.git_available;
+    if (res.behind > 0) {
+      const ok = await openModal({
+        title: 'Update Available',
+        message: `${res.message}. Pull the latest code from GitHub and hot-reload FarmBot 5 now?`,
+        confirmText: 'Update & Reload',
+      });
+      if (ok) await runPcUpdateApply();
+    } else {
+      msg(res.message || 'Already up to date');
+    }
+  } catch (e) {
+    msg(e.message);
+  }
+}
+
+async function runPcUpdateApply() {
+  msg('Pulling latest update & syncing...');
+  try {
+    const res = await api('/api/update/apply', { restart: true });
+    msg(res.message || 'Updated! Reloading...');
+    setTimeout(() => window.location.reload(), 2600);
+  } catch (e) {
+    msg(e.message);
+  }
+}
+
+if ($('headerUpdateBtn')) $('headerUpdateBtn').addEventListener('click', runPcUpdateCheck);
+if ($('checkPcUpdateBtn')) $('checkPcUpdateBtn').addEventListener('click', runPcUpdateCheck);
+if ($('applyPcUpdateBtn')) $('applyPcUpdateBtn').addEventListener('click', runPcUpdateApply);
 if ($('sleepPcBtn')) {
   $('sleepPcBtn').addEventListener('click', async () => {
     const ok = await openModal({

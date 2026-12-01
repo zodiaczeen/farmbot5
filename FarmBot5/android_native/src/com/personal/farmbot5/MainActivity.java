@@ -3,8 +3,10 @@ package com.personal.farmbot5;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.app.DownloadManager;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
@@ -52,7 +54,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 541;
+    private static final int APP_VERSION_CODE = 542;
+    private static final String APP_VERSION_NAME = "5.4.2";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
     private static final int PANEL_BG = Color.parseColor("#1A1526");
@@ -80,6 +83,8 @@ public class MainActivity extends Activity {
     private FrameLayout fullscreenContainer;
     private long lastBackPressMs = 0L;
     private boolean updateChecked = false;
+    private long pendingUpdateDownloadId = -1L;
+    private BroadcastReceiver downloadCompleteReceiver;
 
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
@@ -235,6 +240,17 @@ public class MainActivity extends Activity {
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         topBar.addView(statusLabel, stLp);
 
+        Button updateBtn = makeCompactButton("Update", PANEL_BG, PANEL_LINE);
+        updateBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            Toast.makeText(this, "Checking for APK updates...", Toast.LENGTH_SHORT).show();
+            checkForApkUpdate(true);
+        });
+        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        uLp.setMarginEnd(dp(5));
+        topBar.addView(updateBtn, uLp);
+
         boolean bioOn = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
         lockBtn = makeCompactButton(bioOn ? "Locked" : "Lock", PANEL_BG, bioOn ? PURPLE_LIGHT : PANEL_LINE);
         lockBtn.setOnClickListener(v -> {
@@ -361,9 +377,19 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageCommitVisible(WebView view, String url) {
+                super.onPageCommitVisible(view, url);
+                if (!pageHadError && url != null && url.startsWith("http")) {
+                    offlineOverlay.setVisibility(View.GONE);
+                    statusLabel.setText("  •  Connected");
+                    statusLabel.setTextColor(STATUS_GREEN);
+                }
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 CookieManager.getInstance().flush();
-                if (!pageHadError) {
+                if (!pageHadError && url != null && url.startsWith("http")) {
                     offlineOverlay.setVisibility(View.GONE);
                     statusLabel.setText("  •  Connected");
                     statusLabel.setTextColor(STATUS_GREEN);
@@ -663,17 +689,22 @@ public class MainActivity extends Activity {
                 }
                 if (!updateChecked) {
                     updateChecked = true;
-                    checkForApkUpdate();
+                    checkForApkUpdate(false);
                 }
             }
         } catch (Exception ignored) {
         }
     }
 
-    private void checkForApkUpdate() {
+    private void checkForApkUpdate(boolean manual) {
         new Thread(() -> {
             org.json.JSONObject info = FarmBotApi.fetchApkVersion(this);
-            if (info == null) return;
+            if (info == null) {
+                if (manual) {
+                    runOnUiThread(() -> Toast.makeText(this, "Could not reach PC to check updates", Toast.LENGTH_SHORT).show());
+                }
+                return;
+            }
             int remoteCode = info.optInt("version_code", 0);
             boolean avail = info.optBoolean("available", false);
             String remoteName = info.optString("version_name", "");
@@ -681,13 +712,50 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     updateBannerText.setText("FarmBot " + remoteName + " APK available");
                     updateBanner.setVisibility(View.VISIBLE);
+                    if (manual) {
+                        Toast.makeText(this, "Update v" + remoteName + " found! Downloading...", Toast.LENGTH_SHORT).show();
+                        downloadApkUpdate();
+                    }
                 });
+            } else if (manual) {
+                runOnUiThread(() -> Toast.makeText(this, "Up to date (v" + APP_VERSION_NAME + ")", Toast.LENGTH_SHORT).show());
             }
         }).start();
     }
 
+    private void registerApkDownloadReceiver() {
+        if (downloadCompleteReceiver != null) return;
+        downloadCompleteReceiver = new BroadcastReceiver() {
+            @Override
+            public void onReceive(Context context, Intent intent) {
+                long id = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L);
+                if (id != -1L && id == pendingUpdateDownloadId) {
+                    try {
+                        DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
+                        Uri apkUri = dm != null ? dm.getUriForDownloadedFile(id) : null;
+                        if (apkUri != null) {
+                            Intent install = new Intent(Intent.ACTION_VIEW);
+                            install.setDataAndType(apkUri, "application/vnd.android.package-archive");
+                            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(install);
+                        }
+                    } catch (Exception e) {
+                        Toast.makeText(MainActivity.this, "Tap the download notification to finish installing.", Toast.LENGTH_LONG).show();
+                    }
+                }
+            }
+        };
+        IntentFilter filter = new IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(downloadCompleteReceiver, filter, Context.RECEIVER_EXPORTED);
+        } else {
+            registerReceiver(downloadCompleteReceiver, filter);
+        }
+    }
+
     private void downloadApkUpdate() {
         try {
+            registerApkDownloadReceiver();
             String base = FarmBotApi.getCleanBaseUrl(this);
             String cookie = FarmBotApi.getCookie(this);
             if (base.isEmpty()) return;
@@ -701,9 +769,9 @@ public class MainActivity extends Activity {
             req.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "FarmBot5-update.apk");
             DownloadManager dm = (DownloadManager) getSystemService(DOWNLOAD_SERVICE);
             if (dm != null) {
-                dm.enqueue(req);
+                pendingUpdateDownloadId = dm.enqueue(req);
                 updateBanner.setVisibility(View.GONE);
-                Toast.makeText(this, "Downloading update... tap notification when done to install.", Toast.LENGTH_LONG).show();
+                Toast.makeText(this, "Downloading update... installer will open automatically.", Toast.LENGTH_LONG).show();
             }
         } catch (Exception e) {
             Toast.makeText(this, "Update download failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -888,6 +956,13 @@ public class MainActivity extends Activity {
                 connectivityManager.unregisterNetworkCallback(networkCallback);
             } catch (Exception ignored) {
             }
+        }
+        if (downloadCompleteReceiver != null) {
+            try {
+                unregisterReceiver(downloadCompleteReceiver);
+            } catch (Exception ignored) {
+            }
+            downloadCompleteReceiver = null;
         }
         super.onDestroy();
     }

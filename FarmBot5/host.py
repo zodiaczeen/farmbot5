@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 541
-APK_VERSION_NAME = '5.4.1'
+APK_VERSION_CODE = 542
+APK_VERSION_NAME = '5.4.2'
 
 
 def _fc():
@@ -824,7 +824,7 @@ class Controller:
                 'scope': scope,
                 'period_info': period_info,
                 'remote_desktop': self.remote,
-                'version': '5.2 / engine 2.4.18',
+                'version': '5.4.2 / engine 2.4.19',
                 'heroes': self.heroes,
                 'modes': self.modes,
                 'default_point': self.default_point,
@@ -1260,7 +1260,8 @@ class Controller:
             mins.append(rem_e / e_rate)
         if not mins:
             return None
-        return min(9999, max(1, int(round(max(mins)))))
+        est = max(1, int(round(max(mins))))
+        return est if est <= 1440 else None
 
     @staticmethod
     def get_windows_autostart():
@@ -1432,6 +1433,116 @@ class Controller:
             subprocess.Popen(['rundll32.exe', 'powrprof.dll,SetSuspendState', '0,1,0'], creationflags=CREATE_NO_WINDOW)
             return {'ok': True, 'action': 'sleep'}
         raise ValueError('Unknown PC action (use lock or sleep)')
+
+    def _repo_dir(self):
+        cand = self.root.parent
+        if (cand / '.git').exists():
+            return cand
+        cand2 = HERE.parent
+        if (cand2 / '.git').exists():
+            return cand2
+        return None
+
+    def check_for_updates(self):
+        repo = self._repo_dir()
+        info = {
+            'ok': True,
+            'current_version': APK_VERSION_NAME,
+            'apk_version': APK_VERSION_NAME,
+            'apk_version_code': APK_VERSION_CODE,
+            'repo': str(repo) if repo else '',
+            'git_available': False,
+            'behind': 0,
+            'current_commit': '',
+            'remote_commit': '',
+            'up_to_date': True,
+            'message': 'Already up to date',
+        }
+        if not repo or not shutil.which('git'):
+            info['message'] = f'Running FarmBot {APK_VERSION_NAME} (no git checkout linked)'
+            return info
+        info['git_available'] = True
+        try:
+            subprocess.run(
+                ['git', '-C', str(repo), 'fetch', 'origin', 'main'],
+                capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW,
+            )
+            cur = subprocess.check_output(
+                ['git', '-C', str(repo), 'rev-parse', '--short', 'HEAD'],
+                text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+            ).strip()
+            rem = subprocess.check_output(
+                ['git', '-C', str(repo), 'rev-parse', '--short', 'origin/main'],
+                text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+            ).strip()
+            behind_s = subprocess.check_output(
+                ['git', '-C', str(repo), 'rev-list', '--count', 'HEAD..origin/main'],
+                text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+            ).strip()
+            behind = int(behind_s) if behind_s.isdigit() else 0
+            info.update(
+                current_commit=cur,
+                remote_commit=rem,
+                behind=behind,
+                up_to_date=(behind == 0),
+                message=(
+                    f'Up to date ({cur} · v{APK_VERSION_NAME})'
+                    if behind == 0
+                    else f'{behind} new update(s) available ({cur} -> {rem})'
+                ),
+            )
+        except Exception as exc:
+            info['message'] = f'Update check failed: {exc}'
+        return info
+
+    def apply_update(self, restart=True):
+        repo = self._repo_dir()
+        if not repo or not shutil.which('git'):
+            raise ValueError('Git repository not found on this PC')
+        with self.lock:
+            if restart and any(self.running(s) for s in self.serials):
+                raise ValueError('Stop running workers before restarting host for an update (or uncheck restart).')
+        pull = subprocess.run(
+            ['git', '-C', str(repo), 'pull', '--ff-only', 'origin', 'main'],
+            capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW,
+        )
+        if pull.returncode != 0:
+            raise ValueError('git pull failed: ' + (pull.stderr or pull.stdout or '').strip()[:240])
+        # Sync updated FarmBot5 files into HERE if running from installed AppData\Local\FarmBot5
+        src_fb = repo / 'FarmBot5'
+        synced = []
+        if src_fb.is_dir() and src_fb.resolve() != HERE.resolve():
+            for rel in ('host.py', 'fast_capture.py', 'webrtc_media.py', 'webrtc_source.py', 'FarmBot5.apk', 'web/index.html', 'web/app.js', 'web/style.css'):
+                sp = src_fb / rel
+                dp = HERE / rel
+                if sp.is_file():
+                    dp.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(sp, dp)
+                    synced.append(rel)
+        restarting = False
+        if restart and os.name == 'nt':
+            restarting = True
+            exe = HERE / 'FarmBot5.exe'
+            def _relaunch():
+                time.sleep(0.8)
+                try:
+                    if exe.is_file():
+                        subprocess.Popen([str(exe)], cwd=str(HERE), creationflags=CREATE_NO_WINDOW)
+                    else:
+                        subprocess.Popen(
+                            [sys.executable, str(HERE / 'host.py'), '--root', str(self.root)],
+                            cwd=str(HERE), creationflags=CREATE_NO_WINDOW,
+                        )
+                finally:
+                    os._exit(0)
+            threading.Thread(target=_relaunch, daemon=True).start()
+        return {
+            'ok': True,
+            'pulled': (pull.stdout or '').strip(),
+            'synced': synced,
+            'restarting': restarting,
+            'message': 'Updated & reloading FarmBot 5...' if restarting else 'Updated! Refresh browser to load new UI.',
+        }
 
     def set_python(self, path_str, force=False):
         with self.lock:
@@ -2242,7 +2353,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, (HERE / 'web' / f).read_bytes(), mime)
                 return
             if path == '/api/health':
-                self.send(200, {'ok': True, 'version': '5.2'})
+                self.send(200, {'ok': True, 'version': APK_VERSION_NAME})
                 return
             if path == '/ws/stream':
                 with c.lock:
@@ -2301,7 +2412,7 @@ class Handler(BaseHTTPRequestHandler):
                 live_flag = q.get('live', ['0'])[0] == '1'
                 quality = q.get('quality', ['720'])[0]
                 if live_flag:
-                    self.send(200, c.live_emulator_frame(serial, quality=quality), 'image/jpeg')
+                    self.send(200, c.fast_stream_frame('emu:' + serial, quality=quality), 'image/jpeg')
                     return
                 f = c.profile_path(serial).parent / 'preview.jpg'
                 if not f.is_file():
@@ -2564,6 +2675,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/pc-action':
                 self.send(200, c.pc_action(str(b.get('action', ''))))
+                return
+            if path == '/api/update/check':
+                self.send(200, c.check_for_updates())
+                return
+            if path == '/api/update/apply':
+                self.send(200, c.apply_update(restart=bool(b.get('restart', True))))
                 return
             if path == '/api/webhook':
                 self.send(200, c.set_webhook(b.get('url', '')))

@@ -203,8 +203,28 @@ def find_upgrade_more(image, box=(600, 820, 1150, 965), threshold=0.85):
     h, w = ref.shape[:2]
     return Match('batch_upgrade_more', float(score), int(x + x1 + w // 2), int(y + y1 + h // 2), int(w), int(h))
 
+def _slot_edge_score(image, g, step, offset, name):
+    cx = g.x - offset * step - 45
+    x1, y1, x2, y2 = max(0, cx - 85), max(0, g.y - 10), min(image.shape[1], cx + 85), min(image.shape[0], g.y + 165)
+    if x2 - x1 < 40 or y2 - y1 < 40:
+        return 0.0, None
+    ref = cv2.imread(str(ROOT / 'templates' / ('batch_' + name + '.png')))
+    if ref is None:
+        return 0.0, None
+    search = edges(image[y1:y2, x1:x2])
+    best = (0.0, None)
+    for scale in np.arange(.88, 1.25, .035):
+        t = edges(cv2.resize(ref, None, fx=float(scale), fy=float(scale)))
+        if t.shape[0] > search.shape[0] or t.shape[1] > search.shape[1]:
+            continue
+        _, score, _, (x, y) = cv2.minMaxLoc(cv2.matchTemplate(search, t, cv2.TM_CCOEFF_NORMED))
+        if np.isfinite(score) and score > best[0]:
+            best = (float(score), (x + x1 + t.shape[1] // 2, y + y1 + t.shape[0] // 2))
+    return best
+
+
 def currency_pair(image):
-    """Find neighboring gold/elixir icons in either supported batch layout."""
+    """Find neighboring gold/elixir icons in 4-, 5-, or 6-button batch layouts (with or without Wall Rings)."""
     x1,y1,x2,y2=(850,750,1510,835)
     area=image[y1:y2,x1:x2]
     if image.shape[:2]!=(1080,1920):
@@ -220,13 +240,18 @@ def currency_pair(image):
         if not np.isfinite(score) or score<.93:raise BatchTitleFailure('Missing batch currency marker: '+resource)
         markers[resource]=Marker(x+x1+w//2,y+y1+h//2,w,h)
     g,e=markers['gold'],markers['elixir']
-    if not 180<=e.x-g.x<=235 or abs(e.y-g.y)>8:
+    step=e.x-g.x
+    if not 180<=step<=235 or abs(e.y-g.y)>8:
         raise BatchTitleFailure('Batch currency pair not verified')
-    # Four-button and five-button layouts are centered; their gold icon
-    # positions differ by about half a button width at native resolution.
-    if 1070<=g.x<=1180: layout=4
-    elif 1190<=g.x<=1300: layout=5
-    else:raise BatchTitleFailure('Unrecognized batch layout')
+    if not 880<=g.x<=1360:
+        raise BatchTitleFailure('Unrecognized batch layout')
+    # Determine whether +10 is present at slot 2 (handles 4/5/6-button bars with or without Wall Rings).
+    if 1190<=g.x<=1360:
+        layout=5
+    else:
+        p10_score,_=_slot_edge_score(image,g,step,2,'plus10')
+        min_score,_=_slot_edge_score(image,g,step,2,'minus')
+        layout=5 if (p10_score>=.36 and p10_score>min_score) else 4
     return markers,layout
 
 

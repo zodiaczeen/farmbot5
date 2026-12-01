@@ -285,6 +285,14 @@ class ProfileBot(engine.Bot):
                 action=reward_action(frame)
             return frame,action
 
+        if action[0]=='ldplayer_promo':
+            for _ in range(3):
+                if not action or action[0]!='ldplayer_promo':break
+                self.device.tap(*action[1],reason='dismiss LDPlayer Top-Up promotion popup',delay=1.2)
+                frame=super().snapshot('reward_after_ldplayer_promo');action=reward_action(frame)
+            if not action:
+                self.reward_blocked=False
+                return frame
         if action[0] in ('items_okay', 'items_next'):
             for _ in range(8):
                 if not action or action[0] not in ('items_okay', 'items_next'):break
@@ -675,13 +683,23 @@ class ProfileBot(engine.Bot):
             if attempt%6==0:
                 if self._wait_for_internet():
                     continue
-                # If Clash of Clans crashed back to Android home screen, relaunch it automatically.
+                # If Clash of Clans crashed OR was backgrounded by LDPlayer launcher/ads, bring it back to front.
                 try:
                     # pidof returns 1 for an absent process. Keep other failures visible to ADB.
                     pid_out=self.device.command('shell','pidof com.supercell.clashofclans || [ "$?" -eq 1 ]')
-                    if not pid_out.strip():
-                        self.log.warning('Clash of Clans not running; relaunching automatically')
-                        super().status('game_reconnecting',attempt=attempt,kind='app_relaunch',reason='Clash of Clans closed; relaunching')
+                    need_launch = not pid_out.strip()
+                    if not need_launch:
+                        try:
+                            win_out = self.device.command('shell', 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true')
+                            if isinstance(win_out, bytes):
+                                win_out = win_out.decode('utf-8', errors='ignore')
+                            if win_out.strip() and 'com.supercell.clashofclans' not in win_out:
+                                need_launch = True
+                        except Exception:
+                            pass
+                    if need_launch:
+                        self.log.warning('Clash of Clans not in foreground; launching/refocusing automatically')
+                        super().status('game_reconnecting',attempt=attempt,kind='app_relaunch',reason='Clash of Clans closed or covered; relaunching')
                         self.device.command('shell','monkey','-p','com.supercell.clashofclans','-c','android.intent.category.LAUNCHER','1')
                         self._interruptible_sleep(8)
                         continue

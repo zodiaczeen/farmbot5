@@ -82,7 +82,7 @@ def _items_delivered_okay(frame, im, hsv):
                 crop = next_blue[max(0, by1 - pad):min(next_blue.shape[0], by2 + pad + 1),
                                  max(0, bx1 - pad):min(next_blue.shape[1], bx2 + pad + 1)]
                 ocr_im = cv2.resize(255 - crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
-                txt = _pt.image_to_string(ocr_im, config='--psm 7', timeout=5).strip()
+                txt = _pt.image_to_string(ocr_im, config='--psm 7', timeout=10).strip()
                 if _re.search(r'next', txt, _re.I):
                     cx = round((nx1 + (bx1 + bx2) / 2) * w / iw)
                     cy = round((ny1 + (by1 + by2) / 2) * h / ih)
@@ -105,6 +105,39 @@ def _items_delivered_okay(frame, im, hsv):
     return None
 
 
+def _ldplayer_promo_close(frame, im, hsv):
+    """Detect LDPlayer 'Top-Up [ Clash of Clans ] via LDPlayer' ad overlay and return its top-right X."""
+    h, w = frame.shape[:2]
+    ih, iw = im.shape[:2]
+    # Fast yellow/white header + white modal body gate (0ms on normal gameplay frames).
+    hdr = hsv[round(ih * 0.15):round(ih * 0.25), round(iw * 0.26):round(iw * 0.76)]
+    hdr_yw = float(np.mean((hdr[:, :, 2] >= 215) & ((hdr[:, :, 1] <= 38) | ((hdr[:, :, 0] >= 16) & (hdr[:, :, 0] <= 40)))))
+    if hdr_yw < 0.65:
+        return None
+    body = hsv[round(ih * 0.27):round(ih * 0.73), round(iw * 0.23):round(iw * 0.77)]
+    white_body = float(np.mean((body[:, :, 1] <= 32) & (body[:, :, 2] >= 225)))
+    if white_body < 0.30:
+        return None
+    try:
+        import re as _re
+        import pytesseract as _pt
+        crop = frame[round(h * 0.15):round(h * 0.25), round(w * 0.33):round(w * 0.68)]
+        txt = _pt.image_to_string(crop, config='--psm 6', timeout=10)
+        if not _re.search(r'ldplayer|top[\s-]*up', txt, _re.I):
+            return None
+    except Exception:
+        return None
+    # Locate the dark close 'x' in the top-right corner of the yellow promo header.
+    x1, y1, x2, y2 = round(w * 0.74), round(h * 0.155), round(w * 0.785), round(h * 0.215)
+    xroi = cv2.cvtColor(frame[y1:y2, x1:x2], cv2.COLOR_BGR2GRAY)
+    ys, xs = np.where(xroi < 145)
+    if len(xs) >= 15:
+        cx = int(x1 + (xs.min() + xs.max()) / 2)
+        cy = int(y1 + (ys.min() + ys.max()) / 2)
+        return 'ldplayer_promo', (cx, cy)
+    return 'ldplayer_promo', (round(w * 0.76), round(h * 0.184))
+
+
 def reward_action(frame):
     h,w=frame.shape[:2]
     # Normalize width, preserving aspect. Reference crops use their original pixel sizes.
@@ -115,6 +148,9 @@ def reward_action(frame):
     # Continue requires both its button and the delivered-item label.
     # Use the green button's observed dimensions rather than scanning dozens of scales.
     hsv=cv2.cvtColor(im,cv2.COLOR_BGR2HSV)
+    promo_hit = _ldplayer_promo_close(frame, im, hsv)
+    if promo_hit:
+        return promo_hit
     items_hit = _items_delivered_okay(frame, im, hsv)
     if items_hit:
         return items_hit

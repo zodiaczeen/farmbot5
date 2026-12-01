@@ -351,6 +351,16 @@ class HostStep2Tests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(body)['highlights'], [])
 
+        # Absurd >24h ETA is suppressed cleanly
+        self.assertIsNone(self.ctrl._estimate_eta_full_minutes(
+            {'gold': 1000, 'elixir': 1000, 'gold_capacity': 30_000_000, 'elixir_capacity': 30_000_000},
+            {'runtime_seconds': 50000, 'loot_gold': 100_000, 'bonus_gold': 0, 'loot_elixir': 100_000, 'bonus_elixir': 0},
+        ))
+        # /api/update/check returns structured version status
+        st, body, _ = dispatch(self.ctrl, 'POST', '/api/update/check', {}, headers=self.auth)
+        self.assertEqual(st, 200)
+        self.assertIn('current_version', json.loads(body))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

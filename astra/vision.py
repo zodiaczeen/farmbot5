@@ -348,13 +348,24 @@ class Vision:
         return self.strict_match(image, 'matchmaking_return_home', (0, 810, 300, 1080), 0.90)
 
     def welcome_back(self, image):
-        """Detect 'Welcome Back Chief! / While you were away...' defense summary dialog and its green Okay button."""
+        """Detect 'Welcome Back Chief!' / 'Your village was raided by...' defense summary dialog and its green Okay button."""
         if image is None or image.shape[:2] != (1080, 1920):
             return None
-        banner = self.match(image, 'welcome_back_banner', (520, 50, 1400, 210), 0.82)
-        if not banner:
+        okay = self.strict_match(image, 'welcome_back_okay', (780, 800, 1180, 990), 0.88)
+        if not okay:
             return None
-        return self.strict_match(image, 'welcome_back_okay', (780, 800, 1180, 990), 0.88)
+        if self.match(image, 'welcome_back_banner', (520, 50, 1400, 210), 0.82):
+            return okay
+        # Alternate Clash defense-log layout ('Your village was raided by:' / 'While you were away')
+        try:
+            crop = self.crop(image, (420, 110, 1500, 440))
+            white = 255 - cv2.inRange(crop, (195, 195, 195), (255, 255, 255))
+            text = pytesseract.image_to_string(white, config='--psm 6', timeout=6)
+            if re.search(r'raided\s+by|while\s+you\s+were\s+away|welcome\s+back', text, re.I):
+                return okay
+        except Exception:
+            pass
+        return None
 
     def clean_storage_home(self, image):
         return self.home(image) and not self.resource_tooltip(image) and not self.wall_selected(image)
@@ -432,7 +443,7 @@ class Vision:
         return {
             'gold': self.ui_number(image, (1510, 38, 1828, 77)),
             'elixir': self.ui_number(image, (1510, 111, 1828, 151)),
-            'gems': self.ui_number(image, (1700, 262, 1828, 300), 1000000),
+            'gems': self.ui_number(image, (1722, 262, 1828, 300), 1000000),
         }
 
     def wall_level(self, image) -> int:

@@ -11,11 +11,12 @@
     <div class="brand">
       <span class="logo">F</span>
       <div>
-        <strong>FarmBot <em>5.2</em></strong>
+        <strong>FarmBot <em>5.4</em></strong>
         <small>CONTROL CENTER</small>
       </div>
     </div>
     <div class="header-right">
+      <button id="headerUpdateBtn" class="secondary small-btn" type="button" title="Check GitHub & PC host for updates">Check update</button>
       <span id="sleepBadge" class="tag" hidden>PC Awake</span>
       <span id="connection" class="tag"><span class="dot"></span>Connecting</span>
     </div>
@@ -372,9 +373,12 @@
               <button id="openRootFolder" class="secondary" type="button">Open engine folder</button>
             </div>
             <div class="actions" style="margin-top:8px;">
+              <button id="checkPcUpdateBtn" class="small-btn" type="button">Check for updates</button>
+              <button id="applyPcUpdateBtn" class="accent-outline small-btn" type="button" hidden>Pull &amp; Hot-Reload PC</button>
               <button id="lockPcBtn" class="secondary small-btn" type="button">Lock PC</button>
               <button id="sleepPcBtn" class="danger-outline small-btn" type="button">Sleep PC (idle only)</button>
             </div>
+            <p id="updateStatusLine" class="hint-line"></p>
             <p id="remoteStatusLine" class="hint-line"></p>
             <div id="pairQrBox" class="qr-card" hidden>
               <div id="pairQrSvg" class="qr-svg-wrap"></div>

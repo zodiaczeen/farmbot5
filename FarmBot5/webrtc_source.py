@@ -185,10 +185,37 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
     reuse_buf = None
     hwnd = None
     last_hwnd_check = 0.0
-    last_i420 = _make_placeholder(width, height, f'Waiting for {target}...')
+    last_adb_grab = 0.0
+    adb_exe = r'C:\adb\adb.exe'
+    try:
+        import json as _json
+        cfg_p = HERE.parent / 'astra' / 'config.json'
+        if cfg_p.is_file():
+            adb_exe = _json.loads(cfg_p.read_text(encoding='utf-8')).get('adb') or adb_exe
+    except Exception:
+        pass
+    if not os.path.isfile(adb_exe):
+        adb_exe = shutil.which('adb') or 'adb'
+    last_i420 = _make_placeholder(width, height, f'Connecting to {target}...')
+
+    def grab_adb_bgr():
+        if not emu_serial:
+            return None
+        try:
+            data = subprocess.check_output(
+                [adb_exe, '-s', emu_serial, 'exec-out', 'screencap', '-p'],
+                timeout=3.5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            if not data or not data.startswith(b'\x89PNG'):
+                return None
+            arr = np.frombuffer(data, dtype=np.uint8)
+            return cv2.imdecode(arr, cv2.IMREAD_COLOR)
+        except Exception:
+            return None
 
     def grab_frame():
-        nonlocal hwnd, last_hwnd_check, reuse_buf
+        nonlocal hwnd, last_hwnd_check, last_adb_grab, reuse_buf
         if is_monitor:
             raw = fc.capture_monitor_dxgi_bgra(mon_idx)
             if raw is None:
@@ -208,18 +235,21 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
                 if hwnd:
                     break
             last_hwnd_check = now
-        if not hwnd:
-            return None
-        try:
-            raw = fc.capture_hwnd_fast_bgra(hwnd, reuse=reuse_buf)
-            if raw is None:
+        if hwnd:
+            try:
+                raw = fc.capture_hwnd_fast_bgra(hwnd, reuse=reuse_buf)
+                if raw is not None:
+                    if raw.flags['C_CONTIGUOUS']:
+                        reuse_buf = raw
+                    return raw
                 hwnd = None
-            elif raw.flags['C_CONTIGUOUS']:
-                reuse_buf = raw
-            return raw
-        except Exception:
-            hwnd = None
-            return None
+            except Exception:
+                hwnd = None
+        # Seamless ADB fallback when LDPlayer window is minimized or title changed
+        if (now - last_adb_grab) >= 0.35:
+            last_adb_grab = now
+            return grab_adb_bgr()
+        return None
 
     def write_all(buf_mv):
         total = len(buf_mv)

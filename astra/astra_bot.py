@@ -561,7 +561,13 @@ class Bot:
         # GUI245 isolated glyph and price count fallback
         from batch_wall import selection, control, dialog, offer, read_selection, find_upgrade_more
         expected = {'gold': storage.gold, 'elixir': storage.elixir, 'gems': storage.gems}
-        if self.vision.builders(selected) < 1 or self.vision.resources(selected) != expected:
+        try:
+            b_ok = self.vision.builders(selected) >= 1 and self.vision.resources(selected) == expected
+        except GuardFailure:
+            self._sleep(0.8)
+            selected = self.snapshot()
+            b_ok = self.vision.builders(selected) >= 1 and self.vision.resources(selected) == expected
+        if not b_ok:
             raise GuardFailure('Batch initial builder or balance changed')
         more = find_upgrade_more(selected)
         if not more:
