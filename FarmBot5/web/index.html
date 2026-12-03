@@ -365,10 +365,20 @@
             <h2>Remote access &amp; pairing (PC only)</h2>
             <p class="small-note">Host binds to <code>127.0.0.1:8765</code>. Use Tailscale private HTTPS (<code>tailscale serve --bg 8765</code>) for remote Android access.</p>
             <div class="actions">
+              <button id="toggleCfTunnelBtn" type="button">Start Cloudflare Tunnel (Free, No Tailscale)</button>
               <button id="toggleRemoteBtn" class="secondary" type="button">Toggle remote desktop</button>
               <button id="rotateTokenBtn" class="danger-outline" type="button">Rotate pairing key</button>
               <button id="openRootFolder" class="secondary" type="button">Open engine folder</button>
             </div>
+            <p id="cfStatusLine" class="hint-line"></p>
+            <details class="json-drawer" style="margin-bottom:10px;">
+              <summary>Optional: Permanent Cloudflare Custom Domain Token</summary>
+              <div class="stack" style="margin-top:8px;">
+                <input id="cfHostname" placeholder="https://farmbot.yourdomain.com">
+                <input id="cfToken" type="password" placeholder="Cloudflare Tunnel Token (leave blank for instant free Quick Tunnel)">
+                <button id="saveCfNamedBtn" class="secondary small-btn" type="button">Start Permanent Tunnel</button>
+              </div>
+            </details>
             <p id="remoteStatusLine" class="hint-line"></p>
             <div id="pairQrBox" class="qr-card" hidden>
               <div id="pairQrSvg" class="qr-svg-wrap"></div>
@@ -436,6 +446,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=600"></script>
+  <script src="/app.js?v=601"></script>
 </body>
 </html>

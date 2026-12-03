@@ -1,0 +1,153 @@
+"""Zero-Tailscale Cloudflare Tunnel manager (free HTTPS + WSS edge routing via cloudflared.exe).
+
+Supports two modes:
+  1. Quick Tunnel (zero account, zero card, zero domain): spawns `cloudflared tunnel --url http://127.0.0.1:<port>`
+     and parses the live `https://<random>.trycloudflare.com` URL in ~2-3 seconds.
+  2. Named Tunnel (optional free permanent URL): spawns `cloudflared tunnel run --token <token>`
+     using your custom Cloudflare Zero Trust tunnel token & hostname.
+"""
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+TRY_URL_RE = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com', re.IGNORECASE)
+
+
+def find_cloudflared():
+    bundled = HERE / 'bin' / 'cloudflared.exe'
+    if bundled.is_file():
+        return str(bundled)
+    return shutil.which('cloudflared') or ''
+
+
+class CloudflareTunnelManager:
+    def __init__(self, port=8765):
+        self.port = int(port)
+        self._lock = threading.Lock()
+        self._proc = None
+        self._stop_ev = threading.Event()
+        self._thread = None
+        self._mode = 'quick'
+        self._token = ''
+        self._hostname = ''
+        self._url = ''
+        self._error = ''
+        self._started_at = 0.0
+
+    def available(self):
+        return bool(find_cloudflared())
+
+    def status(self):
+        with self._lock:
+            alive = self._proc is not None and self._proc.poll() is None
+            return {
+                'available': self.available(),
+                'running': alive,
+                'mode': self._mode,
+                'url': self._url if alive else '',
+                'hostname': self._hostname,
+                'token_configured': bool(self._token),
+                'error': self._error,
+            }
+
+    def start(self, token='', hostname='', wait_seconds=12.0):
+        exe = find_cloudflared()
+        if not exe:
+            raise ValueError('cloudflared.exe not found in FarmBot5/bin/')
+        token = str(token or '').strip()
+        hostname = str(hostname or '').strip()
+        if hostname and not (hostname.startswith('https://') or hostname.startswith('http://')):
+            hostname = 'https://' + hostname
+        hostname = hostname.rstrip('/')
+
+        with self._lock:
+            self._stop_unlocked()
+            self._stop_ev.clear()
+            self._token = token
+            self._hostname = hostname
+            self._mode = 'named' if token else 'quick'
+            self._url = hostname if token else ''
+            self._error = ''
+            self._started_at = time.time()
+            self._spawn_unlocked(exe)
+
+        deadline = time.monotonic() + float(wait_seconds)
+        while time.monotonic() < deadline:
+            st = self.status()
+            if not st['running']:
+                if st['error']:
+                    raise RuntimeError(st['error'])
+                break
+            if st['url']:
+                return st
+            if self._mode == 'named' and (time.time() - self._started_at) >= 2.0:
+                return st
+            time.sleep(0.2)
+        return self.status()
+
+    def _spawn_unlocked(self, exe):
+        if self._mode == 'named':
+            cmd = [exe, 'tunnel', '--no-autoupdate', 'run', '--token', self._token]
+        else:
+            cmd = [
+                exe, 'tunnel', '--no-autoupdate',
+                '--url', f'http://127.0.0.1:{self.port}',
+            ]
+        self._proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding='utf-8',
+            errors='replace',
+            bufsize=1,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        proc = self._proc
+
+        def _reader():
+            try:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self._stop_ev.is_set():
+                        break
+                    m = TRY_URL_RE.search(line)
+                    if m:
+                        with self._lock:
+                            self._url = m.group(0).rstrip('/')
+                            self._error = ''
+                    elif 'ERR ' in line or 'failed to' in line.lower():
+                        with self._lock:
+                            if not self._url:
+                                self._error = line.strip()[:220]
+            except Exception:
+                pass
+
+        self._thread = threading.Thread(target=_reader, daemon=True)
+        self._thread.start()
+
+    def _stop_unlocked(self):
+        self._stop_ev.set()
+        if self._proc is not None:
+            try:
+                self._proc.terminate()
+                self._proc.wait(timeout=2.5)
+            except Exception:
+                try:
+                    self._proc.kill()
+                except Exception:
+                    pass
+            self._proc = None
+        self._url = ''
+
+    def stop(self):
+        with self._lock:
+            self._stop_unlocked()
+            self._error = ''
+        return self.status()

@@ -26,8 +26,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 600
-APK_VERSION_NAME = '6.0.0-alpha1'
+APK_VERSION_CODE = 601
+APK_VERSION_NAME = '6.0.0-alpha2'
 _WOL_CACHE = None
 
 
@@ -441,6 +441,11 @@ class Controller:
         self.remote = bool(settings.get('remote_desktop', False))
         self.webhook_url = str(settings.get('webhook_url', '') or '').strip()
         self.watchdog_enabled = bool(settings.get('watchdog_enabled', False))
+        self.cloudflare_enabled = bool(settings.get('cloudflare_enabled', False))
+        self.cloudflare_token = str(settings.get('cloudflare_token', '') or '').strip()
+        self.cloudflare_hostname = str(settings.get('cloudflare_hostname', '') or '').strip()
+        self._cf_tunnel = None
+        self._port = 8765
         self._webhook_last_sent = {}
         self.alerts = collections.deque(maxlen=100)
         self.alert_epoch = secrets.token_hex(6)
@@ -1094,6 +1099,7 @@ class Controller:
                 'watchdog_enabled': self.watchdog_enabled,
                 'system_health': self.system_health(),
                 'wol': detect_host_wol_info(),
+                'cloudflare': self.tunnel_status(),
             }
 
     def _save_host_settings(self):
@@ -1104,8 +1110,57 @@ class Controller:
                 'remote_desktop': self.remote,
                 'webhook_url': self.webhook_url,
                 'watchdog_enabled': self.watchdog_enabled,
+                'cloudflare_enabled': self.cloudflare_enabled,
+                'cloudflare_token': self.cloudflare_token,
+                'cloudflare_hostname': self.cloudflare_hostname,
             },
         )
+
+    def _ensure_cf_mgr(self):
+        if self._cf_tunnel is None:
+            if str(HERE) not in sys.path:
+                sys.path.insert(0, str(HERE))
+            import cloudflare_tunnel
+            self._cf_tunnel = cloudflare_tunnel.CloudflareTunnelManager(port=self._port)
+        return self._cf_tunnel
+
+    def tunnel_status(self):
+        try:
+            st = self._ensure_cf_mgr().status()
+        except Exception as exc:
+            st = {'available': False, 'running': False, 'mode': 'quick', 'url': '', 'hostname': '', 'token_configured': False, 'error': str(exc)}
+        st['enabled'] = self.cloudflare_enabled
+        if not st.get('hostname') and self.cloudflare_hostname:
+            st['hostname'] = self.cloudflare_hostname
+        st['token_configured'] = bool(self.cloudflare_token)
+        return st
+
+    def start_tunnel(self, token=None, hostname=None, persist=True):
+        with self.lock:
+            if token is not None:
+                self.cloudflare_token = str(token).strip()
+            if hostname is not None:
+                self.cloudflare_hostname = str(hostname).strip()
+            tok = self.cloudflare_token
+            hn = self.cloudflare_hostname
+            if persist:
+                self.cloudflare_enabled = True
+                self._save_host_settings()
+        mgr = self._ensure_cf_mgr()
+        st = mgr.start(token=tok, hostname=hn, wait_seconds=12.0)
+        st['enabled'] = self.cloudflare_enabled
+        st['pair_info'] = self.pair_info()
+        return st
+
+    def stop_tunnel(self, persist=True):
+        with self.lock:
+            if persist:
+                self.cloudflare_enabled = False
+                self._save_host_settings()
+        mgr = self._ensure_cf_mgr()
+        st = mgr.stop()
+        st['enabled'] = self.cloudflare_enabled
+        return st
 
     def set_webhook(self, url):
         clean = str(url or '').strip()
@@ -2314,15 +2369,21 @@ class Controller:
         raise ValueError('Unknown input target')
 
     def pair_info(self):
-        """Return 1-tap phone pairing URLs + scannable QR SVG (local PC access only)."""
+        """Return 1-tap phone pairing URLs + scannable QR SVG (prefers active Cloudflare Tunnel over Tailscale)."""
         from urllib.parse import quote
         import mini_qr
+        cf = self.tunnel_status()
+        cf_url = cf.get('url', '') if cf.get('running') else ''
         ts_url = detect_tailscale_url()
-        magic_url = f'{ts_url}/?pair={self.token}' if ts_url else ''
-        app_link = f'farmbot5://connect?u={quote(ts_url, safe="")}&k={quote(self.token, safe="")}' if ts_url else ''
-        qr_svg = mini_qr.to_svg(app_link or magic_url, box_px=6, border=4) if ts_url else ''
+        primary_url = cf_url or ts_url
+        magic_url = f'{primary_url}/?pair={self.token}' if primary_url else ''
+        app_link = f'farmbot5://connect?u={quote(primary_url, safe="")}&k={quote(self.token, safe="")}' if primary_url else ''
+        qr_svg = mini_qr.to_svg(app_link or magic_url, box_px=6, border=4) if primary_url else ''
         return {
+            'cloudflare_url': cf_url,
             'tailscale_url': ts_url,
+            'active_url': primary_url,
+            'transport': 'cloudflare' if cf_url else ('tailscale' if ts_url else ''),
             'token': self.token,
             'magic_url': magic_url,
             'app_link': app_link,
@@ -2466,6 +2527,7 @@ class Handler(BaseHTTPRequestHandler):
             self.client_address[0] in ('127.0.0.1', '::1')
             and not self.headers.get('X-Forwarded-For')
             and not self.headers.get('X-Forwarded-Host')
+            and not self.headers.get('CF-Connecting-IP')
         )
 
     def _check_origin(self):
@@ -2682,6 +2744,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/system-health':
                 self.send(200, c.system_health())
                 return
+            if path == '/api/tunnel/status':
+                self.send(200, c.tunnel_status())
+                return
             if path == '/api/highlights':
                 serial = q.get('serial', [c.serials[0]])[0]
                 self.send(200, {'serial': serial, 'highlights': c.list_highlights(serial)})
@@ -2864,6 +2929,18 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/watchdog':
                 self.send(200, c.set_watchdog(bool(b.get('enabled'))))
+                return
+            if path == '/api/tunnel/start':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Cloudflare tunnel can only be started locally on the PC'})
+                    return
+                self.send(200, c.start_tunnel(token=b.get('token'), hostname=b.get('hostname')))
+                return
+            if path == '/api/tunnel/stop':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Cloudflare tunnel can only be stopped locally on the PC'})
+                    return
+                self.send(200, c.stop_tunnel())
                 return
             if path == '/api/pc-action':
                 self.send(200, c.pc_action(str(b.get('action', ''))))
@@ -3199,6 +3276,14 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(ctrl, port=8765):
+    ctrl._port = int(port)
+    if ctrl.cloudflare_enabled:
+        def _auto_cf():
+            try:
+                ctrl.start_tunnel(persist=False)
+            except Exception:
+                pass
+        threading.Thread(target=_auto_cf, daemon=True).start()
     srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
     srv.ctrl = ctrl
     return srv

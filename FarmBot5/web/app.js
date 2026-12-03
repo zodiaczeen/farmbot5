@@ -1859,6 +1859,22 @@ async function loadDiagnostics(forceProbe = false) {
       $('toggleWatchdogBtn').textContent = d.watchdog_enabled ? 'LDPlayer watchdog: ON' : 'LDPlayer watchdog: OFF';
       $('toggleWatchdogBtn').dataset.enabled = d.watchdog_enabled ? '1' : '0';
     }
+    const cf = d.cloudflare || {};
+    if ($('toggleCfTunnelBtn')) {
+      $('toggleCfTunnelBtn').textContent = cf.running
+        ? 'Stop Cloudflare Tunnel'
+        : 'Start Cloudflare Tunnel (Free, No Tailscale)';
+      $('toggleCfTunnelBtn').dataset.running = cf.running ? '1' : '0';
+      $('toggleCfTunnelBtn').className = cf.running ? 'danger-outline' : '';
+    }
+    if ($('cfStatusLine')) {
+      $('cfStatusLine').textContent = cf.running
+        ? `Cloudflare Tunnel ACTIVE (${cf.mode}): ${cf.url || 'connected'} · Scan QR below with Pixel 7a (no Tailscale needed!)`
+        : (cf.available ? 'Cloudflare Tunnel ready (₹0 free, zero Tailscale app required).' : 'cloudflared.exe not found in FarmBot5/bin/');
+    }
+    if ($('cfHostname') && cf.hostname && !$('cfHostname').value) {
+      $('cfHostname').value = cf.hostname;
+    }
     $('remoteStatusLine').textContent =
       `Remote desktop: ${d.remote_desktop ? 'ENABLED' : 'Disabled'} · Tailscale CLI: ${d.tailscale_installed ? 'Installed' : 'Not detected in PATH'} · Engine root: ${d.root}`;
     if ($('webhookUrl')) $('webhookUrl').value = d.webhook_url || '';
@@ -1871,6 +1887,7 @@ async function loadDiagnostics(forceProbe = false) {
       ['ADB binary', d.adb.found ? d.adb.path : 'Missing', d.adb.found],
       ['Tesseract OCR', d.tesseract.found ? d.tesseract.path : 'Missing', d.tesseract.found],
       ['LDPlayer CLI', d.ldconsole?.found ? d.ldconsole.path : 'Not detected', !!d.ldconsole?.found],
+      ['Cloudflare Tunnel', cf.running ? (cf.url || 'Running') : (cf.available ? 'Ready (Click Start above)' : 'Missing'), cf.running || cf.available],
       ['Tailscale Serve', d.tailscale_url || (d.tailscale_installed ? 'Installed (run tailscale serve --bg 8765)' : 'Not detected'), !!d.tailscale_url],
       ...d.profiles.map((p) => [`Profile (${p.serial})`, p.valid ? 'Valid' : p.error, p.valid]),
       ...d.assets.map((a) => [`Asset: ${a.name}`, a.found ? 'Found' : 'Missing', a.found]),
@@ -1940,6 +1957,28 @@ if ($('toggleAutostartBtn')) {
   $('toggleAutostartBtn').addEventListener('click', async () => {
     const next = $('toggleAutostartBtn').dataset.enabled !== '1';
     const res = await post('/api/autostart', { enabled: next }, next ? 'FarmBot 5 will start with Windows' : 'Windows auto-start disabled');
+    if (res) loadDiagnostics(false);
+  });
+}
+if ($('toggleCfTunnelBtn')) {
+  $('toggleCfTunnelBtn').addEventListener('click', async () => {
+    const isRunning = $('toggleCfTunnelBtn').dataset.running === '1';
+    if (isRunning) {
+      const res = await post('/api/tunnel/stop', {}, 'Cloudflare Tunnel stopped');
+      if (res) loadDiagnostics(false);
+    } else {
+      msg('Starting free Cloudflare Tunnel (~3 seconds)...');
+      const res = await post('/api/tunnel/start', { token: '', hostname: '' }, 'Cloudflare Tunnel live! Scan the updated QR code.');
+      if (res) loadDiagnostics(false);
+    }
+  });
+}
+if ($('saveCfNamedBtn')) {
+  $('saveCfNamedBtn').addEventListener('click', async () => {
+    const token = ($('cfToken')?.value || '').trim();
+    const hostname = ($('cfHostname')?.value || '').trim();
+    msg('Starting Cloudflare Tunnel...');
+    const res = await post('/api/tunnel/start', { token, hostname }, 'Cloudflare Tunnel started!');
     if (res) loadDiagnostics(false);
   });
 }
