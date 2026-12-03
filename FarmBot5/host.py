@@ -443,7 +443,7 @@ class Controller:
         self.remote = bool(settings.get('remote_desktop', False))
         self.webhook_url = str(settings.get('webhook_url', '') or '').strip()
         self.watchdog_enabled = bool(settings.get('watchdog_enabled', False))
-        self.cloudflare_enabled = bool(settings.get('cloudflare_enabled', False))
+        self.cloudflare_enabled = bool(settings.get('cloudflare_enabled', True))
         self.cloudflare_token = str(settings.get('cloudflare_token', '') or '').strip()
         self.cloudflare_hostname = str(settings.get('cloudflare_hostname', '') or '').strip()
         self.cf_sync_url = str(settings.get('cf_sync_url', '') or '').strip().rstrip('/')
