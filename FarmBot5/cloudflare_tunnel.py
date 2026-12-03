@@ -6,12 +6,14 @@ Supports two modes:
   2. Named Tunnel (optional free permanent URL): spawns `cloudflared tunnel run --token <token>`
      using your custom Cloudflare Zero Trust tunnel token & hostname.
 """
+import json
 import os
 import re
 import shutil
 import subprocess
 import threading
 import time
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -26,9 +28,35 @@ def find_cloudflared():
     return shutil.which('cloudflared') or ''
 
 
+def publish_sync_url(sync_url, sync_secret, tunnel_url):
+    """Push the active Quick Tunnel URL to the user's permanent free Cloudflare Worker."""
+    su = str(sync_url or '').strip().rstrip('/')
+    sk = str(sync_secret or '').strip()
+    tu = str(tunnel_url or '').strip().rstrip('/')
+    if not su or not sk or not tu:
+        return False, 'Sync URL or secret not configured'
+    payload = json.dumps({'url': tu}).encode('utf-8')
+    req = urllib.request.Request(
+        su + '/update',
+        data=payload,
+        headers={
+            'Content-Type': 'application/json',
+            'Authorization': 'Bearer ' + sk,
+            'User-Agent': 'FarmBot6/6.0',
+        },
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=8) as r:
+            return (200 <= r.status < 300), ''
+    except Exception as exc:
+        return False, str(exc)
+
+
 class CloudflareTunnelManager:
-    def __init__(self, port=8765):
+    def __init__(self, port=8765, on_url=None):
         self.port = int(port)
+        self.on_url = on_url
         self._lock = threading.Lock()
         self._proc = None
         self._stop_ev = threading.Event()
@@ -119,9 +147,13 @@ class CloudflareTunnelManager:
                         break
                     m = TRY_URL_RE.search(line)
                     if m:
+                        new_url = m.group(0).rstrip('/')
                         with self._lock:
-                            self._url = m.group(0).rstrip('/')
+                            self._url = new_url
                             self._error = ''
+                        cb = self.on_url
+                        if cb:
+                            threading.Thread(target=cb, args=(new_url,), daemon=True).start()
                     elif 'ERR ' in line or 'failed to' in line.lower():
                         with self._lock:
                             if not self._url:

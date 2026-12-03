@@ -35,6 +35,51 @@ public class FarmBotApi {
     public static final String KEY_WOL_MAC = "wol_mac";
     public static final String KEY_WOL_BROADCAST = "wol_broadcast";
     public static final String KEY_WOL_WEBHOOK = "wol_webhook";
+    public static final String KEY_SYNC_URL = "cf_sync_url";
+    public static final String KEY_SYNC_SECRET = "cf_sync_secret";
+
+    /**
+     * Queries the user's permanent free Cloudflare Worker (/resolve) to discover a refreshed
+     * trycloudflare.com URL after a PC reboot, updating KEY_URL while preserving the same-PC session cookie.
+     */
+    public static String resolveLatestUrl(Context ctx) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String su = prefs.getString(KEY_SYNC_URL, "");
+        String sk = prefs.getString(KEY_SYNC_SECRET, "");
+        if (su == null || su.trim().isEmpty() || sk == null || sk.trim().isEmpty()) return null;
+        String cleanSu = su.trim();
+        while (cleanSu.endsWith("/")) cleanSu = cleanSu.substring(0, cleanSu.length() - 1);
+        HttpURLConnection conn = null;
+        try {
+            URL u = new URL(cleanSu + "/resolve");
+            conn = (HttpURLConnection) u.openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(6000);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("Authorization", "Bearer " + sk.trim());
+            conn.setRequestProperty("User-Agent", "FarmBot6/6.0");
+            if (conn.getResponseCode() != 200) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            JSONObject obj = new JSONObject(sb.toString());
+            String fresh = obj.optString("url", "").trim();
+            while (fresh.endsWith("/")) fresh = fresh.substring(0, fresh.length() - 1);
+            if (!fresh.startsWith("https://")) return null;
+            String current = getCleanBaseUrl(ctx);
+            if (!fresh.equalsIgnoreCase(current)) {
+                prefs.edit().putString(KEY_URL, fresh).apply();
+                return fresh;
+            }
+            return fresh;
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
 
     public static class StatusSnapshot {
         public boolean online;
@@ -145,6 +190,17 @@ public class FarmBotApi {
                     wed.putString(KEY_WOL_MAC, wMac);
                     if (!wBc.isEmpty()) wed.putString(KEY_WOL_BROADCAST, wBc);
                     wed.apply();
+                }
+            }
+            JSONObject syncObj = root.optJSONObject("cf_sync");
+            if (syncObj != null) {
+                String sUrl = syncObj.optString("url", "");
+                String sSec = syncObj.optString("secret", "");
+                if (!sUrl.isEmpty() && !sSec.isEmpty()) {
+                    ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+                        .putString(KEY_SYNC_URL, sUrl)
+                        .putString(KEY_SYNC_SECRET, sSec)
+                        .apply();
                 }
             }
             JSONArray accounts = root.optJSONArray("accounts");

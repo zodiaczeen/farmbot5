@@ -1875,6 +1875,12 @@ async function loadDiagnostics(forceProbe = false) {
     if ($('cfHostname') && cf.hostname && !$('cfHostname').value) {
       $('cfHostname').value = cf.hostname;
     }
+    if ($('cfSyncUrl') && cf.sync_url && document.activeElement !== $('cfSyncUrl')) {
+      $('cfSyncUrl').value = cf.sync_url;
+    }
+    if ($('cfSyncSecret') && cf.sync_secret && document.activeElement !== $('cfSyncSecret')) {
+      $('cfSyncSecret').value = cf.sync_secret;
+    }
     $('remoteStatusLine').textContent =
       `Remote desktop: ${d.remote_desktop ? 'ENABLED' : 'Disabled'} · Tailscale CLI: ${d.tailscale_installed ? 'Installed' : 'Not detected in PATH'} · Engine root: ${d.root}`;
     if ($('webhookUrl')) $('webhookUrl').value = d.webhook_url || '';
@@ -1971,6 +1977,14 @@ if ($('toggleCfTunnelBtn')) {
       const res = await post('/api/tunnel/start', { token: '', hostname: '' }, 'Cloudflare Tunnel live! Scan the updated QR code.');
       if (res) loadDiagnostics(false);
     }
+  });
+}
+if ($('saveCfSyncBtn')) {
+  $('saveCfSyncBtn').addEventListener('click', async () => {
+    const sync_url = ($('cfSyncUrl')?.value || '').trim();
+    const sync_secret = ($('cfSyncSecret')?.value || '').trim();
+    const res = await post('/api/tunnel/sync', { sync_url, sync_secret }, 'Permanent auto-sync Worker saved & synced!');
+    if (res) loadDiagnostics(false);
   });
 }
 if ($('saveCfNamedBtn')) {

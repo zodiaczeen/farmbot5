@@ -26,8 +26,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 601
-APK_VERSION_NAME = '6.0.0-alpha2'
+APK_VERSION_CODE = 602
+APK_VERSION_NAME = '6.0.0-alpha3'
 _WOL_CACHE = None
 
 
@@ -444,6 +444,9 @@ class Controller:
         self.cloudflare_enabled = bool(settings.get('cloudflare_enabled', False))
         self.cloudflare_token = str(settings.get('cloudflare_token', '') or '').strip()
         self.cloudflare_hostname = str(settings.get('cloudflare_hostname', '') or '').strip()
+        self.cf_sync_url = str(settings.get('cf_sync_url', '') or '').strip().rstrip('/')
+        self.cf_sync_secret = str(settings.get('cf_sync_secret', '') or '').strip() or secrets.token_urlsafe(24)
+        self._cf_sync_status = ''
         self._cf_tunnel = None
         self._port = 8765
         self._webhook_last_sent = {}
@@ -898,6 +901,7 @@ class Controller:
                 'ldplayer_available': bool(self.ldconsole),
                 'sleep_guard_active': any(self.running(s) for s in self.serials),
                 'wol': detect_host_wol_info(),
+                'cf_sync': {'url': self.cf_sync_url, 'secret': self.cf_sync_secret} if self.cf_sync_url else None,
             }
 
     def chart_data(self, scope=None):
@@ -1113,15 +1117,34 @@ class Controller:
                 'cloudflare_enabled': self.cloudflare_enabled,
                 'cloudflare_token': self.cloudflare_token,
                 'cloudflare_hostname': self.cloudflare_hostname,
+                'cf_sync_url': self.cf_sync_url,
+                'cf_sync_secret': self.cf_sync_secret,
             },
         )
+
+    def _on_cf_tunnel_url(self, new_url):
+        if not self.cf_sync_url or not self.cf_sync_secret:
+            return
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import cloudflare_tunnel
+        for attempt in range(3):
+            ok, err = cloudflare_tunnel.publish_sync_url(self.cf_sync_url, self.cf_sync_secret, new_url)
+            if ok:
+                self._cf_sync_status = f'Synced {new_url}'
+                return
+            self._cf_sync_status = f'Sync failed: {err}'
+            time.sleep(2.0)
 
     def _ensure_cf_mgr(self):
         if self._cf_tunnel is None:
             if str(HERE) not in sys.path:
                 sys.path.insert(0, str(HERE))
             import cloudflare_tunnel
-            self._cf_tunnel = cloudflare_tunnel.CloudflareTunnelManager(port=self._port)
+            self._cf_tunnel = cloudflare_tunnel.CloudflareTunnelManager(
+                port=self._port,
+                on_url=self._on_cf_tunnel_url,
+            )
         return self._cf_tunnel
 
     def tunnel_status(self):
@@ -1133,7 +1156,25 @@ class Controller:
         if not st.get('hostname') and self.cloudflare_hostname:
             st['hostname'] = self.cloudflare_hostname
         st['token_configured'] = bool(self.cloudflare_token)
+        st['sync_url'] = self.cf_sync_url
+        st['sync_secret'] = self.cf_sync_secret
+        st['sync_status'] = self._cf_sync_status
         return st
+
+    def configure_tunnel_sync(self, sync_url, sync_secret=''):
+        su = str(sync_url or '').strip().rstrip('/')
+        if su and not (su.startswith('https://') or su.startswith('http://')):
+            su = 'https://' + su
+        sk = str(sync_secret or '').strip()
+        with self.lock:
+            self.cf_sync_url = su
+            if sk:
+                self.cf_sync_secret = sk
+            self._save_host_settings()
+        st = self.tunnel_status()
+        if su and st.get('running') and st.get('url'):
+            self._on_cf_tunnel_url(st['url'])
+        return self.tunnel_status()
 
     def start_tunnel(self, token=None, hostname=None, persist=True):
         with self.lock:
@@ -2377,7 +2418,10 @@ class Controller:
         ts_url = detect_tailscale_url()
         primary_url = cf_url or ts_url
         magic_url = f'{primary_url}/?pair={self.token}' if primary_url else ''
-        app_link = f'farmbot5://connect?u={quote(primary_url, safe="")}&k={quote(self.token, safe="")}' if primary_url else ''
+        extra_sync = ''
+        if self.cf_sync_url and self.cf_sync_secret:
+            extra_sync = f'&su={quote(self.cf_sync_url, safe="")}&sk={quote(self.cf_sync_secret, safe="")}'
+        app_link = f'farmbot5://connect?u={quote(primary_url, safe="")}&k={quote(self.token, safe="")}{extra_sync}' if primary_url else ''
         qr_svg = mini_qr.to_svg(app_link or magic_url, box_px=6, border=4) if primary_url else ''
         return {
             'cloudflare_url': cf_url,
@@ -2941,6 +2985,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(403, {'error': 'Cloudflare tunnel can only be stopped locally on the PC'})
                     return
                 self.send(200, c.stop_tunnel())
+                return
+            if path == '/api/tunnel/sync':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Auto-sync Worker can only be configured locally on the PC'})
+                    return
+                self.send(200, c.configure_tunnel_sync(b.get('sync_url', ''), b.get('sync_secret', '')))
                 return
             if path == '/api/pc-action':
                 self.send(200, c.pc_action(str(b.get('action', ''))))

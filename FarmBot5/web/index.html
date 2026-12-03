@@ -372,6 +372,14 @@
             </div>
             <p id="cfStatusLine" class="hint-line"></p>
             <details class="json-drawer" style="margin-bottom:10px;">
+              <summary>Permanent Auto-Sync Worker (Free workers.dev, survives PC reboots)</summary>
+              <div class="stack" style="margin-top:8px;">
+                <input id="cfSyncUrl" placeholder="https://farmbot6-sync.yourname.workers.dev">
+                <input id="cfSyncSecret" type="text" placeholder="Sync Secret (auto-generated — paste into Worker SYNC_SECRET)">
+                <button id="saveCfSyncBtn" class="small-btn" type="button">Save &amp; Sync URL Now</button>
+              </div>
+            </details>
+            <details class="json-drawer" style="margin-bottom:10px;">
               <summary>Optional: Permanent Cloudflare Custom Domain Token</summary>
               <div class="stack" style="margin-top:8px;">
                 <input id="cfHostname" placeholder="https://farmbot.yourdomain.com">
@@ -446,6 +454,6 @@
     </div>
   </div>
 
-  <script src="/app.js?v=601"></script>
+  <script src="/app.js?v=602"></script>
 </body>
 </html>

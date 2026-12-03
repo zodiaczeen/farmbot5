@@ -59,8 +59,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 601;
-    private static final String APP_VERSION_NAME = "6.0.0-alpha2";
+    private static final int APP_VERSION_CODE = 602;
+    private static final String APP_VERSION_NAME = "6.0.0-alpha3";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
@@ -231,6 +231,40 @@ public class MainActivity extends Activity {
         startActivity(i);
     }
 
+    private void tryResolveAndReconnect(WebView view) {
+        new Thread(() -> {
+            String fresh = FarmBotApi.resolveLatestUrl(MainActivity.this);
+            runOnUiThread(() -> {
+                if (fresh != null && !fresh.isEmpty() && !fresh.equalsIgnoreCase(currentUrl)) {
+                    // PC rebooted & got a fresh Cloudflare Quick Tunnel URL -> carry session cookie seamlessly!
+                    String savedCookie = FarmBotApi.getCookie(MainActivity.this);
+                    if (!savedCookie.isEmpty()) {
+                        CookieManager cm = CookieManager.getInstance();
+                        for (String part : savedCookie.split(";")) {
+                            String trimmed = part.trim();
+                            if (!trimmed.isEmpty()) cm.setCookie(fresh, trimmed + "; Path=/");
+                        }
+                        cm.flush();
+                    }
+                    currentUrl = fresh;
+                    urlInput.setText(fresh);
+                    pageHadError = false;
+                    offlineOverlay.setVisibility(View.GONE);
+                    statusLabel.setText("  •  Auto-reconnected");
+                    statusLabel.setTextColor(PURPLE_LIGHT);
+                    webView.loadUrl(fresh);
+                    return;
+                }
+                view.postDelayed(() -> {
+                    if (pageHadError && !currentUrl.isEmpty() && setupView.getVisibility() != View.VISIBLE) {
+                        pageHadError = false;
+                        webView.loadUrl(currentUrl);
+                    }
+                }, 5000);
+            });
+        }, "FarmBot6-ResolveUrl").start();
+    }
+
     private void triggerWakePc() {
         Toast.makeText(this, "Sending Wake-on-LAN packet...", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
@@ -292,10 +326,18 @@ public class MainActivity extends Activity {
         if ("farmbot5".equalsIgnoreCase(data.getScheme()) && "connect".equalsIgnoreCase(data.getHost())) {
             String u = data.getQueryParameter("u");
             String k = data.getQueryParameter("k");
+            String su = data.getQueryParameter("su");
+            String sk = data.getQueryParameter("sk");
             if (u != null && !u.trim().isEmpty()) {
                 String cleanBase = u.trim();
                 while (cleanBase.endsWith("/")) cleanBase = cleanBase.substring(0, cleanBase.length() - 1);
                 saveServerUrl(cleanBase);
+                if (su != null && !su.trim().isEmpty() && sk != null && !sk.trim().isEmpty()) {
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                        .putString(FarmBotApi.KEY_SYNC_URL, su.trim())
+                        .putString(FarmBotApi.KEY_SYNC_SECRET, sk.trim())
+                        .apply();
+                }
                 urlInput.setText(cleanBase);
                 String target = (k != null && !k.trim().isEmpty())
                     ? cleanBase + "/?pair=" + Uri.encode(k.trim())
@@ -521,14 +563,22 @@ public class MainActivity extends Activity {
                 if (request != null && request.isForMainFrame()) {
                     pageHadError = true;
                     offlineOverlay.setVisibility(View.VISIBLE);
-                    statusLabel.setText("  •  Offline (check Tailscale VPN)");
+                    statusLabel.setText("  •  Reconnecting...");
                     statusLabel.setTextColor(STATUS_RED);
-                    view.postDelayed(() -> {
-                        if (pageHadError && !currentUrl.isEmpty() && setupView.getVisibility() != View.VISIBLE) {
-                            pageHadError = false;
-                            webView.loadUrl(currentUrl);
-                        }
-                    }, 5000);
+                    tryResolveAndReconnect(view);
+                }
+            }
+
+            @Override
+            public void onReceivedHttpError(WebView view, WebResourceRequest request, android.webkit.WebResourceResponse errorResponse) {
+                if (request != null && request.isForMainFrame() && errorResponse != null) {
+                    int code = errorResponse.getStatusCode();
+                    if (code == 530 || code == 502 || code == 503 || code == 404) {
+                        pageHadError = true;
+                        statusLabel.setText("  •  Refreshing tunnel URL...");
+                        statusLabel.setTextColor(PURPLE_LIGHT);
+                        tryResolveAndReconnect(view);
+                    }
                 }
             }
         });
