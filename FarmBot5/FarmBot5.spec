@@ -5,7 +5,7 @@ from pathlib import Path
 bin_dir = Path(SPECPATH) / 'bin'
 media_binaries = [
     (str(bin_dir / name), 'bin')
-    for name in ('go2rtc.exe', 'ffmpeg.exe')
+    for name in ('go2rtc.exe', 'ffmpeg.exe', 'cloudflared.exe')
     if (bin_dir / name).is_file()
 ]
 
@@ -15,12 +15,16 @@ a = Analysis(
     binaries=[],
     datas=[
         ('host.py', '.'),
+        ('host_service.py', '.'),
+        ('cloudflare_tunnel.py', '.'),
         ('mini_qr.py', '.'),
         ('fast_capture.py', '.'),
         ('fast_touch.py', '.'),
         ('h264_streamer.py', '.'),
         ('webrtc_media.py', '.'),
         ('webrtc_source.py', '.'),
+        ('install_bg_service.bat', '.'),
+        ('uninstall_bg_service.bat', '.'),
         ('web', 'web'),
     ] + media_binaries,
     hiddenimports=[],
