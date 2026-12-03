@@ -59,8 +59,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 546;
-    private static final String APP_VERSION_NAME = "5.4.6";
+    private static final int APP_VERSION_CODE = 600;
+    private static final String APP_VERSION_NAME = "6.0.0-alpha1";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
@@ -211,6 +211,79 @@ public class MainActivity extends Activity {
                 syncAlertServiceCookie(currentUrl);
             });
         }
+
+        @JavascriptInterface
+        public void openNativeConsole(String target, String quality, int fps) {
+            runOnUiThread(() -> launchNativeConsole(target, quality, fps));
+        }
+
+        @JavascriptInterface
+        public void wakePc() {
+            runOnUiThread(() -> triggerWakePc());
+        }
+    }
+
+    private void launchNativeConsole(String target, String quality, int fps) {
+        Intent i = new Intent(this, NativeConsoleActivity.class);
+        if (target != null && !target.isEmpty()) i.putExtra(NativeConsoleActivity.EXTRA_TARGET, target);
+        if (quality != null && !quality.isEmpty()) i.putExtra(NativeConsoleActivity.EXTRA_QUALITY, quality);
+        i.putExtra(NativeConsoleActivity.EXTRA_FPS, fps > 0 ? fps : 60);
+        startActivity(i);
+    }
+
+    private void triggerWakePc() {
+        Toast.makeText(this, "Sending Wake-on-LAN packet...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            String msg = WakeOnLan.wakePc(this);
+            runOnUiThread(() -> {
+                Toast.makeText(MainActivity.this, msg, Toast.LENGTH_LONG).show();
+                if (!currentUrl.isEmpty() && offlineOverlay.getVisibility() == View.VISIBLE) {
+                    webView.postDelayed(() -> {
+                        pageHadError = false;
+                        offlineOverlay.setVisibility(View.GONE);
+                        statusLabel.setText("  •  Waking PC...");
+                        statusLabel.setTextColor(PURPLE_LIGHT);
+                        webView.loadUrl(currentUrl);
+                    }, 6000);
+                }
+            });
+        }, "FarmBot6-WoL").start();
+    }
+
+    private void showWolConfigDialog() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(20), dp(14), dp(20), dp(8));
+
+        EditText macIn = new EditText(this);
+        macIn.setHint("PC MAC (e.g. AA:BB:CC:DD:EE:FF)");
+        macIn.setText(prefs.getString(FarmBotApi.KEY_WOL_MAC, ""));
+        box.addView(macIn);
+
+        EditText bcIn = new EditText(this);
+        bcIn.setHint("Broadcast IP (default 255.255.255.255)");
+        bcIn.setText(prefs.getString(FarmBotApi.KEY_WOL_BROADCAST, "255.255.255.255"));
+        box.addView(bcIn);
+
+        EditText hookIn = new EditText(this);
+        hookIn.setHint("Optional 5G Remote Wake Webhook URL");
+        hookIn.setText(prefs.getString(FarmBotApi.KEY_WOL_WEBHOOK, ""));
+        box.addView(hookIn);
+
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Wake-on-LAN Settings")
+            .setView(box)
+            .setPositiveButton("Save", (d, w) -> {
+                prefs.edit()
+                    .putString(FarmBotApi.KEY_WOL_MAC, macIn.getText().toString().trim().toUpperCase())
+                    .putString(FarmBotApi.KEY_WOL_BROADCAST, bcIn.getText().toString().trim())
+                    .putString(FarmBotApi.KEY_WOL_WEBHOOK, hookIn.getText().toString().trim())
+                    .apply();
+                Toast.makeText(this, "Wake-on-LAN settings saved", Toast.LENGTH_SHORT).show();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
     }
 
     private boolean handleIncomingIntent(Intent intent) {
@@ -264,7 +337,7 @@ public class MainActivity extends Activity {
         topBar.setPadding(dp(12), dp(8), dp(12), dp(8));
 
         TextView brand = new TextView(this);
-        brand.setText("FarmBot 5.4");
+        brand.setText("FarmBot 6");
         brand.setTextColor(TEXT_WHITE);
         brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         brand.setTypeface(Typeface.DEFAULT_BOLD);
@@ -299,13 +372,22 @@ public class MainActivity extends Activity {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             PopupMenu pm = new PopupMenu(this, v);
             boolean bioNow = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
-            pm.getMenu().add(0, 1, 0, "Check for APK Update (v" + APP_VERSION_NAME + ")");
-            pm.getMenu().add(0, 2, 1, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
-            pm.getMenu().add(0, 3, 2, "Change PC URL");
-            pm.getMenu().add(0, 4, 3, "Open Tailscale VPN");
+            pm.getMenu().add(0, 5, 0, "Native 60 FPS Console");
+            pm.getMenu().add(0, 6, 1, "Wake PC (WoL)");
+            pm.getMenu().add(0, 7, 2, "Wake-on-LAN Settings");
+            pm.getMenu().add(0, 1, 3, "Check for APK Update (v" + APP_VERSION_NAME + ")");
+            pm.getMenu().add(0, 2, 4, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
+            pm.getMenu().add(0, 3, 5, "Change PC URL");
+            pm.getMenu().add(0, 4, 6, "Open Tailscale VPN");
             pm.setOnMenuItemClickListener(item -> {
                 int id = item.getItemId();
-                if (id == 1) {
+                if (id == 5) {
+                    launchNativeConsole("emu:emulator-5554", "1080", 60);
+                } else if (id == 6) {
+                    triggerWakePc();
+                } else if (id == 7) {
+                    showWolConfigDialog();
+                } else if (id == 1) {
                     Toast.makeText(this, "Checking for APK updates...", Toast.LENGTH_SHORT).show();
                     checkForApkUpdate(true);
                 } else if (id == 2) {
@@ -663,13 +745,19 @@ public class MainActivity extends Activity {
         LinearLayout btnRow = new LinearLayout(this);
         btnRow.setOrientation(LinearLayout.HORIZONTAL);
 
-        Button tsBtn = makeCompactButton("Open Tailscale", PURPLE_DEEP, 0);
+        Button wakeBtn = makeCompactButton("Wake PC", Color.parseColor("#1D6F52"), 0);
+        wakeBtn.setOnClickListener(v -> triggerWakePc());
+        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        wLp.setMarginEnd(dp(8));
+        btnRow.addView(wakeBtn, wLp);
+
+        Button tsBtn = makeCompactButton("Tailscale", PURPLE_DEEP, 0);
         tsBtn.setOnClickListener(v -> openTailscaleApp());
         LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        tsLp.setMarginEnd(dp(10));
+        tsLp.setMarginEnd(dp(8));
         btnRow.addView(tsBtn, tsLp);
 
-        Button retryBtn = makeCompactButton("Retry Now", BG_DARK, PANEL_LINE);
+        Button retryBtn = makeCompactButton("Retry", BG_DARK, PANEL_LINE);
         retryBtn.setOnClickListener(v -> {
             if (!currentUrl.isEmpty()) {
                 pageHadError = false;

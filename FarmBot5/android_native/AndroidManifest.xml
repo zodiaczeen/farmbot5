@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.personal.farmbot5"
-    android:versionCode="546"
-    android:versionName="5.4.6">
+    android:versionCode="600"
+    android:versionName="6.0.0-alpha1">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -41,6 +41,13 @@
                 <data android:scheme="farmbot5" android:host="connect" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".NativeConsoleActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+            android:exported="false"
+            android:hardwareAccelerated="true"
+            android:screenOrientation="sensorLandscape" />
 
         <service
             android:name=".AlertService"

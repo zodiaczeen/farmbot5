@@ -32,6 +32,9 @@ public class FarmBotApi {
     public static final String KEY_ANY_RUNNING = "summary_any_running";
     public static final String KEY_ALL_PAUSED = "summary_all_paused";
     public static final String KEY_WIDGET_ACCOUNTS = "widget_accounts_json";
+    public static final String KEY_WOL_MAC = "wol_mac";
+    public static final String KEY_WOL_BROADCAST = "wol_broadcast";
+    public static final String KEY_WOL_WEBHOOK = "wol_webhook";
 
     public static class StatusSnapshot {
         public boolean online;
@@ -133,6 +136,17 @@ public class FarmBotApi {
                 while ((line = br.readLine()) != null) sb.append(line);
             }
             JSONObject root = new JSONObject(sb.toString());
+            JSONObject wolObj = root.optJSONObject("wol");
+            if (wolObj != null) {
+                String wMac = wolObj.optString("mac", "");
+                String wBc = wolObj.optString("broadcast", "");
+                if (!wMac.isEmpty()) {
+                    SharedPreferences.Editor wed = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit();
+                    wed.putString(KEY_WOL_MAC, wMac);
+                    if (!wBc.isEmpty()) wed.putString(KEY_WOL_BROADCAST, wBc);
+                    wed.apply();
+                }
+            }
             JSONArray accounts = root.optJSONArray("accounts");
             snap.online = true;
             int running = 0;

@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -25,8 +26,54 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 546
-APK_VERSION_NAME = '5.4.6'
+APK_VERSION_CODE = 600
+APK_VERSION_NAME = '6.0.0-alpha1'
+_WOL_CACHE = None
+
+
+def detect_host_wol_info():
+    """Return {'mac': 'AA:BB:CC:DD:EE:FF', 'ip': '...', 'broadcast': '...'} for Wake-on-LAN."""
+    global _WOL_CACHE
+    if _WOL_CACHE is not None:
+        return dict(_WOL_CACHE)
+    ip = ''
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(('8.8.8.8', 80))
+        ip = s.getsockname()[0]
+        s.close()
+    except Exception:
+        ip = ''
+    mac = ''
+    if os.name == 'nt' and ip:
+        try:
+            out = subprocess.check_output(
+                ['ipconfig', '/all'],
+                text=True, encoding='utf-8', errors='replace',
+                timeout=4, creationflags=CREATE_NO_WINDOW,
+            )
+            cur_mac = ''
+            for line in out.splitlines():
+                low = line.lower()
+                if 'physical address' in low and ':' in line:
+                    raw = line.split(':', 1)[1].strip().replace('-', ':').upper()
+                    if len(raw) == 17 and raw.count(':') == 5:
+                        cur_mac = raw
+                elif ip in line and cur_mac:
+                    mac = cur_mac
+                    break
+        except Exception:
+            pass
+    if not mac:
+        node = uuid.getnode()
+        if (node >> 40) % 2 == 0:
+            mac = ':'.join(f'{(node >> i) & 0xFF:02X}' for i in range(40, -1, -8))
+    broadcast = '255.255.255.255'
+    if ip and ip.count('.') == 3:
+        parts = ip.split('.')
+        broadcast = f'{parts[0]}.{parts[1]}.{parts[2]}.255'
+    _WOL_CACHE = {'mac': mac, 'ip': ip, 'broadcast': broadcast}
+    return dict(_WOL_CACHE)
 
 
 def _fc():
@@ -839,12 +886,13 @@ class Controller:
                 'scope': scope,
                 'period_info': period_info,
                 'remote_desktop': self.remote,
-                'version': '5.4.2 / engine 2.4.19',
+                'version': '6.0.0-alpha1 / engine 2.4.19',
                 'heroes': self.heroes,
                 'modes': self.modes,
                 'default_point': self.default_point,
                 'ldplayer_available': bool(self.ldconsole),
                 'sleep_guard_active': any(self.running(s) for s in self.serials),
+                'wol': detect_host_wol_info(),
             }
 
     def chart_data(self, scope=None):
@@ -1045,6 +1093,7 @@ class Controller:
                 'windows_autostart': self.get_windows_autostart(),
                 'watchdog_enabled': self.watchdog_enabled,
                 'system_health': self.system_health(),
+                'wol': detect_host_wol_info(),
             }
 
     def _save_host_settings(self):

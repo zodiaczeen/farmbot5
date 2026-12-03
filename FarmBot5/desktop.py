@@ -258,13 +258,29 @@ class Shell(QMainWindow):
         menu.addSeparator()
         menu.addAction('Stop workers and quit', self.quit_app)
 
+        self.attached_external_host = False
+        port_busy = False
         with socket.socket() as sock:
-            if sock.connect_ex(('127.0.0.1', self.port)) == 0:
-                raise RuntimeError(
-                    f'Port {self.port} is already in use. Close any running FarmBot host or pass --port <other>.'
-                )
+            port_busy = (sock.connect_ex(('127.0.0.1', self.port)) == 0)
 
-        self.start_host()
+        if port_busy:
+            # Attach cleanly if an independent background FarmBot Host Service is already running!
+            attached = False
+            try:
+                with urllib.request.urlopen(self.url.toString() + 'api/health', timeout=1.0) as r:
+                    if r.status == 200:
+                        attached = True
+            except Exception:
+                attached = False
+            if not attached:
+                raise RuntimeError(
+                    f'Port {self.port} is already in use by another program. Close it or pass --port <other>.'
+                )
+            self.attached_external_host = True
+            self.host = None
+            menu.addAction('Close viewer (keep background host running)', self._close_viewer_only)
+        else:
+            self.start_host()
         self.attempts = 0
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_ready)
@@ -397,7 +413,8 @@ class Shell(QMainWindow):
 
     def check_ready(self):
         self.attempts += 1
-        if self.host.poll() is not None or self.attempts > 50:
+        host_dead = (not self.attached_external_host) and (self.host is None or self.host.poll() is not None)
+        if host_dead or self.attempts > 50:
             self.timer.stop()
             snippet = self._tail_host_log()
             QMessageBox.critical(
@@ -575,8 +592,22 @@ class Shell(QMainWindow):
         self.hide()
         self.tray.showMessage('FarmBot 5', 'Still running in the system tray. Right-click the tray icon to quit safely.')
 
+    def _close_viewer_only(self):
+        self.quitting = True
+        self.tray.hide()
+        QApplication.quit()
+
     def quit_app(self):
         if self.quit_in_progress:
+            return
+        if self.attached_external_host:
+            answer = QMessageBox.question(
+                self,
+                'Close FarmBot Desktop Viewer',
+                'Connected to the background FarmBot Host Service.\n\nClose this desktop window while keeping the background host & phone access running?',
+            )
+            if answer == QMessageBox.StandardButton.Yes:
+                self._close_viewer_only()
             return
         answer = QMessageBox.question(
             self,

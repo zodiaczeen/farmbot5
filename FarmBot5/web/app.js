@@ -2340,6 +2340,11 @@ function switchActiveScreen(screenId) {
 }
 
 async function openScreenInConsole(screenId, goFullscreen = false) {
+  if (goFullscreen && window.FarmBotNative && typeof window.FarmBotNative.openNativeConsole === 'function') {
+    stopAllPreviewStreams();
+    window.FarmBotNative.openNativeConsole(screenId, $('desktopQuality')?.value || '1080', Number($('desktopMode')?.value || '60'));
+    return;
+  }
   activeScreenId = screenId;
   desktopViewing = true;
   desktopManual = true;
@@ -2415,6 +2420,14 @@ $('desktopMode').addEventListener('change', () => {
 });
 
 $('desktopFullscreen').addEventListener('click', async () => {
+  // Inside FarmBot 6 Android APK, launch the native MediaCodec + SurfaceView 60 FPS console!
+  if (window.FarmBotNative && typeof window.FarmBotNative.openNativeConsole === 'function') {
+    const q = $('desktopQuality')?.value || '1080';
+    const f = Number($('desktopMode')?.value || '60');
+    stopDesktopStream();
+    window.FarmBotNative.openNativeConsole(activeScreenId, q, f);
+    return;
+  }
   if (!desktopViewing) {
     desktopViewing = true;
     $('desktopToggle').textContent = 'Stop live feed';

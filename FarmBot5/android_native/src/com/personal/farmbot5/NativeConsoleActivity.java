@@ -1,0 +1,740 @@
+package com.personal.farmbot5;
+
+import android.app.Activity;
+import android.content.pm.ActivityInfo;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.media.MediaCodec;
+import android.media.MediaFormat;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Base64;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.HapticFeedbackConstants;
+import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.Socket;
+import java.net.URLEncoder;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.util.Locale;
+
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.SSLSocketFactory;
+
+/**
+ * Pure native Android hardware-accelerated 60 FPS Live Console (MediaCodec + SurfaceView).
+ * Bypasses WebView canvas overhead completely for <30ms latency and full 60 FPS 1080p decode.
+ */
+public class NativeConsoleActivity extends Activity implements SurfaceHolder.Callback {
+    public static final String EXTRA_TARGET = "target";
+    public static final String EXTRA_QUALITY = "quality";
+    public static final String EXTRA_FPS = "fps";
+
+    private SurfaceView surfaceView;
+    private volatile Surface activeSurface;
+    private TextView hudBadge;
+    private LinearLayout hudBar;
+    private Button hudToggleBtn;
+    private boolean hudHidden = false;
+
+    private String currentTarget = "emu:emulator-5554";
+    private String currentQuality = "1080";
+    private int currentFps = 60;
+    private int videoWidth = 1920;
+    private int videoHeight = 1080;
+
+    private volatile boolean running = false;
+    private volatile int sessionGen = 0;
+    private volatile Socket activeSocket;
+    private volatile OutputStream activeOut;
+    private final Object sendLock = new Object();
+    private final SecureRandom rng = new SecureRandom();
+    private final Handler uiHandler = new Handler(Looper.getMainLooper());
+
+    // Touch gesture tracking
+    private float downX, downY;
+    private boolean dragging = false;
+    private boolean longPressTriggered = false;
+    private long lastMoveSendMs = 0L;
+    private Runnable longPressRunnable;
+
+    @Override
+    protected void onCreate(Bundle savedInstanceState) {
+        super.onCreate(savedInstanceState);
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+
+        if (getIntent() != null) {
+            String t = getIntent().getStringExtra(EXTRA_TARGET);
+            String q = getIntent().getStringExtra(EXTRA_QUALITY);
+            int f = getIntent().getIntExtra(EXTRA_FPS, 60);
+            if (t != null && !t.isEmpty()) currentTarget = t;
+            if (q != null && !q.isEmpty()) currentQuality = q;
+            if (f >= 15 && f <= 60) currentFps = f;
+        }
+
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+
+        surfaceView = new SurfaceView(this);
+        FrameLayout.LayoutParams svLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
+        surfaceView.getHolder().addCallback(this);
+        surfaceView.setOnTouchListener(this::handleSurfaceTouch);
+        root.addView(surfaceView, svLp);
+
+        buildHudOverlay(root);
+        setContentView(root);
+        enterImmersive();
+    }
+
+    private int dp(int v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    }
+
+    private GradientDrawable pillBg(int fill, int stroke, int radDp) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(fill);
+        if (stroke != 0) gd.setStroke(dp(1), stroke);
+        gd.setCornerRadius(dp(radDp));
+        return gd;
+    }
+
+    private Button hudBtn(String text, int fill) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setAllCaps(false);
+        b.setTextColor(Color.parseColor("#F7F3FF"));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(9), dp(5), dp(9), dp(5));
+        b.setBackground(pillBg(fill, Color.parseColor("#4C3B6E"), 8));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(5);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void buildHudOverlay(FrameLayout root) {
+        hudBar = new LinearLayout(this);
+        hudBar.setOrientation(LinearLayout.HORIZONTAL);
+        hudBar.setGravity(Gravity.CENTER_VERTICAL);
+        hudBar.setBackground(pillBg(Color.parseColor("#CC140F21"), Color.parseColor("#4C3B6E"), 12));
+        hudBar.setPadding(dp(10), dp(5), dp(8), dp(5));
+
+        hudBadge = new TextView(this);
+        hudBadge.setText("Connecting Native GPU...");
+        hudBadge.setTextColor(Color.parseColor("#6EE7B7"));
+        hudBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        hudBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        hudBar.addView(hudBadge);
+
+        Button bLd1 = hudBtn("LD1", Color.parseColor("#251D38"));
+        bLd1.setOnClickListener(v -> switchStream("emu:emulator-5554", currentQuality));
+        hudBar.addView(bLd1);
+
+        Button bLd2 = hudBtn("LD2", Color.parseColor("#251D38"));
+        bLd2.setOnClickListener(v -> switchStream("emu:emulator-5556", currentQuality));
+        hudBar.addView(bLd2);
+
+        Button bM1 = hudBtn("PC1", Color.parseColor("#251D38"));
+        bM1.setOnClickListener(v -> switchStream("monitor:0", currentQuality));
+        hudBar.addView(bM1);
+
+        Button bM2 = hudBtn("PC2", Color.parseColor("#251D38"));
+        bM2.setOnClickListener(v -> switchStream("monitor:1", currentQuality));
+        hudBar.addView(bM2);
+
+        Button bQual = hudBtn(currentQuality + "p", Color.parseColor("#2D2246"));
+        bQual.setOnClickListener(v -> {
+            String nextQ = "1080".equals(currentQuality) ? "720" : "1080";
+            bQual.setText(nextQ + "p");
+            switchStream(currentTarget, nextQ);
+        });
+        hudBar.addView(bQual);
+
+        Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
+        bBack.setOnClickListener(v -> sendKey("back"));
+        hudBar.addView(bBack);
+
+        Button bHome = hudBtn("Home", Color.parseColor("#251D38"));
+        bHome.setOnClickListener(v -> sendKey("home"));
+        hudBar.addView(bHome);
+
+        Button bHide = hudBtn("Hide", Color.parseColor("#251D38"));
+        bHide.setOnClickListener(v -> {
+            hudHidden = true;
+            hudBar.setVisibility(View.GONE);
+            hudToggleBtn.setVisibility(View.VISIBLE);
+        });
+        hudBar.addView(bHide);
+
+        Button bExit = hudBtn("Exit", Color.parseColor("#7544D5"));
+        bExit.setOnClickListener(v -> finish());
+        hudBar.addView(bExit);
+
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        barLp.topMargin = dp(8);
+        barLp.rightMargin = dp(10);
+        root.addView(hudBar, barLp);
+
+        hudToggleBtn = hudBtn("HUD", Color.parseColor("#99140F21"));
+        hudToggleBtn.setVisibility(View.GONE);
+        hudToggleBtn.setOnClickListener(v -> {
+            hudHidden = false;
+            hudToggleBtn.setVisibility(View.GONE);
+            hudBar.setVisibility(View.VISIBLE);
+        });
+        FrameLayout.LayoutParams togLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        togLp.topMargin = dp(8);
+        togLp.rightMargin = dp(10);
+        root.addView(hudToggleBtn, togLp);
+    }
+
+    private void switchStream(String target, String quality) {
+        currentTarget = target;
+        currentQuality = quality;
+        hudBadge.setText("Switching to " + target + "...");
+        hudBadge.setTextColor(Color.parseColor("#A78BFA"));
+        restartStream();
+    }
+
+    private void enterImmersive() {
+        getWindow().getDecorView().setSystemUiVisibility(
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                | View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+        );
+    }
+
+    @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) enterImmersive();
+    }
+
+    private void updateSurfaceAspect(int w, int h) {
+        if (w <= 0 || h <= 0) return;
+        videoWidth = w;
+        videoHeight = h;
+        uiHandler.post(() -> {
+            View parent = (View) surfaceView.getParent();
+            if (parent == null || parent.getWidth() <= 0 || parent.getHeight() <= 0) return;
+            float pw = parent.getWidth();
+            float ph = parent.getHeight();
+            float targetRatio = (float) w / (float) h;
+            float parentRatio = pw / ph;
+            int outW, outH;
+            if (parentRatio > targetRatio) {
+                outH = (int) ph;
+                outW = Math.round(ph * targetRatio);
+            } else {
+                outW = (int) pw;
+                outH = Math.round(pw / targetRatio);
+            }
+            FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(outW, outH, Gravity.CENTER);
+            surfaceView.setLayoutParams(lp);
+        });
+    }
+
+    @Override
+    public void surfaceCreated(SurfaceHolder holder) {
+        activeSurface = holder.getSurface();
+        updateSurfaceAspect(1920, 1080);
+        restartStream();
+    }
+
+    @Override
+    public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+        activeSurface = holder.getSurface();
+    }
+
+    @Override
+    public void surfaceDestroyed(SurfaceHolder holder) {
+        activeSurface = null;
+        stopStream();
+    }
+
+    private void stopStream() {
+        running = false;
+        sessionGen++;
+        Socket s = activeSocket;
+        activeSocket = null;
+        activeOut = null;
+        if (s != null) {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void restartStream() {
+        stopStream();
+        if (activeSurface == null) return;
+        final int myGen = ++sessionGen;
+        running = true;
+        new Thread(() -> runNativeStreamLoop(myGen), "FarmBot6-NativeH264").start();
+    }
+
+    private void runNativeStreamLoop(int myGen) {
+        String base = FarmBotApi.getCleanBaseUrl(this);
+        String cookie = FarmBotApi.getCookie(this);
+        if (base.isEmpty() || !cookie.contains("fb_session=")) {
+            uiHandler.post(() -> {
+                Toast.makeText(this, "Not paired with PC", Toast.LENGTH_SHORT).show();
+                finish();
+            });
+            return;
+        }
+
+        while (running && myGen == sessionGen && activeSurface != null) {
+            Socket sock = null;
+            MediaCodec codec = null;
+            Thread drainThread = null;
+            try {
+                Uri u = Uri.parse(base);
+                boolean tls = "https".equalsIgnoreCase(u.getScheme());
+                String host = u.getHost();
+                int port = u.getPort();
+                if (port <= 0) port = tls ? 443 : 80;
+                String wsPath = "/ws/stream?target=" + URLEncoder.encode(currentTarget, "UTF-8")
+                    + "&quality=" + URLEncoder.encode(currentQuality, "UTF-8")
+                    + "&fps=" + currentFps + "&codec=h264";
+
+                if (tls) {
+                    SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                    SSLSocket ss = (SSLSocket) sf.createSocket();
+                    ss.connect(new InetSocketAddress(host, port), 8000);
+                    ss.setTcpNoDelay(true);
+                    ss.startHandshake();
+                    sock = ss;
+                } else {
+                    sock = new Socket();
+                    sock.connect(new InetSocketAddress(host, port), 8000);
+                    sock.setTcpNoDelay(true);
+                }
+                sock.setSoTimeout(15000);
+                activeSocket = sock;
+
+                OutputStream out = sock.getOutputStream();
+                activeOut = out;
+                BufferedInputStream in = new BufferedInputStream(sock.getInputStream(), 65536);
+
+                // RFC 6455 WebSocket Handshake
+                byte[] keyBytes = new byte[16];
+                rng.nextBytes(keyBytes);
+                String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
+                String hostHeader = (port == 80 || port == 443) ? host : (host + ":" + port);
+                String req = "GET " + wsPath + " HTTP/1.1\r\n"
+                    + "Host: " + hostHeader + "\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: " + wsKey + "\r\n"
+                    + "Sec-WebSocket-Version: 13\r\n"
+                    + "Origin: " + base + "\r\n"
+                    + "Cookie: " + cookie + "\r\n\r\n";
+                out.write(req.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+
+                String statusLine = readAsciiLine(in);
+                if (statusLine == null || !statusLine.contains("101")) {
+                    throw new IOException("WS upgrade failed: " + statusLine);
+                }
+                while (true) {
+                    String hdr = readAsciiLine(in);
+                    if (hdr == null || hdr.isEmpty()) break;
+                }
+
+                // Configure Hardware H.264 MediaCodec directly onto SurfaceView
+                int initW = "720".equals(currentQuality) ? 1280 : 1920;
+                int initH = "720".equals(currentQuality) ? 720 : 1080;
+                MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", initW, initH);
+                if (Build.VERSION.SDK_INT >= 30) {
+                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                }
+                fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 512 * 1024);
+                codec = MediaCodec.createDecoderByType("video/avc");
+                codec.configure(fmt, activeSurface, null, 0);
+                codec.start();
+
+                final MediaCodec dec = codec;
+                final boolean[] decoderAlive = new boolean[]{true};
+                drainThread = new Thread(() -> {
+                    MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                    int frames = 0;
+                    long stamp = System.currentTimeMillis();
+                    while (decoderAlive[0] && running && myGen == sessionGen) {
+                        try {
+                            int outIdx = dec.dequeueOutputBuffer(info, 20000);
+                            if (outIdx >= 0) {
+                                dec.releaseOutputBuffer(outIdx, true);
+                                frames++;
+                                long now = System.currentTimeMillis();
+                                if (now - stamp >= 1000L) {
+                                    final int fps = Math.round(frames * 1000f / (now - stamp));
+                                    final int cw = videoWidth;
+                                    final int ch = videoHeight;
+                                    uiHandler.post(() -> {
+                                        hudBadge.setText(String.format(Locale.US, "NATIVE · %d FPS · %dx%d", fps, cw, ch));
+                                        hudBadge.setTextColor(Color.parseColor("#6EE7B7"));
+                                    });
+                                    frames = 0;
+                                    stamp = now;
+                                }
+                            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                MediaFormat outFmt = dec.getOutputFormat();
+                                int rw = outFmt.getInteger(MediaFormat.KEY_WIDTH);
+                                int rh = outFmt.getInteger(MediaFormat.KEY_HEIGHT);
+                                updateSurfaceAspect(rw, rh);
+                            }
+                        } catch (Exception e) {
+                            break;
+                        }
+                    }
+                }, "FarmBot6-MediaCodecOut");
+                drainThread.start();
+
+                boolean seenKey = false;
+                while (running && myGen == sessionGen) {
+                    WsFrame frame = readWsFrame(in);
+                    if (frame == null || frame.opcode == 0x8) break;
+                    if (frame.opcode == 0x9) {
+                        sendWsFrame(0xA, frame.data); // Pong
+                        continue;
+                    }
+                    if (frame.opcode == 0x1) {
+                        try {
+                            JSONObject j = new JSONObject(new String(frame.data, StandardCharsets.UTF_8));
+                            String err = j.optString("error", "");
+                            if (!err.isEmpty()) {
+                                uiHandler.post(() -> {
+                                    hudBadge.setText("Error: " + err);
+                                    hudBadge.setTextColor(Color.parseColor("#F87171"));
+                                });
+                            }
+                        } catch (Exception ignored) {}
+                        continue;
+                    }
+                    if (frame.opcode != 0x2 || frame.data.length <= 6) continue;
+                    boolean isKey = (frame.data[0] == 1);
+                    if (!seenKey) {
+                        if (!isKey) continue;
+                        seenKey = true;
+                    }
+                    long tsMs = ((long) (frame.data[1] & 0xFF) << 24)
+                        | ((long) (frame.data[2] & 0xFF) << 16)
+                        | ((long) (frame.data[3] & 0xFF) << 8)
+                        | ((long) (frame.data[4] & 0xFF));
+                    int auLen = frame.data.length - 5;
+                    int inIdx = codec.dequeueInputBuffer(15000);
+                    if (inIdx >= 0) {
+                        ByteBuffer buf = codec.getInputBuffer(inIdx);
+                        if (buf != null) {
+                            buf.clear();
+                            buf.put(frame.data, 5, auLen);
+                            int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                            codec.queueInputBuffer(inIdx, 0, auLen, tsMs * 1000L, flags);
+                        }
+                    }
+                }
+                decoderAlive[0] = false;
+            } catch (Exception e) {
+                if (running && myGen == sessionGen) {
+                    final String em = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                    uiHandler.post(() -> {
+                        hudBadge.setText("Reconnecting (" + em + ")...");
+                        hudBadge.setTextColor(Color.parseColor("#FDE68A"));
+                    });
+                }
+            } finally {
+                if (drainThread != null) {
+                    try { drainThread.join(400); } catch (Exception ignored) {}
+                }
+                if (codec != null) {
+                    try { codec.stop(); } catch (Exception ignored) {}
+                    try { codec.release(); } catch (Exception ignored) {}
+                }
+                if (sock != null) {
+                    try { sock.close(); } catch (Exception ignored) {}
+                }
+                if (activeSocket == sock) {
+                    activeSocket = null;
+                    activeOut = null;
+                }
+            }
+            if (running && myGen == sessionGen) {
+                try { Thread.sleep(1200); } catch (InterruptedException ignored) {}
+            }
+        }
+    }
+
+    private static class WsFrame {
+        final int opcode;
+        final byte[] data;
+        WsFrame(int opcode, byte[] data) {
+            this.opcode = opcode;
+            this.data = data;
+        }
+    }
+
+    private static String readAsciiLine(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        int b;
+        while ((b = in.read()) != -1) {
+            if (b == '\n') break;
+            if (b != '\r') baos.write(b);
+        }
+        if (b == -1 && baos.size() == 0) return null;
+        return baos.toString("US-ASCII");
+    }
+
+    private static void readFully(InputStream in, byte[] dst, int off, int len) throws IOException {
+        int got = 0;
+        while (got < len) {
+            int n = in.read(dst, off + got, len - got);
+            if (n < 0) throw new EOFException("WS closed");
+            got += n;
+        }
+    }
+
+    private static WsFrame readWsFrame(InputStream in) throws IOException {
+        ByteArrayOutputStream assembled = null;
+        int firstOpcode = -1;
+        while (true) {
+            int b1 = in.read();
+            if (b1 < 0) return null;
+            int b2 = in.read();
+            if (b2 < 0) return null;
+            boolean fin = (b1 & 0x80) != 0;
+            int op = b1 & 0x0F;
+            boolean masked = (b2 & 0x80) != 0;
+            long len = b2 & 0x7F;
+            if (len == 126) {
+                byte[] ext = new byte[2];
+                readFully(in, ext, 0, 2);
+                len = ((ext[0] & 0xFF) << 8) | (ext[1] & 0xFF);
+            } else if (len == 127) {
+                byte[] ext = new byte[8];
+                readFully(in, ext, 0, 8);
+                len = 0;
+                for (int i = 0; i < 8; i++) len = (len << 8) | (ext[i] & 0xFF);
+            }
+            byte[] mask = null;
+            if (masked) {
+                mask = new byte[4];
+                readFully(in, mask, 0, 4);
+            }
+            if (len > 4 * 1024 * 1024) throw new IOException("WS frame too large");
+            byte[] payload = new byte[(int) len];
+            readFully(in, payload, 0, (int) len);
+            if (mask != null) {
+                for (int i = 0; i < payload.length; i++) payload[i] ^= mask[i & 3];
+            }
+            if (fin && assembled == null) {
+                return new WsFrame(op, payload);
+            }
+            if (assembled == null) {
+                assembled = new ByteArrayOutputStream(payload.length * 2);
+                firstOpcode = op;
+            }
+            assembled.write(payload);
+            if (fin) {
+                return new WsFrame(firstOpcode, assembled.toByteArray());
+            }
+        }
+    }
+
+    private void sendWsFrame(int opcode, byte[] payload) {
+        final OutputStream out = activeOut;
+        if (out == null) return;
+        new Thread(() -> {
+            synchronized (sendLock) {
+                try {
+                    ByteArrayOutputStream f = new ByteArrayOutputStream(payload.length + 14);
+                    f.write(0x80 | (opcode & 0x0F));
+                    int len = payload.length;
+                    if (len < 126) {
+                        f.write(0x80 | len);
+                    } else if (len < 65536) {
+                        f.write(0x80 | 126);
+                        f.write((len >> 8) & 0xFF);
+                        f.write(len & 0xFF);
+                    } else {
+                        f.write(0x80 | 127);
+                        for (int i = 7; i >= 0; i--) f.write((int) (((long) len >> (i * 8)) & 0xFF));
+                    }
+                    byte[] mask = new byte[4];
+                    rng.nextBytes(mask);
+                    f.write(mask);
+                    for (int i = 0; i < len; i++) {
+                        f.write(payload[i] ^ mask[i & 3]);
+                    }
+                    out.write(f.toByteArray());
+                    out.flush();
+                } catch (Exception ignored) {
+                }
+            }
+        }).start();
+    }
+
+    private void sendJson(JSONObject obj) {
+        sendWsFrame(0x1, obj.toString().getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void sendKey(String key) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("type", "key");
+            j.put("key", key);
+            sendJson(j);
+        } catch (Exception ignored) {}
+    }
+
+    private boolean handleSurfaceTouch(View v, MotionEvent ev) {
+        int w = v.getWidth();
+        int h = v.getHeight();
+        if (w <= 0 || h <= 0) return true;
+        float nx = Math.max(0f, Math.min(1f, ev.getX() / (float) w));
+        float ny = Math.max(0f, Math.min(1f, ev.getY() / (float) h));
+
+        switch (ev.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                downX = ev.getX();
+                downY = ev.getY();
+                dragging = false;
+                longPressTriggered = false;
+                if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+                longPressRunnable = () -> {
+                    if (!dragging) {
+                        longPressTriggered = true;
+                        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                        try {
+                            JSONObject j = new JSONObject();
+                            j.put("type", "tap");
+                            j.put("x", nx);
+                            j.put("y", ny);
+                            j.put("button", "right");
+                            j.put("clicks", 1);
+                            sendJson(j);
+                        } catch (Exception ignored) {}
+                    }
+                };
+                uiHandler.postDelayed(longPressRunnable, 450);
+                return true;
+
+            case MotionEvent.ACTION_MOVE:
+                float dist = (float) Math.hypot(ev.getX() - downX, ev.getY() - downY);
+                if (!dragging && dist > dp(10)) {
+                    dragging = true;
+                    if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+                    float dnx = Math.max(0f, Math.min(1f, downX / (float) w));
+                    float dny = Math.max(0f, Math.min(1f, downY / (float) h));
+                    try {
+                        JSONObject j = new JSONObject();
+                        j.put("type", "pdown");
+                        j.put("x", dnx);
+                        j.put("y", dny);
+                        j.put("button", "left");
+                        sendJson(j);
+                    } catch (Exception ignored) {}
+                }
+                if (dragging) {
+                    long now = System.currentTimeMillis();
+                    if (now - lastMoveSendMs >= 20L) {
+                        lastMoveSendMs = now;
+                        try {
+                            JSONObject j = new JSONObject();
+                            j.put("type", "pmove");
+                            j.put("x", nx);
+                            j.put("y", ny);
+                            sendJson(j);
+                        } catch (Exception ignored) {}
+                    }
+                }
+                return true;
+
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL:
+                if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+                if (dragging) {
+                    try {
+                        JSONObject j = new JSONObject();
+                        j.put("type", "pup");
+                        j.put("x", nx);
+                        j.put("y", ny);
+                        j.put("button", "left");
+                        sendJson(j);
+                    } catch (Exception ignored) {}
+                } else if (!longPressTriggered) {
+                    try {
+                        JSONObject j = new JSONObject();
+                        j.put("type", "tap");
+                        j.put("x", nx);
+                        j.put("y", ny);
+                        j.put("button", "left");
+                        j.put("clicks", 1);
+                        sendJson(j);
+                    } catch (Exception ignored) {}
+                }
+                dragging = false;
+                return true;
+        }
+        return true;
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        stopStream();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        enterImmersive();
+        if (activeSurface != null && !running) {
+            restartStream();
+        }
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopStream();
+        super.onDestroy();
+    }
+}
