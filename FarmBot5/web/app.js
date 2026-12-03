@@ -2774,6 +2774,72 @@ function formatFileSize(bytes) {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+let pcPreviewCurrent = null;
+
+function openPcFilePreviewWeb(pcPath, dispName) {
+  const panel = $('pcPreviewPanel');
+  const body = $('pcPreviewBody');
+  if (!panel || !body) return;
+  pcPreviewCurrent = { path: pcPath, name: dispName || 'file' };
+  $('pcPreviewTitle').textContent = dispName || pcPath;
+  panel.hidden = false;
+  panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+
+  const ext = ((dispName || pcPath).split('.').pop() || '').toLowerCase();
+  const pvUrl = `/api/pc/preview?path=${encodeURIComponent(pcPath)}`;
+  const rawUrl = `/api/pc/preview?raw=1&path=${encodeURIComponent(pcPath)}`;
+
+  if (['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'tif', 'tiff'].includes(ext)) {
+    body.innerHTML = `<img src="${pvUrl}" alt="${esc(dispName)}" style="max-width:100%;max-height:70vh;border-radius:10px;display:block;margin:0 auto">`;
+    return;
+  }
+  if (['mp4', 'm4v', 'webm', 'mov', 'mkv'].includes(ext)) {
+    body.innerHTML = `<video src="${rawUrl}" controls autoplay playsinline style="width:100%;max-height:70vh;border-radius:10px;background:#000"></video>`;
+    return;
+  }
+  if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'].includes(ext)) {
+    body.innerHTML = `<audio src="${rawUrl}" controls autoplay style="width:100%"></audio>`;
+    return;
+  }
+  if (ext === 'pdf') {
+    body.innerHTML = `<iframe src="${rawUrl}" style="width:100%;height:70vh;border:0;border-radius:10px;background:#fff"></iframe>`;
+    return;
+  }
+  const textExts = ['txt', 'log', 'md', 'json', 'csv', 'tsv', 'xml', 'yaml', 'yml', 'ini', 'cfg', 'conf', 'toml', 'py', 'js', 'ts', 'java', 'kt', 'c', 'cpp', 'h', 'html', 'css', 'sql', 'sh', 'bat', 'ps1', 'iss', 'spec', 'zip'];
+  if (textExts.includes(ext)) {
+    body.innerHTML = '<p class="hint-line">Loading preview...</p>';
+    fetch(pvUrl, { credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status))))
+      .then((txt) => {
+        body.innerHTML = `<pre class="log-view" style="max-height:65vh;overflow:auto;white-space:pre-wrap">${esc(txt)}</pre>`;
+      })
+      .catch((err) => {
+        body.innerHTML = `<p class="hint-line">Preview failed: ${esc(err.message)}</p>`;
+      });
+    return;
+  }
+  body.innerHTML = `<p class="hint-line">Inline browser preview not available for .${esc(ext || 'file')} — tap <strong>Open in New Tab</strong> or <strong>Copy to Phone</strong>.</p>`;
+}
+
+if ($('pcPreviewCloseBtn')) {
+  $('pcPreviewCloseBtn').addEventListener('click', () => {
+    if ($('pcPreviewPanel')) $('pcPreviewPanel').hidden = true;
+    if ($('pcPreviewBody')) $('pcPreviewBody').innerHTML = '';
+  });
+}
+if ($('pcPreviewOpenRawBtn')) {
+  $('pcPreviewOpenRawBtn').addEventListener('click', () => {
+    if (!pcPreviewCurrent) return;
+    window.open(`/api/pc/preview?raw=1&path=${encodeURIComponent(pcPreviewCurrent.path)}`, '_blank');
+  });
+}
+if ($('pcPreviewCopyBtn')) {
+  $('pcPreviewCopyBtn').addEventListener('click', () => {
+    if (!pcPreviewCurrent) return;
+    triggerCopyPcPathToPhone(pcPreviewCurrent.path, pcPreviewCurrent.name);
+  });
+}
+
 function triggerCopyPcPathToPhone(pcPath, dispName) {
   if (window.FarmBotNative && typeof window.FarmBotNative.copyFromPc === 'function') {
     window.FarmBotNative.copyFromPc(pcPath, dispName || 'item');
@@ -2827,16 +2893,25 @@ async function loadPcFiles(dirPath = '') {
       row.style.borderBottom = '1px solid var(--line)';
       row.style.padding = '8px 0';
       const left = document.createElement('div');
-      left.style.cursor = r.is_dir ? 'pointer' : 'default';
+      left.style.cursor = 'pointer';
       left.style.flex = '1';
       left.innerHTML = `<strong>${r.icon} ${esc(r.name)}</strong><br><small style="color:var(--muted)">${esc(r.sub)}</small>`;
       if (r.is_dir) left.addEventListener('click', () => loadPcFiles(r.path));
+      else left.addEventListener('click', () => openPcFilePreviewWeb(r.path, r.name));
+      row.appendChild(left);
+      if (!r.is_dir) {
+        const pvBtn = document.createElement('button');
+        pvBtn.type = 'button';
+        pvBtn.className = 'secondary small-btn';
+        pvBtn.textContent = 'Preview';
+        pvBtn.addEventListener('click', () => openPcFilePreviewWeb(r.path, r.name));
+        row.appendChild(pvBtn);
+      }
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'small-btn';
       btn.textContent = 'Copy to Phone';
       btn.addEventListener('click', () => triggerCopyPcPathToPhone(r.path, r.name));
-      row.appendChild(left);
       row.appendChild(btn);
       box.appendChild(row);
     });
@@ -2872,7 +2947,7 @@ async function searchPcFilesWeb() {
       row.style.borderBottom = '1px solid var(--line)';
       row.style.padding = '8px 0';
       const left = document.createElement('div');
-      left.style.cursor = e.is_dir ? 'pointer' : 'default';
+      left.style.cursor = 'pointer';
       left.style.flex = '1';
       const sub = `${e.is_dir ? 'Folder' : formatFileSize(e.size)}${e.parent ? ' · ' + e.parent : ''}`;
       left.innerHTML = `<strong>${e.is_dir ? '📁' : '📄'} ${esc(e.name)}</strong><br><small style="color:var(--muted)">${esc(sub)}</small>`;
@@ -2882,13 +2957,23 @@ async function searchPcFilesWeb() {
           if ($('pcFilesSearchClearBtn')) $('pcFilesSearchClearBtn').hidden = true;
           loadPcFiles(e.path);
         });
+      } else {
+        left.addEventListener('click', () => openPcFilePreviewWeb(e.path, e.name));
+      }
+      row.appendChild(left);
+      if (!e.is_dir) {
+        const pvBtn = document.createElement('button');
+        pvBtn.type = 'button';
+        pvBtn.className = 'secondary small-btn';
+        pvBtn.textContent = 'Preview';
+        pvBtn.addEventListener('click', () => openPcFilePreviewWeb(e.path, e.name));
+        row.appendChild(pvBtn);
       }
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'small-btn';
       btn.textContent = 'Copy to Phone';
       btn.addEventListener('click', () => triggerCopyPcPathToPhone(e.path, e.name));
-      row.appendChild(left);
       row.appendChild(btn);
       box.appendChild(row);
     });

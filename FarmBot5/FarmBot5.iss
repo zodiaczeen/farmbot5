@@ -1,7 +1,7 @@
 [Setup]
 AppId={{7D9E4B12-4F55-4E6A-9E3A-FB5100000001}
 AppName=FarmBot 5
-AppVersion=6.0.0-alpha6
+AppVersion=6.0.0-alpha7
 AppPublisher=FarmBot
 DefaultDirName={localappdata}\FarmBot5
 DefaultGroupName=FarmBot 5

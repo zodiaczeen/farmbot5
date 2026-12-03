@@ -2,38 +2,58 @@ package com.personal.farmbot5;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.pdf.PdfRenderer;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.MediaController;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.widget.VideoView;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.net.URLEncoder;
 import java.text.SimpleDateFormat;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Dedicated native Android layout for:
@@ -539,13 +559,364 @@ public class PhoneVaultActivity extends Activity {
         LinearLayout info = makeInfoCol(title, subtitle);
         if (isDir) {
             info.setOnClickListener(v -> loadPcFolder(pcPath));
+        } else {
+            info.setOnClickListener(v -> showPcFilePreview(rawName, pcPath));
         }
         card.addView(info, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        if (!isDir) {
+            Button viewBtn = smallBtn("View", PURPLE_SOFT, GREEN);
+            viewBtn.setOnClickListener(v -> showPcFilePreview(rawName, pcPath));
+            LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            vlp.rightMargin = dp(4);
+            card.addView(viewBtn, vlp);
+        }
 
         Button copyBtn = smallBtn("Copy→Phone", PURPLE, Color.WHITE);
         copyBtn.setOnClickListener(v -> startCopyFromPc(pcPath, rawName));
         card.addView(copyBtn);
         listContainer.addView(card);
+    }
+
+    // ==================== LIVE PC FILE PREVIEW & QUICK OPEN ====================
+
+    private static String classifyExt(String name) {
+        String low = name == null ? "" : name.toLowerCase(Locale.US);
+        int dot = low.lastIndexOf('.');
+        String ext = dot >= 0 ? low.substring(dot + 1) : "";
+        if (ext.equals("jpg") || ext.equals("jpeg") || ext.equals("png") || ext.equals("webp")
+                || ext.equals("bmp") || ext.equals("gif") || ext.equals("tif") || ext.equals("tiff")) return "image";
+        if (ext.equals("pdf")) return "pdf";
+        if (ext.equals("mp4") || ext.equals("m4v") || ext.equals("webm") || ext.equals("mov") || ext.equals("mkv")) return "video";
+        if (ext.equals("mp3") || ext.equals("wav") || ext.equals("m4a") || ext.equals("ogg") || ext.equals("flac") || ext.equals("aac")) return "audio";
+        if (ext.equals("txt") || ext.equals("log") || ext.equals("md") || ext.equals("json") || ext.equals("csv")
+                || ext.equals("tsv") || ext.equals("xml") || ext.equals("yaml") || ext.equals("yml") || ext.equals("ini")
+                || ext.equals("cfg") || ext.equals("conf") || ext.equals("toml") || ext.equals("py") || ext.equals("js")
+                || ext.equals("ts") || ext.equals("java") || ext.equals("kt") || ext.equals("c") || ext.equals("cpp")
+                || ext.equals("h") || ext.equals("html") || ext.equals("css") || ext.equals("sql") || ext.equals("sh")
+                || ext.equals("bat") || ext.equals("ps1") || ext.equals("iss") || ext.equals("spec") || ext.equals("zip")) return "text";
+        return "other";
+    }
+
+    private File getPreviewCacheDir() {
+        File d = new File(VaultManager.getVaultRoot(this), ".preview_cache");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private File downloadTempForPreview(String pcPath, String name) throws Exception {
+        String base = FarmBotApi.getCleanBaseUrl(this);
+        String cookie = FarmBotApi.getCookie(this);
+        if (base.isEmpty() || !cookie.contains("fb_session=")) throw new IllegalStateException("Not paired with PC");
+        String urlStr = base + "/api/pc/preview?raw=1&path=" + URLEncoder.encode(pcPath, "UTF-8");
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(120000);
+        conn.setRequestProperty("Cookie", cookie);
+        int code = conn.getResponseCode();
+        if (code != 200) {
+            conn.disconnect();
+            throw new java.io.IOException("Preview HTTP " + code);
+        }
+        String cleanName = (name == null || name.isEmpty()) ? "preview.bin"
+            : name.replace('\\', '_').replace('/', '_').replace(':', '_');
+        File outFile = new File(getPreviewCacheDir(), cleanName);
+        try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
+             OutputStream out = new BufferedOutputStream(new FileOutputStream(outFile), 65536)) {
+            byte[] buf = new byte[65536];
+            int n;
+            while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
+        } finally {
+            conn.disconnect();
+        }
+        return outFile;
+    }
+
+    private void openPcFileInExternalApp(String rawName, String pcPath, TextView statusTarget) {
+        if (statusTarget != null) statusTarget.setText("Fetching " + rawName + " to open in app...");
+        else Toast.makeText(this, "Opening " + rawName + "...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                File cached = downloadTempForPreview(pcPath, rawName);
+                ui.post(() -> {
+                    if (statusTarget != null) statusTarget.setText("Opened " + rawName + " (temp cache)");
+                    openLocalFile(cached);
+                });
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this, "Open failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }, "FarmBot6-QuickOpen").start();
+    }
+
+    private void showPcFilePreview(String rawName, String pcPath) {
+        final Dialog dlg = new Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setBackgroundColor(BG_DARK);
+
+        // Top bar: title + Open + Copy + Close
+        LinearLayout top = new LinearLayout(this);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.setBackgroundColor(CARD_BG);
+        top.setPadding(dp(10), dp(10), dp(10), dp(10));
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(rawName);
+        titleTv.setTextColor(TEXT_MAIN);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        titleTv.setTypeface(Typeface.DEFAULT_BOLD);
+        titleTv.setSingleLine(true);
+        titleTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        top.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button openAppBtn = smallBtn("Open", PURPLE_SOFT, GREEN);
+        LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        olp.leftMargin = dp(6);
+        top.addView(openAppBtn, olp);
+
+        Button copyBtn = smallBtn("Copy", PURPLE, Color.WHITE);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.leftMargin = dp(6);
+        copyBtn.setOnClickListener(v -> {
+            startCopyFromPc(pcPath, rawName);
+            dlg.dismiss();
+        });
+        top.addView(copyBtn, clp);
+
+        Button closeBtn = smallBtn("✕", CARD_BG, TEXT_MUTED);
+        LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        xlp.leftMargin = dp(6);
+        closeBtn.setOnClickListener(v -> dlg.dismiss());
+        top.addView(closeBtn, xlp);
+
+        root.addView(top);
+
+        FrameLayout stage = new FrameLayout(this);
+        stage.setBackgroundColor(Color.BLACK);
+        TextView statusTv = new TextView(this);
+        statusTv.setText("Loading live preview...");
+        statusTv.setTextColor(TEXT_MUTED);
+        statusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        statusTv.setGravity(Gravity.CENTER);
+        statusTv.setPadding(dp(20), dp(20), dp(20), dp(20));
+        stage.addView(statusTv, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+        root.addView(stage, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        openAppBtn.setOnClickListener(v -> openPcFileInExternalApp(rawName, pcPath, statusTv));
+
+        final PdfRenderer[] pdfHolder = new PdfRenderer[1];
+        final ParcelFileDescriptor[] pfdHolder = new ParcelFileDescriptor[1];
+        final VideoView[] videoHolder = new VideoView[1];
+        dlg.setOnDismissListener(d -> {
+            try { if (videoHolder[0] != null) videoHolder[0].stopPlayback(); } catch (Exception ignored) {}
+            try { if (pdfHolder[0] != null) pdfHolder[0].close(); } catch (Exception ignored) {}
+            try { if (pfdHolder[0] != null) pfdHolder[0].close(); } catch (Exception ignored) {}
+        });
+
+        dlg.setContentView(root);
+        dlg.show();
+
+        String kind = classifyExt(rawName);
+        String base = FarmBotApi.getCleanBaseUrl(this);
+        String cookie = FarmBotApi.getCookie(this);
+
+        if ("video".equals(kind) || "audio".equals(kind)) {
+            try {
+                String streamUrl = base + "/api/pc/preview?raw=1&path=" + URLEncoder.encode(pcPath, "UTF-8");
+                VideoView vv = new VideoView(this);
+                videoHolder[0] = vv;
+                MediaController mc = new MediaController(this);
+                mc.setAnchorView(vv);
+                vv.setMediaController(mc);
+                Map<String, String> hdrs = new HashMap<>();
+                hdrs.put("Cookie", cookie);
+                vv.setVideoURI(Uri.parse(streamUrl), hdrs);
+                vv.setOnPreparedListener(mp -> {
+                    statusTv.setVisibility(View.GONE);
+                    vv.start();
+                });
+                vv.setOnErrorListener((mp, what, extra) -> {
+                    statusTv.setVisibility(View.VISIBLE);
+                    statusTv.setText("Inline playback unsupported for this codec — tap 'Open' above to play in your native player.");
+                    return true;
+                });
+                stage.addView(vv, 0, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
+            } catch (Exception e) {
+                statusTv.setText("Stream error: " + e.getMessage());
+            }
+            return;
+        }
+
+        if ("image".equals(kind)) {
+            new Thread(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    String u = base + "/api/pc/preview?path=" + URLEncoder.encode(pcPath, "UTF-8");
+                    conn = (HttpURLConnection) new URL(u).openConnection();
+                    conn.setConnectTimeout(12000);
+                    conn.setReadTimeout(30000);
+                    conn.setRequestProperty("Cookie", cookie);
+                    if (conn.getResponseCode() != 200) throw new java.io.IOException("HTTP " + conn.getResponseCode());
+                    Bitmap bmp;
+                    try (InputStream is = new BufferedInputStream(conn.getInputStream(), 65536)) {
+                        bmp = BitmapFactory.decodeStream(is);
+                    }
+                    if (bmp == null) throw new java.io.IOException("Failed to decode image");
+                    ui.post(() -> {
+                        if (!dlg.isShowing()) return;
+                        stage.removeAllViews();
+                        ImageView iv = new ImageView(PhoneVaultActivity.this);
+                        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        iv.setImageBitmap(bmp);
+                        stage.addView(iv, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    });
+                } catch (Exception e) {
+                    ui.post(() -> statusTv.setText("Image preview failed: " + e.getMessage()));
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }, "FarmBot6-ImgPrev").start();
+            return;
+        }
+
+        if ("text".equals(kind)) {
+            new Thread(() -> {
+                HttpURLConnection conn = null;
+                try {
+                    String u = base + "/api/pc/preview?path=" + URLEncoder.encode(pcPath, "UTF-8");
+                    conn = (HttpURLConnection) new URL(u).openConnection();
+                    conn.setConnectTimeout(12000);
+                    conn.setReadTimeout(20000);
+                    conn.setRequestProperty("Cookie", cookie);
+                    if (conn.getResponseCode() != 200) throw new java.io.IOException("HTTP " + conn.getResponseCode());
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    try (InputStream is = conn.getInputStream()) {
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = is.read(buf)) != -1) baos.write(buf, 0, n);
+                    }
+                    final String text = baos.toString("UTF-8");
+                    ui.post(() -> {
+                        if (!dlg.isShowing()) return;
+                        stage.removeAllViews();
+                        stage.setBackgroundColor(BG_DARK);
+                        ScrollView sv = new ScrollView(PhoneVaultActivity.this);
+                        TextView tv = new TextView(PhoneVaultActivity.this);
+                        tv.setText(text);
+                        tv.setTextColor(TEXT_MAIN);
+                        tv.setTypeface(Typeface.MONOSPACE);
+                        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+                        tv.setTextIsSelectable(true);
+                        tv.setPadding(dp(12), dp(12), dp(12), dp(24));
+                        sv.addView(tv);
+                        stage.addView(sv, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                    });
+                } catch (Exception e) {
+                    ui.post(() -> statusTv.setText("Text preview failed: " + e.getMessage()));
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }, "FarmBot6-TxtPrev").start();
+            return;
+        }
+
+        if ("pdf".equals(kind)) {
+            new Thread(() -> {
+                try {
+                    File cached = downloadTempForPreview(pcPath, rawName);
+                    ParcelFileDescriptor pfd = ParcelFileDescriptor.open(cached, ParcelFileDescriptor.MODE_READ_ONLY);
+                    PdfRenderer renderer = new PdfRenderer(pfd);
+                    pfdHolder[0] = pfd;
+                    pdfHolder[0] = renderer;
+                    final int totalPages = renderer.getPageCount();
+                    final int[] pageIdx = new int[]{0};
+
+                    ui.post(() -> {
+                        if (!dlg.isShowing() || totalPages <= 0) return;
+                        stage.removeAllViews();
+                        LinearLayout col = new LinearLayout(PhoneVaultActivity.this);
+                        col.setOrientation(LinearLayout.VERTICAL);
+
+                        ImageView pageImg = new ImageView(PhoneVaultActivity.this);
+                        pageImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        pageImg.setBackgroundColor(Color.WHITE);
+                        col.addView(pageImg, new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+                        LinearLayout nav = new LinearLayout(PhoneVaultActivity.this);
+                        nav.setOrientation(LinearLayout.HORIZONTAL);
+                        nav.setGravity(Gravity.CENTER);
+                        nav.setBackgroundColor(CARD_BG);
+                        nav.setPadding(dp(10), dp(8), dp(10), dp(8));
+                        Button prevBtn = smallBtn("← Prev", PURPLE_SOFT, TEXT_MAIN);
+                        TextView pageTv = new TextView(PhoneVaultActivity.this);
+                        pageTv.setTextColor(TEXT_MAIN);
+                        pageTv.setPadding(dp(16), 0, dp(16), 0);
+                        Button nextBtn = smallBtn("Next →", PURPLE_SOFT, TEXT_MAIN);
+                        nav.addView(prevBtn);
+                        nav.addView(pageTv);
+                        nav.addView(nextBtn);
+                        col.addView(nav);
+                        stage.addView(col, new FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+                        Runnable renderCur = () -> {
+                            try (PdfRenderer.Page page = renderer.openPage(pageIdx[0])) {
+                                int w = Math.min(1600, Math.max(800, page.getWidth() * 2));
+                                int h = Math.max(1, Math.round(w * (float) page.getHeight() / (float) Math.max(1, page.getWidth())));
+                                Bitmap bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                                bmp.eraseColor(Color.WHITE);
+                                page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY);
+                                pageImg.setImageBitmap(bmp);
+                                pageTv.setText("Page " + (pageIdx[0] + 1) + " / " + totalPages);
+                                prevBtn.setEnabled(pageIdx[0] > 0);
+                                nextBtn.setEnabled(pageIdx[0] < totalPages - 1);
+                            } catch (Exception ignored) {}
+                        };
+                        prevBtn.setOnClickListener(v -> { if (pageIdx[0] > 0) { pageIdx[0]--; renderCur.run(); } });
+                        nextBtn.setOnClickListener(v -> { if (pageIdx[0] < totalPages - 1) { pageIdx[0]++; renderCur.run(); } });
+                        renderCur.run();
+                    });
+                } catch (Exception e) {
+                    ui.post(() -> statusTv.setText("PDF preview failed: " + e.getMessage() + "\nTap 'Open' above to open in your PDF reader."));
+                }
+            }, "FarmBot6-PdfPrev").start();
+            return;
+        }
+
+        // Other file types (DOCX, XLSX, APK, etc.): offer direct 1-tap Open in Android App
+        stage.removeAllViews();
+        LinearLayout boxCol = new LinearLayout(this);
+        boxCol.setOrientation(LinearLayout.VERTICAL);
+        boxCol.setGravity(Gravity.CENTER);
+        boxCol.setPadding(dp(24), dp(24), dp(24), dp(24));
+        TextView info = new TextView(this);
+        info.setText(rawName + "\n\nTap 'Open in Android App' to view immediately (temporary cache), or 'Copy' to save permanently in Phone Vault.");
+        info.setTextColor(TEXT_MAIN);
+        info.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        info.setGravity(Gravity.CENTER);
+        boxCol.addView(info);
+        Button bigOpen = smallBtn("Open in Android App", PURPLE, Color.WHITE);
+        bigOpen.setPadding(dp(18), dp(12), dp(18), dp(12));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(18);
+        bigOpen.setOnClickListener(v -> openPcFileInExternalApp(rawName, pcPath, info));
+        boxCol.addView(bigOpen, blp);
+        stage.addView(boxCol, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER));
     }
 
     private void copyActiveExplorerSelection() {

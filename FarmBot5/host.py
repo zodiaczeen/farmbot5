@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 605
-APK_VERSION_NAME = '6.0.0-alpha6'
+APK_VERSION_CODE = 606
+APK_VERSION_NAME = '6.0.0-alpha7'
 _WOL_CACHE = None
 
 
@@ -2974,6 +2974,74 @@ else {
                 pass
             raise
 
+    def pc_preview(self, raw_path, raw=False):
+        """Return preview descriptor for a PC file: fast JPEG for images, text snippet, zip listing, or inline raw stream."""
+        p = Path((raw_path or '').strip())
+        if not str(p) or not p.is_file():
+            raise ValueError('File not found on PC')
+        ext = p.suffix.lower().lstrip('.')
+        img_exts = {'jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'tif', 'tiff'}
+        txt_exts = {
+            'txt', 'log', 'md', 'json', 'csv', 'tsv', 'xml', 'yaml', 'yml', 'ini', 'cfg', 'conf', 'toml',
+            'py', 'js', 'ts', 'jsx', 'tsx', 'java', 'kt', 'c', 'cpp', 'h', 'hpp', 'cs', 'go', 'rs',
+            'html', 'htm', 'css', 'scss', 'sql', 'sh', 'bat', 'cmd', 'ps1', 'iss', 'spec', 'gitignore',
+        }
+        vid_mimes = {'mp4': 'video/mp4', 'm4v': 'video/mp4', 'webm': 'video/webm', 'mov': 'video/quicktime', 'mkv': 'video/x-matroska'}
+        aud_mimes = {'mp3': 'audio/mpeg', 'wav': 'audio/wav', 'm4a': 'audio/mp4', 'ogg': 'audio/ogg', 'flac': 'audio/flac', 'aac': 'audio/aac'}
+
+        if not raw and ext in img_exts:
+            try:
+                from PIL import Image, ImageOps
+                with Image.open(str(p)) as im:
+                    im = ImageOps.exif_transpose(im)
+                    if im.mode not in ('RGB', 'L'):
+                        im = im.convert('RGB')
+                    elif im.mode == 'L':
+                        im = im.convert('RGB')
+                    im.thumbnail((1600, 1600), Image.LANCZOS if hasattr(Image, 'LANCZOS') else Image.BICUBIC)
+                    buf = io.BytesIO()
+                    im.save(buf, format='JPEG', quality=84)
+                    return {'mode': 'bytes', 'data': buf.getvalue(), 'mime': 'image/jpeg', 'kind': 'image', 'name': p.name}
+            except Exception:
+                pass
+
+        if not raw and (ext in txt_exts or (p.stat().st_size <= 65536 and ext == '')):
+            max_read = 256 * 1024
+            fsize = p.stat().st_size
+            with open(p, 'rb') as fp:
+                chunk = fp.read(max_read)
+            text = chunk.decode('utf-8', errors='replace')
+            if fsize > max_read:
+                text += f'\n\n--- Preview truncated ({max_read // 1024} KB of {fsize // 1024} KB shown) ---'
+            return {'mode': 'bytes', 'data': text.encode('utf-8'), 'mime': 'text/plain; charset=utf-8', 'kind': 'text', 'name': p.name}
+
+        if not raw and ext == 'zip':
+            lines = [f'ZIP Archive: {p.name} ({p.stat().st_size:,} bytes)', '']
+            try:
+                with zipfile.ZipFile(str(p), 'r') as zf:
+                    infos = zf.infolist()
+                    lines.append(f'Total entries: {len(infos)}')
+                    lines.append('')
+                    for info in infos[:300]:
+                        lines.append(f'  {info.file_size:>10,} B   {info.filename}')
+                    if len(infos) > 300:
+                        lines.append(f'  ... and {len(infos) - 300} more entries')
+            except Exception as exc:
+                lines.append(f'Could not read ZIP contents: {exc}')
+            return {'mode': 'bytes', 'data': '\n'.join(lines).encode('utf-8'), 'mime': 'text/plain; charset=utf-8', 'kind': 'text', 'name': p.name}
+
+        if ext == 'pdf':
+            mime, kind = 'application/pdf', 'pdf'
+        elif ext in vid_mimes:
+            mime, kind = vid_mimes[ext], 'video'
+        elif ext in aud_mimes:
+            mime, kind = aud_mimes[ext], 'audio'
+        elif ext in img_exts:
+            mime, kind = ('image/png' if ext == 'png' else 'image/jpeg'), 'image'
+        else:
+            mime, kind = 'application/octet-stream', 'other'
+        return {'mode': 'file', 'path': p, 'mime': mime, 'kind': kind, 'name': p.name}
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -3305,6 +3373,70 @@ class Handler(BaseHTTPRequestHandler):
                             cleanup.unlink()
                         except OSError:
                             pass
+                return
+            if path == '/api/pc/preview':
+                req_path = q.get('path', [''])[0]
+                raw_flag = q.get('raw', ['0'])[0] == '1'
+                pv = c.pc_preview(req_path, raw=raw_flag)
+                safe_ascii = ''.join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else '_' for ch in pv['name']) or 'preview'
+                if pv['mode'] == 'bytes':
+                    data = pv['data']
+                    self.send_response(200)
+                    self.send_header('Content-Type', pv['mime'])
+                    self.send_header('Content-Length', str(len(data)))
+                    self.send_header('Content-Disposition', f'inline; filename="{safe_ascii}"')
+                    self.send_header('X-FarmBot-Preview-Kind', pv['kind'])
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                    return
+                fp_path = pv['path']
+                fsize = fp_path.stat().st_size
+                range_hdr = (self.headers.get('Range') or '').strip()
+                start, end = 0, max(0, fsize - 1)
+                partial = False
+                if range_hdr.startswith('bytes='):
+                    spec = range_hdr[6:].split(',', 1)[0].strip()
+                    if '-' in spec:
+                        s_part, e_part = spec.split('-', 1)
+                        try:
+                            if s_part:
+                                start = max(0, int(s_part))
+                                end = min(fsize - 1, int(e_part)) if e_part else (fsize - 1)
+                            elif e_part:
+                                tail = int(e_part)
+                                start = max(0, fsize - tail)
+                                end = fsize - 1
+                            if start <= end < fsize:
+                                partial = True
+                        except ValueError:
+                            partial = False
+                length = (end - start + 1) if fsize > 0 else 0
+                try:
+                    self.send_response(206 if partial else 200)
+                    self.send_header('Content-Type', pv['mime'])
+                    self.send_header('Accept-Ranges', 'bytes')
+                    self.send_header('Content-Length', str(length))
+                    if partial:
+                        self.send_header('Content-Range', f'bytes {start}-{end}/{fsize}')
+                    self.send_header('Content-Disposition', f'inline; filename="{safe_ascii}"')
+                    self.send_header('X-FarmBot-Preview-Kind', pv['kind'])
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    if length > 0:
+                        with open(fp_path, 'rb') as fp:
+                            fp.seek(start)
+                            rem = length
+                            while rem > 0:
+                                chunk = fp.read(min(262144, rem))
+                                if not chunk:
+                                    break
+                                self.wfile.write(chunk)
+                                rem -= len(chunk)
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
                 return
             if path == '/api/highlights':
                 serial = q.get('serial', [c.serials[0]])[0]

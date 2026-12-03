@@ -280,7 +280,7 @@ class Shell(QMainWindow):
                         identity = json.loads(r.read())
                     if Path(identity.get('engine_root', '')).resolve() != self.root:
                         raise RuntimeError('Existing host uses a different engine folder')
-                    if identity.get('build') != '6.0.0-alpha6':
+                    if identity.get('build') != '6.0.0-alpha7':
                         raise RuntimeError('Existing host must be restarted to load this build')
             except Exception:
                 attached = False
