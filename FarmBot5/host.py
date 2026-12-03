@@ -25,8 +25,8 @@ from urllib.parse import parse_qs, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 545
-APK_VERSION_NAME = '5.4.5'
+APK_VERSION_CODE = 546
+APK_VERSION_NAME = '5.4.6'
 
 
 def _fc():
@@ -541,7 +541,7 @@ class Controller:
                     self.logs[s].append(f'Worker exited with code {code}')
                 self._update_sleep_guard()
 
-    def action(self, s, action):
+    def action(self, s, action, start_delay=0):
         self.check(s)
         with self.lock:
             c = self.ctl(s)
@@ -579,9 +579,15 @@ class Controller:
                 self.write(self.profile_path(s), p)
                 for n in ('stop', 'pause'):
                     (c / n).unlink(missing_ok=True)
+                env = os.environ.copy()
+                if start_delay and int(start_delay) > 0 and p.get('humanize_input', True):
+                    env['FARMBOT_START_DELAY_SEC'] = str(int(start_delay))
+                else:
+                    env.pop('FARMBOT_START_DELAY_SEC', None)
                 proc = subprocess.Popen(
                     self.args(self.python, self.root, s, self.profile_path(s), c),
                     cwd=self.root,
+                    env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.STDOUT,
                     text=True,
@@ -650,11 +656,12 @@ class Controller:
                 self.validate(self.profile(serial))
 
             try:
-                for serial in targets:
+                for idx_t, serial in enumerate(targets):
                     previous = self.procs.get(serial)
                     restore_pause = (serial in running and (self.ctl(serial) / 'pause').exists())
+                    stagger = secrets.randbelow(24) + 12 if (action == 'start' and idx_t > 0) else 0
                     try:
-                        self.action(serial, action)
+                        self.action(serial, action, start_delay=stagger)
                     finally:
                         process = self.procs.get(serial)
                         if process is not previous:
@@ -1177,7 +1184,8 @@ class Controller:
             if state not in (
                 'paused_by_user', 'paused_human', 'resuming_after_human', 'waiting_internet',
                 'waiting_attack_cooldown', 'standby_waiting_builder', 'quiet_hours_wait',
-                'human_break_wait', 'stopped_full_no_builder', 'search_exhausted',
+                'human_break_wait', 'daily_limit_reached', 'stagger_start_wait',
+                'stopped_full_no_builder', 'search_exhausted',
                 'wall_resources_exhausted', 'game_reconnecting',
             ):
                 return
@@ -1215,6 +1223,14 @@ class Controller:
                 f'{acct} ({serial}) paused: {err}',
                 serial=serial,
                 capture=cap_file,
+            )
+        elif state == 'daily_limit_reached':
+            mins = event.get('minutes', 0)
+            self.push_alert(
+                state,
+                f'FarmBot 5 · {acct} Daily Limit Reached',
+                f'{acct} ({serial}) reached its daily farming cap ({mins}m) and paused until tomorrow.',
+                serial=serial,
             )
         elif state == 'wall_batch_upgraded':
             count = event.get('count', 1)

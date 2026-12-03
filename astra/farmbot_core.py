@@ -34,6 +34,7 @@ def default_profile(config, limits, serial):
                 cycles=0, wall_count=3, mode='run', recovery=True, wall_enabled=True, standby_full=False,
                 early_end_battle=False, minimum_dark_elixir=None, auto_collect=False,
                 quiet_start='', quiet_end='', break_every_minutes=0, break_duration_minutes=15,
+                humanize_input=True, background_on_break=True, daily_max_minutes=0,
                 troop_points=[point], hero_point=point[:], siege_point=point[:],
                 improved_heroes=True, hero_confidence=.89, hero_abilities=True,
                 hero_refs=[], spells=[])
@@ -75,11 +76,15 @@ def validate_profile(p):
     p.setdefault('quiet_end', '')
     p.setdefault('break_every_minutes', 0)
     p.setdefault('break_duration_minutes', 15)
-    for key in ('recovery','wall_enabled','improved_heroes','hero_abilities','standby_full','early_end_battle','auto_collect'):
+    p.setdefault('humanize_input', True)
+    p.setdefault('background_on_break', True)
+    p.setdefault('daily_max_minutes', 0)
+    for key in ('recovery','wall_enabled','improved_heroes','hero_abilities','standby_full','early_end_battle','auto_collect','humanize_input','background_on_break'):
         if type(p[key]) is not bool: raise ValueError('Invalid option: '+key)
     p['minimum_dark_elixir'] = checked_int(p['minimum_dark_elixir'], 1, 10**6, 'minimum_dark_elixir', nullable=True)
     p['break_every_minutes'] = checked_int(p['break_every_minutes'], 0, 720, 'break_every_minutes')
     p['break_duration_minutes'] = checked_int(p['break_duration_minutes'], 1, 180, 'break_duration_minutes')
+    p['daily_max_minutes'] = checked_int(p['daily_max_minutes'], 0, 1440, 'daily_max_minutes')
     for qk in ('quiet_start', 'quiet_end'):
         qv = str(p.get(qk, '') or '').strip()
         if qv and not re.fullmatch(r'([01]\d|2[0-3]):[0-5]\d', qv):

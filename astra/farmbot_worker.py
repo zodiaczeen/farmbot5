@@ -19,6 +19,7 @@ class ProfileBot(engine.Bot):
     def __init__(self, config, instance, mode, logger):
         super().__init__(config,instance,mode,logger)
         self.profile=config['farmbot_profile']; self.controls=Path(config['farmbot_controls']); self.transaction_pending=False
+        self.device.humanize=bool(self.profile.get('humanize_input', True))
         idx = 0
         try:
             idx = max(0, (int(instance['serial'].split('-')[-1]) - 5554) // 2)
@@ -764,7 +765,15 @@ class ProfileBot(engine.Bot):
         slots=troop_badges(image)
         if not slots: raise GuardFailure('No visible counted troop cards recognized')
         deadline=time.monotonic()+self.config['battle_seconds']
-        points=self.profile['troop_points']; holds=empty=0
+        import random as _rand
+        humanize=bool(self.profile.get('humanize_input',True))
+        points=list(self.profile['troop_points'])
+        if humanize and len(points)>1:
+            if _rand.random()<0.5:
+                points.reverse()
+            shift=_rand.randrange(len(points))
+            points=points[shift:]+points[:shift]
+        holds=empty=0
         while holds<self.config['max_troop_holds']*max(2,len(slots)):
             image=self.snapshot()
             if self.result(image): return
@@ -788,7 +797,9 @@ class ProfileBot(engine.Bot):
             self.device.tap(*self.xy(self.profile['siege_point']),'deploy siege',.4)
         image=self.snapshot('before_heroes')
         if self.profile['improved_heroes']:
-            heroes=find_heroes(image,self.refs)
+            heroes=list(find_heroes(image,self.refs))
+            if humanize and len(heroes)>1:
+                _rand.shuffle(heroes)
             self.log.info('Pet-independent hero matches: %s',[(h[0],round(h[-1],3)) for h in heroes])
             for hero,template,threshold,name,_,_,_ in heroes:
                 image=self.snapshot()
@@ -811,6 +822,8 @@ class ProfileBot(engine.Bot):
                 try: icon=self.vision.match(image,name,troop_box,.72)
                 except GuardFailure: continue
                 if icon and not any(abs(icon.x-other.x)<65 for _,other in heroes): heroes.append((name,icon))
+            if humanize and len(heroes)>1:
+                _rand.shuffle(heroes)
             for name,_ in heroes:
                 image=self.snapshot()
                 if self.result(image): return
@@ -857,14 +870,17 @@ class ProfileBot(engine.Bot):
             self._interruptible_sleep(min(2.5 if early_end else 3,max(0,deadline-time.monotonic())))
 
     def cast_spells(self):
-        import cv2
+        import cv2, random as _rand
+        humanize=bool(self.profile.get('humanize_input',True))
         for rule in self.profile['spells']:
             path=ROOT/'farmbot_profiles'/self.instance['serial']/'refs'/rule['file']
             template=cv2.imread(str(path)) if path.exists() else None
             if template is None:
                 self.log.warning('Spell reference missing: %s',rule['name']); continue
             for _ in range(rule['casts']):
-                if rule['delay']: time.sleep(rule['delay'])
+                if rule['delay']:
+                    d=float(rule['delay'])*( _rand.uniform(0.84,1.22) if humanize else 1.0 )
+                    time.sleep(max(0.05,d))
                 image=self.snapshot()
                 if self.result(image): return True
                 found=match_face(image,template,.93,box=(0,910,1920,1080))
@@ -877,7 +893,11 @@ class ProfileBot(engine.Bot):
                 if (mask>0).mean()<.08:
                     self.log.warning('Not a verified spell card: %s',rule['name']); break
                 self.device.tap(x,y,'select spell '+rule['name'],.15)
-                self.device.tap(*self.xy(rule['target']),'cast '+rule['name'],.35)
+                tx,ty=rule['target'][0],rule['target'][1]
+                if humanize:
+                    tx=max(0.03,min(0.97,tx+_rand.uniform(-0.012,0.012)))
+                    ty=max(0.06,min(0.76,ty+_rand.uniform(-0.012,0.012)))
+                self.device.tap(*self.xy([tx,ty]),'cast '+rule['name'],.35)
         return False
 
 def main():

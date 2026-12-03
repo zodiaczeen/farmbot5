@@ -874,6 +874,53 @@ class LiveAuditFixedTests(unittest.TestCase):
         self.assertIn('battle_wait', states)
         self.assertNotIn('early_end_battle', states)
 
+    def test_24_v546_humanize_jitter_quiet_drift_daily_cap_and_bg_break(self):
+        import datetime as _dt
+        import json
+        from unittest.mock import MagicMock, patch
+        from astra_bot import Device, daily_quiet_drift_minutes, in_quiet_window
+        from farmbot_core import default_profile, validate_profile
+
+        # 1. New v5.4.6 profile fields default and validate cleanly (backward compatible)
+        cfg = json.loads((ROOT / 'astra/config.json').read_text(encoding='utf-8'))
+        limits = json.loads((ROOT / 'astra/wall_limits.json').read_text(encoding='utf-8'))
+        p = default_profile(cfg, limits, 'emulator-5554')
+        self.assertTrue(p['humanize_input'])
+        self.assertTrue(p['background_on_break'])
+        self.assertEqual(p['daily_max_minutes'], 0)
+        legacy = dict(p)
+        for k in ('humanize_input', 'background_on_break', 'daily_max_minutes'):
+            legacy.pop(k)
+        vl = validate_profile(legacy)
+        self.assertTrue(vl['humanize_input'])
+        self.assertTrue(vl['background_on_break'])
+        self.assertEqual(vl['daily_max_minutes'], 0)
+
+        # 2. Humanized tap & hold stay strictly within bounded safe radius and hold includes thumb micro-drift
+        dev = Device('adb', 'emulator-5554', True, MagicMock())
+        dev.humanize = True
+        calls = []
+        dev.command = lambda *a, **kw: calls.append(a)
+        with patch('astra_bot.time.sleep'):
+            for _ in range(15):
+                dev.tap(1335, 915, 'confirm verified single wall with gold', delay=0.1)
+            dev.hold(500, 500, milliseconds=2000)
+        taps = [(int(c[3]), int(c[4])) for c in calls if c[1:3] == ('input', 'tap')]
+        self.assertTrue(all(abs(x - 1335) <= 5 and abs(y - 915) <= 5 for x, y in taps))
+        swipes = [c for c in calls if c[1:3] == ('input', 'swipe')]
+        self.assertEqual(len(swipes), 1)
+        sx, sy, ex, ey, ms = [int(v) for v in swipes[0][3:8]]
+        self.assertNotEqual((sx, sy), (ex, ey), 'Humanized hold must include subtle thumb micro-drift')
+        self.assertTrue(1600 <= ms <= 2400)
+
+        # 3. Daily quiet drift is deterministic per day and stays within +/-18m
+        d0 = _dt.datetime(2026, 12, 3, 22, 10)
+        drift_a = daily_quiet_drift_minutes('emulator-5554', d0)
+        self.assertTrue(-18 <= drift_a <= 18)
+        self.assertEqual(drift_a, daily_quiet_drift_minutes('emulator-5554', d0))
+        self.assertTrue(in_quiet_window('22:00', '06:00', _dt.datetime(2026, 12, 3, 22, 15), drift_minutes=10))
+        self.assertFalse(in_quiet_window('22:00', '06:00', _dt.datetime(2026, 12, 3, 22, 5), drift_minutes=10))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

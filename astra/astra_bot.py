@@ -5,10 +5,12 @@ of verified walls. Either full storage triggers spending both gold and elixir.
 No project scripts are imported/run.
 """
 import argparse
+import hashlib
 import json
 import logging
 import multiprocessing
 import os
+import random
 import re
 import subprocess
 import sys
@@ -35,6 +37,7 @@ class Device:
         self.serial = serial
         self.allow_input = allow_input
         self.log = logger
+        self.humanize = False
 
     def command(self, *args, timeout=20):
         result = subprocess.run(
@@ -60,27 +63,71 @@ class Device:
     def tap(self, x, y, reason, delay=1.2):
         if not self.allow_input or not (0 <= x < 1920 and 0 <= y < 1080):
             raise GuardFailure('Touch input disabled or outside screen')
-        self.log.info('TAP %s at (%s,%s)', reason, x, y)
-        self.command('shell', 'input', 'tap', str(int(x)), str(int(y)))
-        time.sleep(delay)
+        tx, ty = int(round(x)), int(round(y))
+        sleep_d = float(delay)
+        if getattr(self, 'humanize', False):
+            rl = str(reason or '').lower()
+            if any(k in rl for k in ('deploy', 'cast ', 'ground', 'dismiss tooltip')):
+                sigma, cap = 6.5, 16
+            else:
+                sigma, cap = 2.0, 5
+            dx = max(-cap, min(cap, int(round(random.gauss(0, sigma)))))
+            dy = max(-cap, min(cap, int(round(random.gauss(0, sigma)))))
+            tx = max(0, min(1919, tx + dx))
+            ty = max(0, min(1079, ty + dy))
+            if sleep_d > 0:
+                sleep_d = max(0.05, sleep_d * random.uniform(0.84, 1.28))
+        self.log.info('TAP %s at (%s,%s)', reason, tx, ty)
+        self.command('shell', 'input', 'tap', str(tx), str(ty))
+        if sleep_d > 0:
+            time.sleep(sleep_d)
 
     def hold(self, x, y, milliseconds=1500):
         if not self.allow_input or not (0 <= x < 1920 and 0 <= y < 1080):
             raise GuardFailure('Touch input disabled or outside screen')
-        self.log.info('DEPLOY hold at (%s,%s) for %sms', x, y, milliseconds)
-        self.command('shell', 'input', 'swipe', str(x), str(y), str(x), str(y),
-                     str(milliseconds), timeout=max(10, milliseconds / 1000 + 5))
+        sx, sy = int(round(x)), int(round(y))
+        ex, ey = sx, sy
+        ms = int(milliseconds)
+        if getattr(self, 'humanize', False):
+            sx = max(0, min(1919, sx + max(-14, min(14, int(round(random.gauss(0, 5.5)))))))
+            sy = max(0, min(1079, sy + max(-14, min(14, int(round(random.gauss(0, 5.5)))))))
+            drift_x = random.choice((-1, 1)) * random.randint(2, 6)
+            drift_y = random.choice((-1, 1)) * random.randint(2, 6)
+            ex = max(0, min(1919, sx + drift_x))
+            ey = max(0, min(1079, sy + drift_y))
+            ms = max(250, int(round(ms * random.uniform(0.86, 1.16))))
+        self.log.info('DEPLOY hold at (%s,%s)->(%s,%s) for %sms', sx, sy, ex, ey, ms)
+        self.command('shell', 'input', 'swipe', str(sx), str(sy), str(ex), str(ey),
+                     str(ms), timeout=max(10, ms / 1000 + 5))
 
     def swipe_list(self, upwards=True, short=False):
         if not self.allow_input:
             raise GuardFailure('Touch input disabled')
         start, end = ((780, 460) if upwards else (460, 780)) if short else ((880, 220) if upwards else (220, 880))
+        x1 = x2 = 1700
+        dur = 650
+        wait = 1.0
+        if getattr(self, 'humanize', False):
+            x1 = random.randint(1672, 1728)
+            x2 = max(1660, min(1740, x1 + random.randint(-18, 18)))
+            start = max(140, min(940, start + random.randint(-20, 20)))
+            end = max(140, min(940, end + random.randint(-20, 20)))
+            dur = random.randint(540, 780)
+            wait = random.uniform(0.85, 1.25)
         self.log.info('SCROLL building list %s', 'down' if upwards else 'up')
-        self.command('shell', 'input', 'swipe', '1700', str(start), '1700', str(end), '650')
-        time.sleep(1)
+        self.command('shell', 'input', 'swipe', str(x1), str(start), str(x2), str(end), str(dur))
+        time.sleep(wait)
 
 
-def in_quiet_window(start_hhmm: str, end_hhmm: str, now_dt=None) -> bool:
+def daily_quiet_drift_minutes(serial: str, now_dt=None) -> int:
+    """Deterministic per-account, per-day +/-18m offset so quiet hours vary organically and never sync across accounts."""
+    now = now_dt or datetime.now()
+    seed = f'{serial}:{now.strftime("%Y-%m-%d")}:quiet-drift'.encode('utf-8')
+    h = int(hashlib.sha256(seed).hexdigest()[:8], 16)
+    return (h % 37) - 18
+
+
+def in_quiet_window(start_hhmm: str, end_hhmm: str, now_dt=None, drift_minutes: int = 0) -> bool:
     """Return True if now_dt (local time) falls within [start_hhmm, end_hhmm)."""
     s = str(start_hhmm or '').strip()
     e = str(end_hhmm or '').strip()
@@ -93,8 +140,10 @@ def in_quiet_window(start_hhmm: str, end_hhmm: str, now_dt=None) -> bool:
         return False
     now_dt = now_dt or datetime.now()
     cur = now_dt.hour * 60 + now_dt.minute
-    start_m = sh * 60 + sm
-    end_m = eh * 60 + em
+    start_m = (sh * 60 + sm + int(drift_minutes)) % 1440
+    end_m = (eh * 60 + em + int(drift_minutes)) % 1440
+    if start_m == end_m:
+        return False
     if start_m < end_m:
         return start_m <= cur < end_m
     return cur >= start_m or cur < end_m
@@ -812,8 +861,12 @@ class Bot:
             if accepted:
                 self.last_loot = (gold, elixir)
                 self.last_raid_dark_target = bool(not base_accepted)
+                if self.mode == 'run' and prof.get('humanize_input', True):
+                    self._sleep(random.uniform(0.55, 1.65))
                 return True
             if attempt + 1 < self.config['max_searches']:
+                if self.mode == 'run' and prof.get('humanize_input', True):
+                    self._sleep(random.uniform(0.45, 1.45))
                 self.tap_match(self.scout(self.snapshot()), 'skip opponent', 4)
         self.return_home(from_scout=True)
         self.status('search_exhausted')
@@ -1093,6 +1146,10 @@ class Bot:
         since_check = 0
         potential_gold = potential_elixir = 0
         last_break_at = time.monotonic()
+        next_break_secs = None
+        active_day = datetime.now().strftime('%Y-%m-%d')
+        daily_active_secs = 0.0
+        last_active_mark = time.monotonic()
 
         def _scheduled_sleep(seconds):
             intr = getattr(self, '_interruptible_sleep', None)
@@ -1109,6 +1166,49 @@ class Bot:
             ctl = getattr(self, 'controls', None)
             return ctl is not None and (ctl / 'pause').exists()
 
+        def _bg_game():
+            if self.mode != 'run':
+                return
+            prof = getattr(self, 'profile', None) or self.config.get('farmbot_profile', {})
+            if not prof.get('background_on_break', True):
+                return
+            dev = getattr(self, 'device', None)
+            if dev is None or not getattr(dev, 'allow_input', False):
+                return
+            try:
+                dev.command('shell', 'input', 'keyevent', '3', timeout=8)
+                self.log.info('Backgrounded game for scheduled offline break')
+            except Exception:
+                pass
+
+        def _fg_game():
+            if self.mode != 'run':
+                return
+            prof = getattr(self, 'profile', None) or self.config.get('farmbot_profile', {})
+            if not prof.get('background_on_break', True):
+                return
+            dev = getattr(self, 'device', None)
+            if dev is None or not getattr(dev, 'allow_input', False):
+                return
+            pkg = self.config.get('game_package', 'com.supercell.clashofclans')
+            try:
+                dev.command('shell', 'monkey', '-p', pkg, '-c', 'android.intent.category.LAUNCHER', '1', timeout=10)
+                _scheduled_sleep(3.5)
+            except Exception:
+                pass
+
+        # Optional dual-account startup stagger passed by FarmBot5 host on "Start Both"
+        if self.mode == 'run':
+            try:
+                stagger = int(os.environ.get('FARMBOT_START_DELAY_SEC', '0') or '0')
+            except ValueError:
+                stagger = 0
+            if stagger > 0:
+                self.status('stagger_start_wait', seconds=stagger,
+                            reason=f'Staggered multi-account start ({stagger}s)')
+                _scheduled_sleep(stagger)
+                last_active_mark = time.monotonic()
+
         while True:
             if cycles and completed >= cycles:
                 self.status('finished', completed_cycles=completed)
@@ -1121,34 +1221,84 @@ class Bot:
                     storage = resumed
                     since_check = 0
                     potential_gold = potential_elixir = 0
-            # Scheduled Quiet Hours & Human-Like Breaks (run mode only, before touching game!).
+                    last_active_mark = time.monotonic()
+            # Scheduled Quiet Hours, Daily Runtime Cap & Human-Like Breaks (run mode only, before touching game!).
             if self.mode == 'run':
+                now_mono = time.monotonic()
+                today = datetime.now().strftime('%Y-%m-%d')
+                if today != active_day:
+                    active_day = today
+                    daily_active_secs = 0.0
+                else:
+                    daily_active_secs += max(0.0, min(300.0, now_mono - last_active_mark))
+                last_active_mark = now_mono
+
                 prof = getattr(self, 'profile', None) or self.config.get('farmbot_profile', {})
+                humanize = bool(prof.get('humanize_input', True))
+                serial_id = self.instance.get('serial', '')
+                q_drift = daily_quiet_drift_minutes(serial_id) if humanize else 0
                 q_start = prof.get('quiet_start', '')
                 q_end = prof.get('quiet_end', '')
-                if in_quiet_window(q_start, q_end):
-                    self.status('quiet_hours_wait', quiet_start=q_start, quiet_end=q_end,
+                if in_quiet_window(q_start, q_end, drift_minutes=q_drift):
+                    self.status('quiet_hours_wait', quiet_start=q_start, quiet_end=q_end, drift_minutes=q_drift,
                                 reason=f'Scheduled quiet hours ({q_start}-{q_end}); waiting to resume')
-                    while in_quiet_window(q_start, q_end):
+                    _bg_game()
+                    while in_quiet_window(q_start, q_end, drift_minutes=q_drift):
                         _scheduled_sleep(60)
                         if _pause_pending():
                             break
+                    if not _pause_pending():
+                        _fg_game()
                     storage = None
                     since_check = 0
                     potential_gold = potential_elixir = 0
                     last_break_at = time.monotonic()
+                    next_break_secs = None
+                    last_active_mark = time.monotonic()
                     continue
+
+                daily_cap = int(prof.get('daily_max_minutes', 0) or 0)
+                if daily_cap > 0 and daily_active_secs >= daily_cap * 60:
+                    self.status('daily_limit_reached', minutes=daily_cap,
+                                reason=f'Daily farming cap ({daily_cap}m) reached; waiting for next day')
+                    _bg_game()
+                    while datetime.now().strftime('%Y-%m-%d') == active_day:
+                        _scheduled_sleep(60)
+                        if _pause_pending():
+                            break
+                    if not _pause_pending():
+                        active_day = datetime.now().strftime('%Y-%m-%d')
+                        daily_active_secs = 0.0
+                        _fg_game()
+                    storage = None
+                    since_check = 0
+                    potential_gold = potential_elixir = 0
+                    last_break_at = time.monotonic()
+                    next_break_secs = None
+                    last_active_mark = time.monotonic()
+                    continue
+
                 brk_every = int(prof.get('break_every_minutes', 0) or 0)
                 brk_dur = int(prof.get('break_duration_minutes', 15) or 15)
-                if brk_every > 0 and (time.monotonic() - last_break_at) >= brk_every * 60:
-                    self.status('human_break_wait', minutes=brk_dur,
-                                reason=f'Scheduled {brk_dur}m human-like break')
-                    _scheduled_sleep(brk_dur * 60)
-                    last_break_at = time.monotonic()
-                    storage = None
-                    since_check = 0
-                    potential_gold = potential_elixir = 0
-                    continue
+                if brk_every > 0:
+                    if next_break_secs is None:
+                        next_break_secs = brk_every * 60 * (random.uniform(0.80, 1.25) if humanize else 1.0)
+                    if (time.monotonic() - last_break_at) >= next_break_secs:
+                        actual_dur_secs = max(60, int(round(brk_dur * 60 * (random.uniform(0.80, 1.25) if humanize else 1.0))))
+                        actual_dur_min = max(1, round(actual_dur_secs / 60))
+                        self.status('human_break_wait', minutes=actual_dur_min,
+                                    reason=f'Scheduled {actual_dur_min}m human-like break')
+                        _bg_game()
+                        _scheduled_sleep(actual_dur_secs)
+                        if not _pause_pending():
+                            _fg_game()
+                        last_break_at = time.monotonic()
+                        next_break_secs = None
+                        last_active_mark = time.monotonic()
+                        storage = None
+                        since_check = 0
+                        potential_gold = potential_elixir = 0
+                        continue
             if storage is None:
                 storage = self.home_storage()
             decision = decide(storage)

@@ -59,8 +59,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 545;
-    private static final String APP_VERSION_NAME = "5.4.5";
+    private static final int APP_VERSION_CODE = 546;
+    private static final String APP_VERSION_NAME = "5.4.6";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");

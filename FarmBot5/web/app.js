@@ -975,13 +975,16 @@ const SETTINGS_GROUPS = [
     ],
   },
   {
-    title: 'Dark Elixir, Quiet Hours & Human Breaks',
+    title: 'Humanization, Quiet Hours & Daily Caps',
     fields: [
+      ['humanize_input', 'Humanize taps, thumb micro-drift, delays & deployment order', 'bool', null],
+      ['background_on_break', 'Background Clash of Clans during breaks & quiet hours', 'bool', null],
+      ['daily_max_minutes', 'Daily farming limit (minutes, 0 = unlimited)', 'number', '1'],
       ['minimum_dark_elixir', 'Min Dark Elixir override (optional)', 'number', '1'],
-      ['quiet_start', 'Quiet hours start (HH:MM, optional)', 'text', null],
-      ['quiet_end', 'Quiet hours end (HH:MM, optional)', 'text', null],
-      ['break_every_minutes', 'Take break every N min (0 = off)', 'number', '1'],
-      ['break_duration_minutes', 'Break duration (minutes)', 'number', '1'],
+      ['quiet_start', 'Quiet hours start (HH:MM, ±18m daily drift)', 'text', null],
+      ['quiet_end', 'Quiet hours end (HH:MM, ±18m daily drift)', 'text', null],
+      ['break_every_minutes', 'Take break every N min (0 = off, ±20% jitter)', 'number', '1'],
+      ['break_duration_minutes', 'Break duration (minutes, ±20% jitter)', 'number', '1'],
     ],
   },
 ];
