@@ -127,7 +127,7 @@ def _make_placeholder(width, height, label):
     return cv2.cvtColor(im, cv2.COLOR_BGR2YUV_I420)
 
 
-def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_out=''):
+def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_out='', root=None):
     fc.ensure_dpi_v2()
     fc.ensure_1ms_timer()
 
@@ -163,6 +163,11 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
     is_monitor = target.startswith('monitor:')
     mon_idx = int(target.split(':', 1)[1]) if is_monitor else 0
     emu_serial = target.split(':', 1)[1] if target.startswith('emu:') else ''
+    import json
+    cfg_p = Path(root or HERE.parent / 'astra') / 'config.json'
+    cfg = json.loads(cfg_p.read_text(encoding='utf-8')) if cfg_p.is_file() else {}
+    instance = next((i for i in cfg.get('instances', []) if i.get('serial') == emu_serial), {})
+    emu_serial = instance.get('device_serial') or emu_serial
     emu_idx = 0
     if emu_serial:
         try:
@@ -173,7 +178,7 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
     # Also honor explicit window titles from astra/config.json if present
     try:
         import json
-        cfg_p = HERE.parent / 'astra' / 'config.json'
+        cfg_p = Path(root or HERE.parent / 'astra') / 'config.json'
         if cfg_p.is_file():
             cfg = json.loads(cfg_p.read_text(encoding='utf-8'))
             for inst in cfg.get('instances', []):
@@ -190,7 +195,7 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
     adb_exe = r'C:\adb\adb.exe'
     try:
         import json as _json
-        cfg_p = HERE.parent / 'astra' / 'config.json'
+        cfg_p = Path(root or HERE.parent / 'astra') / 'config.json'
         if cfg_p.is_file():
             adb_exe = _json.loads(cfg_p.read_text(encoding='utf-8')).get('adb') or adb_exe
     except Exception:
@@ -267,7 +272,8 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
     import threading
     stop_ev = threading.Event()
     frame_lock = threading.Lock()
-    shared = {'i420': last_i420}
+    shared = {'i420': last_i420, 'captured': 0.0}
+    stale_frame = _make_placeholder(width, height, 'Capture unavailable - check host Diagnostics')
 
     def capture_loop():
         while not stop_ev.is_set() and proc.poll() is None:
@@ -281,6 +287,7 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
                 i420 = cv2.cvtColor(raw, code)
                 with frame_lock:
                     shared['i420'] = i420
+                    shared['captured'] = time.monotonic()
             elapsed = time.monotonic() - t_start
             rem = interval - elapsed
             if rem > 0.002:
@@ -293,7 +300,7 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
     try:
         while proc.poll() is None:
             with frame_lock:
-                cur = shared['i420']
+                cur = shared['i420'] if time.monotonic() - shared['captured'] < 2.0 else stale_frame
             mv = memoryview(cur).cast('B')
             if not write_all(mv):
                 break
@@ -326,6 +333,7 @@ def run_producer(target, width, height, fps, bitrate_kbps, encoder='auto', rtsp_
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--target', required=True)
+    p.add_argument('--root')
     p.add_argument('--width', type=int, default=1280)
     p.add_argument('--height', type=int, default=720)
     p.add_argument('--fps', type=int, default=60)
@@ -333,7 +341,7 @@ def main():
     p.add_argument('--encoder', choices=('auto', 'qsv', 'x264'), default='auto')
     p.add_argument('--rtsp', default='')
     args = p.parse_args()
-    raise SystemExit(run_producer(args.target, args.width, args.height, args.fps, args.bitrate, args.encoder, args.rtsp))
+    raise SystemExit(run_producer(args.target, args.width, args.height, args.fps, args.bitrate, args.encoder, args.rtsp, args.root))
 
 
 if __name__ == '__main__':

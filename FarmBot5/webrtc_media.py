@@ -88,10 +88,11 @@ def stream_key_for(target, quality='hd'):
 class WebRTCMediaManager:
     """Lifecycle & signaling manager for FarmBot5's go2rtc WebRTC server."""
 
-    def __init__(self, data_dir, worker_python, serials=('emulator-5554', 'emulator-5556'), logger=None):
+    def __init__(self, data_dir, worker_python, serials=('emulator-5554', 'emulator-5556'), logger=None, engine_root=None):
         self.data_dir = Path(data_dir)
         self.worker_python = str(worker_python or sys.executable)
         self.serials = tuple(serials)
+        self.engine_root = str(engine_root or HERE.parent / 'astra')
         self.log = logger
         self.bin_dir = HERE / 'bin'
         self.go2rtc_exe = self.bin_dir / 'go2rtc.exe'
@@ -136,6 +137,7 @@ class WebRTCMediaManager:
         enc = self._detect_encoder_once()
         py = self.worker_python.replace('\\', '/')
         script = str(self.source_script).replace('\\', '/')
+        prefix = subprocess.list2cmdline([py, script, '--root', self.engine_root])
 
         targets = ['monitor:0', 'monitor:1'] + [f'emu:{s}' for s in self.serials]
         lines = [
@@ -154,13 +156,13 @@ class WebRTCMediaManager:
         for tgt in targets:
             # HD: 1080p 60 FPS for full-screen interactive control
             hd_key = stream_key_for(tgt, 'hd')
-            hd_cmd = f'exec:{py} {script} --target {tgt} --width 1920 --height 1080 --fps 60 --bitrate 4800 --encoder {enc} --rtsp {{output}}'
+            hd_cmd = f'exec:{prefix} --target {tgt} --width 1920 --height 1080 --fps 60 --bitrate 4800 --encoder {enc} --rtsp {{output}}'
             # MD: 1280x720 30 FPS (1800 kbps) for crisp 720p HD Quad View
             md_key = stream_key_for(tgt, 'md')
-            md_cmd = f'exec:{py} {script} --target {tgt} --width 1280 --height 720 --fps 30 --bitrate 1800 --encoder {enc} --rtsp {{output}}'
+            md_cmd = f'exec:{prefix} --target {tgt} --width 1280 --height 720 --fps 30 --bitrate 1800 --encoder {enc} --rtsp {{output}}'
             # SD: 640x360 30 FPS (750 kbps) for instant-start, silky-smooth 4-screen mobile Quad View
             sd_key = stream_key_for(tgt, 'sd')
-            sd_cmd = f'exec:{py} {script} --target {tgt} --width 640 --height 360 --fps 30 --bitrate 750 --encoder {enc} --rtsp {{output}}'
+            sd_cmd = f'exec:{prefix} --target {tgt} --width 640 --height 360 --fps 30 --bitrate 750 --encoder {enc} --rtsp {{output}}'
             lines.append(f'  {hd_key}: {json.dumps(hd_cmd)}')
             lines.append(f'  {md_key}: {json.dumps(md_cmd)}')
             lines.append(f'  {sd_key}: {json.dumps(sd_cmd)}')
@@ -181,8 +183,8 @@ class WebRTCMediaManager:
             if self._proc is not None and self._proc.poll() is None and self._api_ready(0.5):
                 return True
             if self._api_ready(0.4):
-                # Re-use already running instance if alive (e.g. hot restart)
-                return True
+                self._last_error = 'Another go2rtc instance owns port 1984; close the previous host before starting this host.'
+                return False
             self.stop_unlocked()
             self.data_dir.mkdir(parents=True, exist_ok=True)
             self.config_path.write_text(self._build_yaml(), encoding='utf-8')

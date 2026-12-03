@@ -22,7 +22,7 @@ class ProfileBot(engine.Bot):
         self.device.humanize=bool(self.profile.get('humanize_input', True))
         idx = 0
         try:
-            idx = max(0, (int(instance['serial'].split('-')[-1]) - 5554) // 2)
+            idx = max(0, (int((instance.get('device_serial') or instance['serial']).split('-')[-1]) - 5554) // 2)
         except Exception:
             idx = 0
         self._ld_window_titles = {('ldplayer' if idx == 0 else f'ldplayer-{idx}')}

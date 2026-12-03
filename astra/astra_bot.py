@@ -156,7 +156,7 @@ class Bot:
         self.instance = instance
         self.mode = mode
         self.log = logger
-        self.device = Device(config['adb'], instance['serial'], mode in ('run', 'calibrate', 'inspect-wall', 'test-wall'), logger)
+        self.device = Device(config['adb'], instance.get('device_serial') or instance['serial'], mode in ('run', 'calibrate', 'inspect-wall', 'test-wall'), logger)
         self.vision = Vision(config['tesseract'])
         self.capture_dir = ROOT / 'captures' / device_file_id(instance['serial'])
         self.capture_dir.mkdir(parents=True, exist_ok=True)

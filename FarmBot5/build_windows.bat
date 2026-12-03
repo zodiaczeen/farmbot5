@@ -13,7 +13,7 @@ if not exist ".venv\Scripts\python.exe" (
 .venv\Scripts\python.exe -m pip install PySide6 pyinstaller || exit /b 1
 .venv\Scripts\python.exe -m PyInstaller --noconfirm --clean FarmBot5.spec || exit /b 1
 
-for %%F in (host.py host_service.py cloudflare_tunnel.py mini_qr.py fast_capture.py fast_touch.py h264_streamer.py webrtc_media.py webrtc_source.py install_bg_service.bat uninstall_bg_service.bat FarmBot5.apk FarmBot5.apk.json) do (
+for %%F in (host.py host_service.py stream_runtime.py access_sessions.py cloudflare_tunnel.py mini_qr.py fast_capture.py fast_touch.py h264_streamer.py webrtc_media.py webrtc_source.py install_bg_service.bat uninstall_bg_service.bat FarmBot5.apk FarmBot5.apk.json) do (
   if exist "%%F" copy /y "%%F" "dist\FarmBot5\%%F" >nul || exit /b 1
 )
 xcopy /e /i /y web dist\FarmBot5\web >nul || exit /b 1

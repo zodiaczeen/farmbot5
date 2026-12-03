@@ -366,6 +366,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 outW = (int) pw;
                 outH = Math.round(pw / targetRatio);
             }
+            ViewGroup.LayoutParams cur = surfaceView.getLayoutParams();
+            if (cur != null && cur.width == outW && cur.height == outH) return;
             FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(outW, outH, Gravity.CENTER);
             surfaceView.setLayoutParams(lp);
         });
@@ -423,6 +425,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             Socket sock = null;
             MediaCodec codec = null;
             Thread drainThread = null;
+            final java.util.concurrent.atomic.AtomicBoolean decoderAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
             try {
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
@@ -435,8 +438,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
                 if (tls) {
                     SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
-                    SSLSocket ss = (SSLSocket) sf.createSocket();
-                    ss.connect(new InetSocketAddress(host, port), 8000);
+                    Socket transport = new Socket();
+                    transport.connect(new InetSocketAddress(host, port), 8000);
+                    sock = transport;
+                    SSLSocket ss = (SSLSocket) sf.createSocket(transport, host, port, true);
+                    sock = ss;
+                    javax.net.ssl.SSLParameters params = ss.getSSLParameters();
+                    params.setEndpointIdentificationAlgorithm("HTTPS");
+                    ss.setSSLParameters(params);
+                    ss.setSoTimeout(15000);
                     ss.setTcpNoDelay(true);
                     ss.startHandshake();
                     sock = ss;
@@ -469,18 +479,24 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 out.flush();
 
                 String statusLine = readAsciiLine(in);
-                if (statusLine == null || !statusLine.contains("101")) {
+                if (statusLine == null || !statusLine.matches("HTTP/1\\.[01] 101(?: .*)?")) {
                     throw new IOException("WS upgrade failed: " + statusLine);
                 }
+                String acceptHeader = "";
                 while (true) {
                     String hdr = readAsciiLine(in);
                     if (hdr == null || hdr.isEmpty()) break;
+                    if (hdr.toLowerCase(Locale.US).startsWith("sec-websocket-accept:")) {
+                        acceptHeader = hdr.substring(hdr.indexOf(':') + 1).trim();
+                    }
                 }
+                String expectedAccept = Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-1")
+                    .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII)), Base64.NO_WRAP);
+                if (!expectedAccept.equals(acceptHeader)) throw new IOException("Invalid WebSocket handshake");
 
                 // Lazily configure hardware MediaCodec once stream_info tells us exact active codec (HEVC or H.264)
-                final int initW = "720".equals(currentQuality) ? 1280 : 1920;
-                final int initH = "720".equals(currentQuality) ? 720 : 1080;
-                final boolean[] decoderAlive = new boolean[]{true};
+                int initW = "720".equals(currentQuality) ? 1280 : 1920;
+                int initH = "720".equals(currentQuality) ? 720 : 1080;
                 String negotiatedCodec = preferredCodec;
                 boolean seenKey = false;
 
@@ -497,6 +513,21 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             if ("stream_info".equals(j.optString("type"))) {
                                 String cName = j.optString("codec", "h264").toLowerCase(Locale.US);
                                 negotiatedCodec = "hevc".equals(cName) ? "hevc" : "h264";
+                                if ("jpeg".equals(cName)) {
+                                    throw new IllegalStateException("Video encoding failed; use the browser JPEG view");
+                                }
+                                int nextW = j.optInt("width", initW);
+                                int nextH = j.optInt("height", initH);
+                                if (codec != null) {
+                                    if (negotiatedCodec.equals(activeCodec) && nextW == initW && nextH == initH) {
+                                        // Same codec & dimensions after brief encoder restart -> wait for next keyframe in-place (zero black flash!)
+                                        seenKey = false;
+                                        continue;
+                                    }
+                                    throw new IllegalStateException("Stream format changed; reconnecting decoder");
+                                }
+                                initW = nextW;
+                                initH = nextH;
                                 activeCodec = negotiatedCodec;
                                 continue;
                             }
@@ -507,7 +538,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                     hudBadge.setTextColor(Color.parseColor("#F87171"));
                                 });
                             }
-                        } catch (Exception ignored) {}
+                        } catch (org.json.JSONException ignored) {}
                         continue;
                     }
                     if (frame.opcode != 0x2 || frame.data.length <= 6) continue;
@@ -523,7 +554,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         if (Build.VERSION.SDK_INT >= 30) {
                             fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                         }
-                        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024);
+                        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
                         codec = MediaCodec.createDecoderByType(mime);
                         codec.configure(fmt, activeSurface, null, 0);
                         codec.start();
@@ -534,7 +565,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                             int frames = 0;
                             long stamp = System.currentTimeMillis();
-                            while (decoderAlive[0] && running && myGen == sessionGen) {
+                            while (decoderAlive.get() && running && myGen == sessionGen) {
                                 try {
                                     int outIdx = dec.dequeueOutputBuffer(info, 20000);
                                     if (outIdx >= 0) {
@@ -576,22 +607,26 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         | ((long) (frame.data[3] & 0xFF) << 8)
                         | ((long) (frame.data[4] & 0xFF));
                     int auLen = frame.data.length - 5;
-                    int inIdx = codec.dequeueInputBuffer(15000);
-                    if (inIdx >= 0) {
-                        ByteBuffer buf = codec.getInputBuffer(inIdx);
-                        if (buf != null) {
-                            buf.clear();
-                            if (auLen <= buf.capacity()) {
-                                buf.put(frame.data, 5, auLen);
-                                int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                                codec.queueInputBuffer(inIdx, 0, auLen, tsMs * 1000L, flags);
-                            } else {
-                                codec.queueInputBuffer(inIdx, 0, 0, tsMs * 1000L, 0);
-                            }
+                    int inIdx = codec.dequeueInputBuffer(100000);
+                    if (inIdx < 0) {
+                        // Decoder momentarily saturated; only wait for keyframe if a delta is dropped
+                        seenKey = false;
+                        continue;
+                    }
+                    ByteBuffer buf = codec.getInputBuffer(inIdx);
+                    if (buf != null) {
+                        buf.clear();
+                        if (auLen <= buf.capacity()) {
+                            buf.put(frame.data, 5, auLen);
+                            int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                            codec.queueInputBuffer(inIdx, 0, auLen, tsMs * 1000L, flags);
+                        } else {
+                            seenKey = false;
+                            codec.queueInputBuffer(inIdx, 0, 0, tsMs * 1000L, 0);
                         }
                     }
                 }
-                decoderAlive[0] = false;
+                decoderAlive.set(false);
             } catch (Exception e) {
                 if (running && myGen == sessionGen) {
                     final String em = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
@@ -601,6 +636,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     });
                 }
             } finally {
+                decoderAlive.set(false);
                 if (drainThread != null) {
                     try { drainThread.join(400); } catch (Exception ignored) {}
                 }

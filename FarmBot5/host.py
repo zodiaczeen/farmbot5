@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 604
-APK_VERSION_NAME = '6.0.0-alpha5'
+APK_VERSION_CODE = 605
+APK_VERSION_NAME = '6.0.0-alpha6'
 _WOL_CACHE = None
 
 
@@ -422,6 +422,9 @@ class Controller:
 
         self.lock = threading.RLock()
         self.stream_sessions = {}
+        self.input_lock = threading.RLock()
+        self.input_owners = {}
+        self.stream_health = {}
         self.procs = {}
         self.run_meta = {}
         self.logs = {s: collections.deque(maxlen=1500) for s in self.serials}
@@ -438,6 +441,8 @@ class Controller:
                 self.baselines[s] = None
 
         self.settings_path = self.root / 'farmbot5_host.json'
+        from access_sessions import AccessSessions
+        self.access = AccessSessions(self.root / 'farmbot5_devices.json', self.load, self.write)
         settings = load_json(self.settings_path, {})
         self.token = settings.get('token') or secrets.token_urlsafe(32)
         self.remote = bool(settings.get('remote_desktop', False))
@@ -486,7 +491,7 @@ class Controller:
     def webrtc_manager(self):
         if self._webrtc_mgr is None:
             import atexit
-            mgr = _wm().WebRTCMediaManager(HERE / 'data', self.python, serials=self.serials)
+            mgr = _wm().WebRTCMediaManager(HERE / 'data', self.python, serials=self.serials, engine_root=self.root)
             atexit.register(mgr.stop)
             self._webrtc_mgr = mgr
         return self._webrtc_mgr
@@ -501,14 +506,16 @@ class Controller:
         valid_targets = {'monitor:0', 'monitor:1'} | {f'emu:{s}' for s in self.serials}
         if target not in valid_targets:
             raise ValueError(f'Unknown WebRTC target: {target}')
-        q = 'sd' if str(quality).lower() in ('sd', 'quad', '360', '720', 'low') else 'hd'
+        q = 'sd' if str(quality).lower() in ('sd', 'quad', '360', 'low') else ('md' if str(quality).lower() in ('md', '720') else 'hd')
         return self.webrtc_manager().exchange_sdp(target, q, sdp)
 
     def _refresh_ld_titles(self):
         try:
             info = self.ldplayer_list()
             for inst in info.get('instances', []):
-                self._ld_titles[inst['serial']] = inst['name']
+                for account in self.serials:
+                    if self.device_serial(account) == inst['serial']:
+                        self._ld_titles[account] = inst['name']
         except Exception:
             pass
         # Sensible defaults for LDPlayer 9 if ldconsole unavailable
@@ -960,7 +967,7 @@ class Controller:
         if not (Path(adb).is_file() or shutil.which(adb)):
             raise ValueError(f'ADB executable not found: {adb}')
         data = subprocess.check_output(
-            [adb, '-s', s, 'exec-out', 'screencap', '-p'],
+            [adb, '-s', self.device_serial(s), 'exec-out', 'screencap', '-p'],
             timeout=25,
             creationflags=CREATE_NO_WINDOW,
         )
@@ -1397,7 +1404,7 @@ class Controller:
             return False
         try:
             st = subprocess.run(
-                [adb, '-s', serial, 'get-state'],
+                [adb, '-s', self.device_serial(serial), 'get-state'],
                 capture_output=True,
                 text=True,
                 timeout=3,
@@ -1412,7 +1419,7 @@ class Controller:
         if not self.ldconsole:
             return False
         try:
-            port = int(str(serial).split('-')[-1])
+            port = int(self.device_serial(serial).split('-')[-1])
             idx = max(0, (port - 5554) // 2)
         except (ValueError, IndexError):
             return False
@@ -1430,7 +1437,7 @@ class Controller:
             time.sleep(2.0)
             try:
                 st = subprocess.run(
-                    [adb, '-s', serial, 'get-state'],
+                    [adb, '-s', self.device_serial(serial), 'get-state'],
                     capture_output=True,
                     text=True,
                     timeout=3,
@@ -1569,7 +1576,7 @@ class Controller:
         """Return True if emulator ADB responds AND active game/worker is not frozen."""
         try:
             st = subprocess.run(
-                [adb, '-s', s, 'get-state'],
+                [adb, '-s', self.device_serial(s), 'get-state'],
                 capture_output=True,
                 text=True,
                 timeout=4,
@@ -1579,7 +1586,7 @@ class Controller:
                 return False
             # Also verify Android shell + Clash of Clans activity/responsiveness isn't hung.
             win = subprocess.run(
-                [adb, '-s', s, 'shell', 'dumpsys', 'window', 'windows'],
+                [adb, '-s', self.device_serial(s), 'shell', 'dumpsys', 'window', 'windows'],
                 capture_output=True,
                 text=True,
                 timeout=5,
@@ -1626,7 +1633,7 @@ class Controller:
                         self._watchdog_misses[s] = 0
                         continue
                     self._watchdog_misses[s] = 0
-                    port = int(str(s).split('-')[-1])
+                    port = int(self.device_serial(s).split('-')[-1])
                     idx = max(0, (port - 5554) // 2)
                     self.logs[s].append(f'Watchdog: {s} unresponsive/frozen for 3m; rebooting LDPlayer instance {idx}')
                 try:
@@ -1828,20 +1835,151 @@ class Controller:
         with self.lock:
             self.remote = bool(enabled)
             self._save_host_settings()
-            return {'remote_desktop': self.remote}
+        if not enabled:
+            self.close_media_sessions()
+        return {'remote_desktop': self.remote}
+
+    def close_media_sessions(self):
+        # SDP media continues independently of the HTTP/control connection.
+        if self._webrtc_mgr is not None:
+            self._webrtc_mgr.stop()
+        for connection, closed in list(self.stream_sessions.items()):
+            closed.set()
+            self.release_stream_input(connection)
+            try:
+                connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def revoke_token(self):
         with self.lock:
             token = secrets.token_urlsafe(32)
             self.token = token
             self._save_host_settings()
-            for connection, closed in self.stream_sessions.items():
-                closed.set()
+            self.access.revoke()
+        self.close_media_sessions()
+        return {'token': token}
+
+    def record_stream_status(self, status):
+        with self.lock:
+            self.stream_health[status['target']] = dict(status, updated_at=time.time())
+
+    def device_serial(self, serial):
+        self.check(serial)
+        inst = next(i for i in self.cfg['instances'] if i['serial'] == serial)
+        return inst.get('device_serial') or serial
+
+    def discover_devices(self):
+        adb = self.cfg.get('adb') or 'adb'
+        try:
+            result = subprocess.run([adb, 'devices', '-l'], capture_output=True, text=True,
+                                    timeout=6, creationflags=CREATE_NO_WINDOW)
+            devices = []
+            for line in result.stdout.splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] in ('device', 'offline', 'unauthorized'):
+                    devices.append({'serial': parts[0], 'state': parts[1]})
+            return {'devices': devices, 'error': result.stderr.strip() if result.returncode else '',
+                    'accounts': [{'serial': s, 'name': self.names.get(s, s),
+                                  'device': self.device_serial(s)} for s in self.serials]}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {'devices': [], 'error': str(exc), 'accounts': []}
+
+    def map_device(self, account, device):
+        import re
+        self.check(account)
+        if not isinstance(device, str) or not re.fullmatch(r'emulator-\d+', device):
+            raise ValueError('Select an LDPlayer emulator serial from discovery')
+        if not any(d['serial'] == device and d['state'] == 'device' for d in self.discover_devices()['devices']):
+            raise ValueError('The selected device is not online in ADB')
+        with self.lock:
+            if any(self.running(s) for s in self.serials):
+                raise ValueError('Stop all workers before changing account/device assignments')
+            if any(s != account and self.device_serial(s) == device for s in self.serials):
+                raise ValueError('That device is already assigned to another account')
+            inst = next(i for i in self.cfg['instances'] if i['serial'] == account)
+            inst['device_serial'] = device
+            self.write(self.root / 'config.json', self.cfg)
+        self.close_media_sessions()
+        drv = self._touch_drivers.pop(account, None)
+        if drv:
+            drv.close()
+        self._ld_hwnds.pop(account, None)
+        self._refresh_ld_titles()
+        return {'ok': True}
+
+    def screen_diagnostics(self):
+        devices = self.discover_devices()
+        states = {d['serial']: d['state'] for d in devices['devices']}
+        screens = self.list_screens()['screens']
+        now = time.time()
+        for screen in screens:
+            with self.lock:
+                health = dict(self.stream_health.get(screen['id'], {}))
+            updated = health.pop('updated_at', None)
+            age = health.get('frame_age')
+            if updated and age is not None:
+                health['frame_age'] = round(age + max(0, now - updated), 2)
+            screen['stream'] = health
+            if screen['kind'] == 'emulator':
+                serial = self.device_serial(screen['serial'])
+                screen['device'] = serial
+                screen['adb_state'] = states.get(serial, 'missing')
+                screen['recovery'] = 'Start LDPlayer, enable its ADB connection, then refresh discovery.' if screen['adb_state'] != 'device' else 'Retry stream; check the selected account/device mapping.'
+            else:
+                screen['recovery'] = 'Retry capture. If it still fails, restart the host in the logged-in Windows desktop session.'
+        return {'screens': screens, 'discovery': devices}
+
+    def export_diagnostics(self):
+        # Deliberate allowlist: no raw configuration, paths, logs, URLs, tokens,
+        # cookies, account names, screenshots, or native exception text.
+        report = self.screen_diagnostics()
+        return {'build': APK_VERSION_NAME, 'uptime_seconds': int(time.time() - self.host_started_at),
+                'remote_desktop': self.remote,
+                'screens': [{'kind': s['kind'], 'width': s['width'], 'height': s['height'],
+                             'adb_state': s.get('adb_state'),
+                             'capture_error': bool(s['stream'].get('error')),
+                             'frame_age': s['stream'].get('frame_age'),
+                             'codec': s['stream'].get('codec'),
+                             'backend': s['stream'].get('backend'),
+                             'quality': s['stream'].get('quality'),
+                             'retries': s['stream'].get('retries', 0)} for s in report['screens']]}
+
+    def release_stream_input(self, connection, expired_only=False):
+        with self.input_lock:
+            for key, item in list(self.input_owners.items()):
+                owner, target, button, touched = item
+                if owner is not connection or (expired_only and time.monotonic() - touched < 15):
+                    continue
                 try:
-                    connection.shutdown(socket.SHUT_RDWR)
+                    if target.startswith('emu:'):
+                        drv = self._touch_drivers.get(target[4:])
+                        if drv:
+                            drv.up()
+                    else:
+                        _fc().release_mouse(button)
                 except OSError:
                     pass
-            return {'token': token}
+                finally:
+                    self.input_owners.pop(key, None)
+
+    def session_stream_input(self, connection, target, msg):
+        with self.input_lock:
+            key = 'desktop' if target.startswith('monitor:') else target
+            item = self.input_owners.get(key)
+            if item and item[0] is not connection:
+                raise ValueError('Another viewer is holding this screen; release their touch first')
+            kind = msg.get('type')
+            if kind == 'pup':
+                self.release_stream_input(connection)
+                return
+            if kind in ('pdown', 'pmove'):
+                self.input_owners[key] = (connection, target, msg.get('button', 'left'), time.monotonic())
+            try:
+                return self.dispatch_stream_input(target, msg)
+            except Exception:
+                self.release_stream_input(connection)
+                raise
 
     def open_folder(self, kind, serial=None):
         if kind == 'logs':
@@ -2114,7 +2252,7 @@ class Controller:
             raise ValueError('Action must be launch, reboot, or quit')
         serial = f'emulator-{5554 + index * 2}'
         with self.lock:
-            if action in ('reboot', 'quit') and serial in self.serials and self.running(serial):
+            if action in ('reboot', 'quit') and any(self.device_serial(s) == serial and self.running(s) for s in self.serials):
                 raise ValueError(f'Stop worker for {serial} before {action}ing LDPlayer.')
         subprocess.Popen(
             [self.ldconsole, action, '--index', str(index)],
@@ -2199,7 +2337,7 @@ class Controller:
                     return preview.read_bytes()
                 raise ValueError(f'ADB executable not found: {adb}')
             raw = subprocess.check_output(
-                [adb, '-s', s, 'exec-out', 'screencap', '-p'],
+                [adb, '-s', self.device_serial(s), 'exec-out', 'screencap', '-p'],
                 timeout=8,
                 creationflags=CREATE_NO_WINDOW,
             )
@@ -2234,20 +2372,11 @@ class Controller:
         adb = self.cfg.get('adb') or 'adb'
         if not (Path(adb).is_file() or shutil.which(adb)):
             raise ValueError(f'ADB executable not found: {adb}')
-        # Respect unit tests that monkeypatch subprocess.run
-        if getattr(subprocess.run, '__module__', '').startswith('unittest'):
-            subprocess.run(
-                [adb, '-s', s, 'shell', *shell_cmd.split()],
-                timeout=8,
-                check=True,
-                creationflags=CREATE_NO_WINDOW,
-            )
-            return
         with self._adb_shell_locks[s]:
             proc = self._adb_shells.get(s)
             if proc is None or proc.poll() is not None:
                 proc = subprocess.Popen(
-                    [adb, '-s', s, 'shell'],
+                    [adb, '-s', self.device_serial(s), 'shell'],
                     stdin=subprocess.PIPE,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -2265,7 +2394,7 @@ class Controller:
                     pass
                 self._adb_shells.pop(s, None)
                 subprocess.run(
-                    [adb, '-s', s, 'shell', *shell_cmd.split()],
+                    [adb, '-s', self.device_serial(s), 'shell', *shell_cmd.split()],
                     timeout=8,
                     check=True,
                     creationflags=CREATE_NO_WINDOW,
@@ -2278,7 +2407,7 @@ class Controller:
             adb = self.cfg.get('adb') or 'adb'
             if not (Path(adb).is_file() or shutil.which(adb)):
                 raise ValueError(f'ADB executable not found: {adb}')
-            drv = _ft().KernelTouchDriver(adb, s)
+            drv = _ft().KernelTouchDriver(adb, self.device_serial(s))
             self._touch_drivers[s] = drv
         return drv
 
@@ -2306,12 +2435,7 @@ class Controller:
         y = float(y_norm)
         if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
             raise ValueError('Tap coordinates must be within 0..1')
-        if getattr(subprocess.run, '__module__', '').startswith('unittest'):
-            px = max(1, min(1918, int(round(x * 1920))))
-            py = max(1, min(1078, int(round(y * 1080))))
-            self._adb_fast_cmd(s, f'input tap {px} {py}')
-        else:
-            px, py = self._get_touch_driver(s).tap(x, y)
+        px, py = self._get_touch_driver(s).tap(x, y)
         with self.lock:
             self.logs[s].append(f'Manual remote tap at ({px}, {py}) [bot held 12s]')
         return {'ok': True, 'x': px, 'y': py}
@@ -2324,12 +2448,7 @@ class Controller:
         if any(not 0.0 <= v <= 1.0 for v in coords):
             raise ValueError('Swipe coordinates must be within 0..1')
         dur = max(60, min(1500, int(duration_ms)))
-        if getattr(subprocess.run, '__module__', '').startswith('unittest'):
-            px1, py1 = int(round(coords[0] * 1920)), int(round(coords[1] * 1080))
-            px2, py2 = int(round(coords[2] * 1920)), int(round(coords[3] * 1080))
-            self._adb_fast_cmd(s, f'input swipe {px1} {py1} {px2} {py2} {dur}')
-        else:
-            self._get_touch_driver(s).swipe(coords[0], coords[1], coords[2], coords[3], dur)
+        self._get_touch_driver(s).swipe(coords[0], coords[1], coords[2], coords[3], dur)
         return {'ok': True}
 
     def emulator_key(self, serial, key):
@@ -2905,17 +3024,20 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError('Cross-origin request rejected')
 
     def auth(self):
-        token = self.server.ctrl.token
+        supplied = ''
         auth_header = self.headers.get('Authorization', '')
         if auth_header.startswith('Bearer '):
             supplied = auth_header[7:].strip()
-            if supplied and hmac.compare_digest(supplied, token):
-                return True
-        try:
-            c = SimpleCookie(self.headers.get('Cookie', ''))
-            return 'fb_session' in c and hmac.compare_digest(c['fb_session'].value, token)
-        except Exception:
-            return False
+        if not supplied:
+            try:
+                cookie = SimpleCookie(self.headers.get('Cookie', ''))
+                supplied = cookie['fb_session'].value if 'fb_session' in cookie else ''
+            except Exception:
+                return False
+        access = self.server.ctrl.access.authenticate(supplied, self.server.ctrl.token)
+        self.access_role = access['role'] if access else ''
+        self.device_id = access['id'] if access else ''
+        return access is not None
 
     def body(self, max_bytes=65536):
         ctype = self.headers.get('Content-Type', '').split(';')[0].strip().lower()
@@ -2932,19 +3054,21 @@ class Handler(BaseHTTPRequestHandler):
         path = u.path
         q = parse_qs(u.query)
         try:
-            if path in ('/', '/app.js', '/style.css'):
-                f = {'/': 'index.html', '/app.js': 'app.js', '/style.css': 'style.css'}[path]
+            if path in ('/', '/app.js', '/stream_client.js', '/style.css'):
+                f = {'/': 'index.html', '/app.js': 'app.js', '/stream_client.js': 'stream_client.js', '/style.css': 'style.css'}[path]
                 mime = {
                     '/': 'text/html; charset=utf-8',
                     '/app.js': 'application/javascript; charset=utf-8',
+                    '/stream_client.js': 'application/javascript; charset=utf-8',
                     '/style.css': 'text/css; charset=utf-8',
                 }[path]
                 self.send(200, (HERE / 'web' / f).read_bytes(), mime)
                 return
             if path == '/api/health':
-                self.send(200, {'ok': True, 'version': APK_VERSION_NAME})
+                self.send(200, {'ok': True, 'service': 'farmbot', 'version': APK_VERSION_NAME})
                 return
             if path == '/ws/stream':
+                self._check_origin()
                 with c.lock:
                     authenticated = self.auth()
                     if authenticated:
@@ -2960,17 +3084,46 @@ class Handler(BaseHTTPRequestHandler):
                         raise
                 finally:
                     closed.set()
+                    c.release_stream_input(self.connection)
                     with c.lock:
                         c.stream_sessions.pop(self.connection, None)
                 return
             if not self.auth():
                 self.send(401, {'error': 'Pair with PC'})
                 return
+            if self.access_role == 'view' and path not in (
+                    '/api/status', '/api/screens', '/api/preview', '/api/emulator-stream',
+                    '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
+                    '/api/apk/version', '/api/apk/download'):
+                self.send(403, {'error': 'View-only device: this operation requires control access'})
+                return
+            if path == '/api/session':
+                self.send(200, {'role': self.access_role, 'id': self.device_id})
+                return
+            if path == '/api/screen-diagnostics':
+                self.send(200, c.screen_diagnostics())
+                return
+            if path == '/api/diagnostics/export':
+                self.send(200, c.export_diagnostics(), headers={'Content-Disposition': 'attachment; filename="farmbot-diagnostics.json"'})
+                return
+            if path == '/api/devices':
+                self.send(200, {'devices': c.access.list_devices()})
+                return
+            if path == '/api/discovery':
+                self.send(200, c.discover_devices())
+                return
+            if path == '/api/identity':
+                self.send(200, {'engine_root': str(c.root), 'host_path': str(HERE),
+                                'pid': os.getpid(), 'build': APK_VERSION_NAME,
+                                'python': c.python, 'started_at': c.host_started_at})
+                return
             if path == '/api/screens':
                 self.send(200, c.list_screens())
                 return
             if path == '/api/status':
-                self.send(200, c.status(q.get('scope', [c.scope_current])[0]))
+                status = c.status(q.get('scope', [c.scope_current])[0])
+                status['access_role'] = self.access_role
+                self.send(200, status)
                 return
             if path == '/api/chart':
                 self.send(200, c.chart_data(q.get('scope', [c.scope_current])[0]))
@@ -3248,21 +3401,47 @@ class Handler(BaseHTTPRequestHandler):
             max_len = 12 * 1024 * 1024 if path == '/api/upload-capture' else 65536
             b = self.body(max_bytes=max_len)
             if path == '/api/pair':
-                token = b.get('token', '')
-                if not isinstance(token, str) or not hmac.compare_digest(token, c.token):
-                    self.send(403, {'error': 'Invalid pairing key'})
+                try:
+                    session_token, role = c.access.pair(b.get('token', ''), c.token,
+                                                        b.get('name') or self.headers.get('User-Agent', 'Browser'))
+                except ValueError as exc:
+                    self.send(403, {'error': str(exc)})
                     return
                 origin = self.headers.get('Origin', '')
                 is_https = self.headers.get('X-Forwarded-Proto') == 'https' or origin.startswith('https:')
                 secure = '; Secure' if is_https else ''
                 self.send(
                     200,
-                    {'ok': True},
-                    headers={'Set-Cookie': f'fb_session={c.token}; Path=/; HttpOnly; SameSite=Strict{secure}'},
+                    {'ok': True, 'role': role},
+                    headers={'Set-Cookie': f'fb_session={session_token}; Path=/; HttpOnly; SameSite=Strict{secure}'},
                 )
                 return
             if not self.auth():
                 self.send(401, {'error': 'Pair with PC'})
+                return
+            if self.access_role == 'view' and path != '/api/webrtc/offer':
+                self.send(403, {'error': 'View-only device: controls are disabled'})
+                return
+            if path in ('/api/devices/invite', '/api/devices/revoke'):
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Manage paired devices on the PC'})
+                    return
+                if path.endswith('/invite'):
+                    self.send(200, c.access.view_invitation())
+                else:
+                    c.access.revoke(str(b.get('id', '')))
+                    c.close_media_sessions()
+                    self.send(200, {'ok': True})
+                return
+            if path == '/api/discovery/map':
+                self.send(200, c.map_device(b['account'], b['device']))
+                return
+            if path == '/api/stream/retry':
+                c.close_media_sessions()
+                _fc().reset_capture()
+                c._ld_hwnds.clear()
+                c._refresh_ld_titles()
+                self.send(200, {'ok': True})
                 return
             if path == '/api/action':
                 s = b['serial']
@@ -3479,11 +3658,17 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     tgt, payload = in_queue.get(timeout=0.3)
                 except queue.Empty:
+                    c.release_stream_input(self.connection, expired_only=True)
                     continue
                 if tgt is None or closed.is_set():
                     break
                 try:
-                    c.dispatch_stream_input(tgt, payload)
+                    if not self.auth():
+                        closed.set()
+                        break
+                    if self.access_role == 'view':
+                        raise ValueError('View-only device: controls are disabled')
+                    c.session_stream_input(self.connection, tgt, payload)
                 except Exception as exc:
                     try:
                         ws_send(json.dumps({'type': 'error', 'error': str(exc)}), opcode=0x1)
@@ -3510,11 +3695,13 @@ class Handler(BaseHTTPRequestHandler):
                         elif mtype == 'switch':
                             changed_enc = False
                             if msg.get('target') and str(msg['target']) != state['target']:
+                                c.release_stream_input(self.connection)
                                 state['target'] = str(msg['target'])
+                                changed_enc = True
                             if msg.get('quality') in ('360', '720', '1080', '1080u') and msg['quality'] != state['quality']:
                                 state['quality'] = str(msg['quality'])
                                 changed_enc = True
-                            if msg.get('codec') in ('h264', 'hevc', 'h265'):
+                            if msg.get('codec') in ('h264', 'hevc', 'h265', 'jpeg'):
                                 nc = 'hevc' if msg['codec'] == 'h265' else str(msg['codec'])
                                 if nc != state['codec']:
                                     state['codec'] = nc
@@ -3536,6 +3723,7 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             finally:
                 closed.set()
+                c.release_stream_input(self.connection)
                 ack.set()
                 try:
                     in_queue.put_nowait((None, None))
@@ -3553,141 +3741,23 @@ class Handler(BaseHTTPRequestHandler):
             closed.set()
             return
 
-        # Primary path: zero-latency GPU HEVC / H.264 High Annex-B streaming
-        use_video_enc = False
+        # Each encoder attempt owns its capture thread and bounded shutdown.
         if state['codec'] in ('h264', 'hevc'):
+            from stream_runtime import run_video
             try:
                 if _h264().find_ffmpeg():
-                    use_video_enc = True
-            except Exception:
-                use_video_enc = False
-
-        if use_video_enc:
-            _fc().ensure_1ms_timer()
-            _fc().set_stream_display_awake(+1)
-            presets_h264 = {
-                '1080u': (1920, 1080, 14000),
-                '1080': (1920, 1080, 8500),
-                '720': (1280, 720, 3800),
-                '360': (640, 360, 550),
-            }
-            presets_hevc = {
-                '1080u': (1920, 1080, 11000),
-                '1080': (1920, 1080, 6500),
-                '720': (1280, 720, 2800),
-                '360': (640, 360, 450),
-            }
-            try:
-                while not closed.is_set():
-                    my_gen = state['gen']
-                    req_c = state['codec']
-                    pmap = presets_hevc if req_c == 'hevc' else presets_h264
-                    w, h, kbps = pmap.get(state['quality'], (1920, 1080, 8500))
-                    fps = state['fps']
-                    enc = _h264().H264Encoder(w, h, fps=fps, bitrate_kbps=kbps, codec=req_c)
+                    _fc().ensure_1ms_timer()
+                    _fc().set_stream_display_awake(+1)
                     try:
-                        ws_send(json.dumps({
-                            'type': 'stream_info',
-                            'codec': enc.active_codec,
-                            'backend': enc.backend,
-                            'width': w,
-                            'height': h,
-                            'bitrate_kbps': kbps,
-                            'fps': fps,
-                            'quality': state['quality'],
-                        }), opcode=0x1)
-                    except OSError:
-                        enc.close()
-                        break
-
-                    # Decoupled Capture Thread -> Shared Latest Slot -> 60Hz Encoder Pacer Thread
-                    slot = {'frame': None, 'err': None}
-                    slot_ready = threading.Event()
-
-                    def capture_loop():
-                        buf_a = None
-                        buf_b = None
-                        use_a = True
-                        cap_interval = 1.0 / float(min(60, fps))
-                        next_cap = time.monotonic()
-                        while not closed.is_set() and state['gen'] == my_gen:
-                            try:
-                                reuse = buf_a if use_a else buf_b
-                                frame = c.fast_stream_bgra(state['target'], reuse=reuse)
-                                if frame.ndim == 3 and frame.shape[2] == 4:
-                                    if use_a:
-                                        buf_a = frame
-                                    else:
-                                        buf_b = frame
-                                    use_a = not use_a
-                                slot['frame'] = frame
-                                slot['err'] = None
-                                slot_ready.set()
-                            except Exception as exc:
-                                slot['err'] = str(exc)
-                                slot_ready.set()
-                                time.sleep(0.4)
-                                next_cap = time.monotonic()
-                                continue
-                            next_cap += cap_interval
-                            rem = next_cap - time.monotonic()
-                            if rem > 0.001:
-                                time.sleep(rem)
-                            elif rem < -0.1:
-                                next_cap = time.monotonic()
-
-                    def send_packets(encoder=enc):
-                        try:
-                            for pkt in encoder.iter_packets():
-                                if closed.is_set() or state['gen'] != my_gen:
-                                    break
-                                ws_send(pkt, opcode=0x2)
-                        except OSError:
-                            closed.set()
-
-                    t_cap = threading.Thread(target=capture_loop, daemon=True)
-                    t_out = threading.Thread(target=send_packets, daemon=True)
-                    t_cap.start()
-                    t_out.start()
-                    try:
-                        slot_ready.wait(timeout=2.0)
-                        interval = 1.0 / float(fps)
-                        next_tick = time.monotonic()
-                        last_err_sent = 0.0
-                        while not closed.is_set() and state['gen'] == my_gen:
-                            err = slot['err']
-                            frame = slot['frame']
-                            if err and frame is None:
-                                now_m = time.monotonic()
-                                if now_m - last_err_sent > 1.0:
-                                    last_err_sent = now_m
-                                    try:
-                                        ws_send(json.dumps({'type': 'error', 'error': err}), opcode=0x1)
-                                    except OSError:
-                                        closed.set()
-                                        break
-                                time.sleep(0.2)
-                                next_tick = time.monotonic()
-                                continue
-                            if frame is not None:
-                                if not enc.push_frame(frame):
-                                    break
-                            next_tick += interval
-                            rem = next_tick - time.monotonic()
-                            if rem > 0.001:
-                                time.sleep(rem)
-                            elif rem < -0.1:
-                                next_tick = time.monotonic()
+                        if run_video(c, state, closed, ws_send, _h264().H264Encoder,
+                                     lambda status: c.record_stream_status(status),
+                                     lambda: self.connection.shutdown(socket.SHUT_RDWR)):
+                            return
                     finally:
-                        enc.close()
-                        t_out.join(timeout=1.0)
-                        t_cap.join(timeout=1.0)
-            except OSError:
-                pass
-            finally:
-                _fc().set_stream_display_awake(-1)
-                closed.set()
-            return
+                        _fc().set_stream_display_awake(-1)
+            except (ImportError, RuntimeError) as exc:
+                ws_send(json.dumps({'type': 'error', 'error': str(exc), 'recovering': True}), opcode=1)
+        ws_send(json.dumps({'type': 'stream_info', 'codec': 'jpeg', 'backend': 'jpeg'}), opcode=1)
 
         # Fallback JPEG mode for browsers without WebCodecs
         try:

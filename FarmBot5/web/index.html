@@ -34,6 +34,7 @@
     </section>
 
     <div id="app" hidden>
+      <p id="viewOnlyBanner" class="panel" hidden>View-only device · screen viewing is available; controls and files are disabled.</p>
       <nav id="nav" aria-label="Primary">
         <button data-page="overview" class="active">Overview</button>
         <button data-page="desktop">Live Console</button>
@@ -85,6 +86,7 @@
           <div class="actions">
             <label class="inline-label">Quality
               <select id="previewQuality">
+                <option value="auto">Auto (adapts to connection)</option>
                 <option value="360" selected>360p 30 FPS (Quad Fast)</option>
                 <option value="720">720p HD</option>
                 <option value="1080">1080p Full HD</option>
@@ -215,6 +217,7 @@
           <div class="actions">
             <label class="inline-label">Quality
               <select id="desktopQuality">
+                <option value="auto">Auto (adapts to connection)</option>
                 <option value="1080u" selected>1080p Ultra (Crisp HD)</option>
                 <option value="1080">1080p Full HD</option>
                 <option value="720">720p Fast</option>
@@ -367,6 +370,24 @@
 
       <!-- DIAGNOSTICS & SETUP -->
       <section id="diagnostics" class="page" hidden>
+        <div class="panel stack">
+          <h2>Live screen health</h2>
+          <p id="hostIdentity" class="small-note">Checking active host…</p>
+          <div class="actions">
+            <button id="refreshStreamHealth" type="button">Refresh screen health</button>
+            <button id="retryStreams" type="button" class="secondary">Retry capture and reconnect viewers</button>
+            <a href="/api/diagnostics/export" download="farmbot-diagnostics.json">Download diagnostics (secrets removed)</a>
+          </div>
+          <div id="streamHealth" class="stack"></div>
+          <h2>Account to emulator assignments</h2>
+          <p class="small-note">Stop workers before changing assignments. Each account must have its own online LDPlayer device.</p>
+          <div id="deviceDiscovery" class="stack"></div>
+          <h2>Paired devices</h2>
+          <p class="small-note">Devices paired with this build have separate credentials. Revoking a device also reconnects active viewers. Older shared-key clients require pairing-key rotation.</p>
+          <div id="pairedDevices" class="stack"></div>
+          <button id="createViewInvite" class="secondary" type="button">Create one-use view-only pairing key (PC only)</button>
+          <p id="viewInvite" class="small-note"></p>
+        </div>
         <div class="heading">
           <div>
             <small>ENVIRONMENT &amp; SECURITY</small>
@@ -482,6 +503,7 @@
     </div>
   </div>
 
-  <script src="/app.js?v=602"></script>
+  <script src="/stream_client.js?v=605"></script>
+  <script src="/app.js?v=605"></script>
 </body>
 </html>

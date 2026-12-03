@@ -269,12 +269,24 @@ class Shell(QMainWindow):
             try:
                 with urllib.request.urlopen(self.url.toString() + 'api/health', timeout=1.0) as r:
                     if r.status == 200:
-                        attached = True
+                        health = json.loads(r.read())
+                        # Never silently attach a viewer to another engine/build.
+                        attached = health.get('service') == 'farmbot'
+                if attached:
+                    token = self._read_host_settings()['token']
+                    req = urllib.request.Request(self.url.toString() + 'api/identity',
+                                                 headers={'Authorization': 'Bearer ' + token})
+                    with urllib.request.urlopen(req, timeout=2.0) as r:
+                        identity = json.loads(r.read())
+                    if Path(identity.get('engine_root', '')).resolve() != self.root:
+                        raise RuntimeError('Existing host uses a different engine folder')
+                    if identity.get('build') != '6.0.0-alpha6':
+                        raise RuntimeError('Existing host must be restarted to load this build')
             except Exception:
                 attached = False
             if not attached:
                 raise RuntimeError(
-                    f'Port {self.port} is already in use by another program. Close it or pass --port <other>.'
+                    f'Port {self.port} has an older or different host. Stop the previous background host, then reopen FarmBot. Requested engine: {self.root}'
                 )
             self.attached_external_host = True
             self.host = None
@@ -720,7 +732,11 @@ def main():
     default_root = HERE.parent / 'astra'
     if not (default_root / 'farmbot_worker.py').exists() and (HERE.parent.parent / 'astra' / 'farmbot_worker.py').exists():
         default_root = HERE.parent.parent / 'astra'
-    root = Path(args.root or saved.get('root') or default_root)
+    # A portable build beside a repository belongs to that repository. The
+    # global installed-app preference must not redirect it into an older tree.
+    nearby = next((parent / 'astra' for parent in HERE.parents
+                   if (parent / 'astra' / 'farmbot_worker.py').is_file()), None)
+    root = Path(args.root or nearby or saved.get('root') or default_root)
     if not (root / 'farmbot_worker.py').exists():
         selected = QFileDialog.getExistingDirectory(None, 'Select existing cocbot/astra engine folder')
         if not selected:

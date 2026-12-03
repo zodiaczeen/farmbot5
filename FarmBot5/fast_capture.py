@@ -7,6 +7,7 @@ capture and accept touch/mouse coordinates at full physical 1920x1080 resolution
 import ctypes
 import ctypes.wintypes as wt
 import os
+import re
 import threading
 import time
 import cv2
@@ -24,7 +25,6 @@ def _init_gdi_signatures():
     global _GDI_SIGS_DONE
     if _GDI_SIGS_DONE or os.name != 'nt':
         return
-    _GDI_SIGS_DONE = True
     try:
         u32 = ctypes.windll.user32
         g32 = ctypes.windll.gdi32
@@ -48,8 +48,29 @@ def _init_gdi_signatures():
         g32.DeleteObject.restype = wt.BOOL
         g32.DeleteDC.argtypes = [wt.HDC]
         g32.DeleteDC.restype = wt.BOOL
-    except Exception:
-        pass
+        _GDI_SIGS_DONE = True
+    except Exception as exc:
+        raise RuntimeError('Cannot initialize Windows capture API: ' + str(exc)) from exc
+
+
+def capture_error(operation):
+    """Preserve the actual Windows failure; a BitBlt failure does not prove a lock."""
+    code = ctypes.windll.kernel32.GetLastError()
+    detail = ctypes.FormatError(code).strip() if code else 'no Windows error code'
+    return RuntimeError('{} failed (Win32 {}: {}). Check the host desktop session and permissions; restart the host from Windows if needed.'.format(operation, code, detail))
+
+
+def reset_capture():
+    """Discard failed DXGI probes after a display/session transition."""
+    with _DXGI_LOCK:
+        for cam in _DXGI_CAMS.values():
+            try:
+                cam.release()
+            except Exception:
+                pass
+        _DXGI_CAMS.clear()
+        _DXGI_LAST.clear()
+        _DXGI_FAILED.clear()
 
 
 def set_stream_display_awake(delta):
@@ -91,12 +112,26 @@ def _get_dxcam(mon_idx):
             return None
         try:
             import dxcam
-            # On NVIDIA Optimus laptops, Monitor 0 is often on device_idx=0 (Intel UHD)
-            # while Monitor 1 (HDMI/USB-C) is wired directly to device_idx=1 (RTX 3050).
-            if mon_idx == 0:
-                probes = ((0, 0), (1, 0))
-            else:
-                probes = ((0, mon_idx), (1, 0), (1, mon_idx), (2, 0))
+            # Match Windows display device name & DesktopCoordinates directly from DXGI output descriptors.
+            # (dxcam.output_info() omits DeviceName like \\.\DISPLAY5, so query __factory.outputs directly!)
+            monitors = list_monitors()
+            mon = monitors[mon_idx]
+            wanted_dev = (mon.get('device') or '').lower()
+            wanted_rect = (mon['x'], mon['y'], mon['x'] + mon['width'], mon['y'] + mon['height'])
+            probes = []
+            factory = getattr(dxcam, '__factory', None)
+            if factory is not None and hasattr(factory, 'outputs'):
+                for di, outs in enumerate(factory.outputs):
+                    for oi, out in enumerate(outs):
+                        try:
+                            desc = out.desc
+                            dname = str(desc.DeviceName).lower()
+                            r = desc.DesktopCoordinates
+                            rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                            if (wanted_dev and dname == wanted_dev) or rect == wanted_rect:
+                                probes.append((di, oi))
+                        except Exception:
+                            continue
             for dev_idx, out_idx in probes:
                 try:
                     cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
@@ -122,12 +157,16 @@ def capture_monitor_dxgi_bgra(mon_idx=0):
     if cam is None:
         return None
     try:
-        frame = cam.grab()
+        with _DXGI_LOCK:
+            frame = cam.grab()
         if frame is not None:
             _DXGI_LAST[int(mon_idx)] = frame
             return frame
         return _DXGI_LAST.get(int(mon_idx))
     except Exception:
+        with _DXGI_LOCK:
+            _DXGI_CAMS.pop(int(mon_idx), None)
+            _DXGI_LAST.pop(int(mon_idx), None)
         return None
 
 
@@ -250,7 +289,17 @@ def list_monitors():
 
     def _cb(hmon, hdc, lprect, lparam):
         r = lprect.contents
+        class MONITORINFOEX(ctypes.Structure):
+            _fields_ = [('cbSize', wt.DWORD), ('rcMonitor', wt.RECT),
+                        ('rcWork', wt.RECT), ('dwFlags', wt.DWORD), ('szDevice', wt.WCHAR * 32)]
+        info = MONITORINFOEX()
+        info.cbSize = ctypes.sizeof(info)
+        get_info = ctypes.windll.user32.GetMonitorInfoW
+        get_info.argtypes = [wt.HMONITOR, ctypes.c_void_p]
+        get_info.restype = wt.BOOL
+        get_info(hmon, ctypes.byref(info))
         raw.append({
+            'device': info.szDevice,
             'x': int(r.left),
             'y': int(r.top),
             'width': int(r.right - r.left),
@@ -303,16 +352,25 @@ def capture_monitor_bgra_into(monitor_index=0, reuse=None):
     gdi32 = ctypes.windll.gdi32
     hdc_screen = user32.GetDC(None)
     if not hdc_screen:
-        raise ValueError('Desktop capture unavailable (screen locked or headless session)')
+        raise capture_error('GetDC')
     hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+    if not hdc_mem:
+        err = capture_error('CreateCompatibleDC')
+        user32.ReleaseDC(None, hdc_screen)
+        raise err
     hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
+    if not hbmp:
+        err = capture_error('CreateCompatibleBitmap')
+        gdi32.DeleteDC(hdc_mem)
+        user32.ReleaseDC(None, hdc_screen)
+        raise err
     old = gdi32.SelectObject(hdc_mem, hbmp)
     try:
         ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT)
         if not ok:
             ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY)
         if not ok:
-            raise ValueError('PC screen is locked — unlock Windows on PC to view live screen (PC Files still work)')
+            raise capture_error('BitBlt')
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = w
@@ -321,9 +379,10 @@ def capture_monitor_bgra_into(monitor_index=0, reuse=None):
         bmi.bmiHeader.biBitCount = 32
         bmi.bmiHeader.biCompression = BI_RGB
         buf = reuse if (reuse is not None and reuse.shape == (h, w, 4)) else np.empty((h, w, 4), dtype=np.uint8)
+        gdi32.SelectObject(hdc_mem, old)
         rows = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(bmi), DIB_RGB_COLORS)
         if rows == 0:
-            raise ValueError('GetDIBits failed (desktop locked or unavailable)')
+            raise capture_error('GetDIBits')
         return buf, m
     finally:
         gdi32.SelectObject(hdc_mem, old)
@@ -453,54 +512,8 @@ def find_ldplayer_hwnd(window_title):
 
 
 def capture_hwnd_bgr(hwnd):
-    """Capture an LDPlayer window as BGR numpy array at 30 FPS via Win32 PrintWindow."""
-    if os.name != 'nt' or not hwnd:
-        return None
-    ensure_dpi_v2()
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-    if user32.IsIconic(hwnd):
-        return None
-    rect = wt.RECT()
-    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
-        return None
-    w = int(rect.right - rect.left)
-    h = int(rect.bottom - rect.top)
-    if w < 160 or h < 90:
-        return None
-
-    hdc_win = user32.GetDC(hwnd)
-    if not hdc_win:
-        return None
-    hdc_mem = gdi32.CreateCompatibleDC(hdc_win)
-    hbmp = gdi32.CreateCompatibleBitmap(hdc_win, w, h)
-    old = gdi32.SelectObject(hdc_mem, hbmp)
-    try:
-        ok = user32.PrintWindow(hwnd, hdc_mem, PW_RENDERFULLCONTENT)
-        if not ok:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_win, 0, 0, SRCCOPY)
-        if not ok:
-            return None
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-        buf = np.empty((h, w, 4), dtype=np.uint8)
-        rows = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(bmi), DIB_RGB_COLORS)
-        if rows == 0:
-            return None
-        bgr = buf[:, :, :3]
-        if int(bgr[::16, ::16].max()) < 6:
-            return None
-        return bgr.copy()
-    finally:
-        gdi32.SelectObject(hdc_mem, old)
-        gdi32.DeleteObject(hbmp)
-        gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(hwnd, hdc_win)
+    raw = capture_hwnd_bgra_into(hwnd)
+    return None if raw is None else raw[:, :, :3].copy()
 
 
 def capture_hwnd_jpeg(hwnd, quality='1080', jpeg_q=76):
@@ -604,6 +617,14 @@ def mouse_up_monitor(monitor_index, x_norm, y_norm, button='left'):
         user32.SetCursorPos(px, py)
         user32.mouse_event(up, 0, 0, 0, 0)
     return px, py
+
+
+def release_mouse(button='left'):
+    """Release without moving the pointer, including after monitor removal."""
+    if os.name == 'nt':
+        with _WIN32_LOCK:
+            ctypes.windll.user32.mouse_event(
+                MOUSEEVENTF_RIGHTUP if button == 'right' else MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
 
 
 def mouse_scroll_monitor(monitor_index, amount, x_norm=None, y_norm=None):

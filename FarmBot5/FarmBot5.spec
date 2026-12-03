@@ -16,6 +16,8 @@ a = Analysis(
     datas=[
         ('host.py', '.'),
         ('host_service.py', '.'),
+        ('stream_runtime.py', '.'),
+        ('access_sessions.py', '.'),
         ('cloudflare_tunnel.py', '.'),
         ('mini_qr.py', '.'),
         ('fast_capture.py', '.'),

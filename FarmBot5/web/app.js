@@ -42,6 +42,7 @@ let desktopPseudoFs = false;
 let liveScreens = [];
 let activeScreenId = 'monitor:0';
 let mainWs = null;
+let mainCanvasStream = null;
 let mainWsReconnectTimer = null;
 let mainFpsFrames = 0;
 let mainFpsStamp = performance.now();
@@ -681,9 +682,18 @@ function createH264Player(canvas, onFramePainted, onCodecFallback) {
   let decoder = null;
   let seenKey = false;
   let needKeyAfterDrop = false;
+  let stopped = false;
+  let failed = false;
+  let codec = '';
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true }) || canvas.getContext('2d');
 
-  function initDecoder() {
+  function fail(err) {
+    if (failed || stopped) return;
+    failed = true;
+    if (onCodecFallback) onCodecFallback(err);
+  }
+
+  function initDecoder(codecString) {
     if (decoder && decoder.state !== 'closed') {
       try { decoder.close(); } catch (_) {}
     }
@@ -692,6 +702,7 @@ function createH264Player(canvas, onFramePainted, onCodecFallback) {
     decoder = new VideoDecoder({
       output: (frame) => {
         try {
+          if (stopped || failed) return;
           if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
             canvas.width = frame.displayWidth;
             canvas.height = frame.displayHeight;
@@ -704,28 +715,40 @@ function createH264Player(canvas, onFramePainted, onCodecFallback) {
       },
       error: (err) => {
         seenKey = false;
-        if (onCodecFallback) onCodecFallback(err);
+        fail(err);
       },
     });
     decoder.configure({
-      codec: 'avc1.42c02a',
+      codec: codecString,
       hardwareAcceleration: 'prefer-hardware',
       optimizeForLatency: true,
     });
   }
 
-  initDecoder();
-
   return {
     push(arrayBuffer) {
+      if (stopped || failed) return;
       const u8 = new Uint8Array(arrayBuffer);
       if (u8.length < 6) return;
       const isKey = u8[0] === 1;
+      if (isKey) {
+        // Read profile/constraints/level from the actual Annex-B SPS.
+        for (let i = 5; i + 6 < u8.length; i++) {
+          if (u8[i] === 0 && u8[i + 1] === 0 && u8[i + 2] === 1 && (u8[i + 3] & 31) === 7) {
+            const next = 'avc1.' + [...u8.slice(i + 4, i + 7)].map(v => v.toString(16).padStart(2, '0')).join('');
+            if (next !== codec || !decoder || decoder.state === 'closed') {
+              try { initDecoder(next); codec = next; } catch (err) { fail(err); return; }
+            }
+            break;
+          }
+        }
+      }
+      if (!decoder) { if (isKey) fail(new Error('Missing H.264 configuration')); return; }
       if (!seenKey) {
         if (!isKey) return;
         seenKey = true;
       }
-      if (!decoder || decoder.state === 'closed') initDecoder();
+      if (decoder.state === 'closed') { fail(new Error('Decoder closed')); return; }
       if (decoder.decodeQueueSize > 6) {
         if (!isKey) {
           needKeyAfterDrop = true;
@@ -747,14 +770,18 @@ function createH264Player(canvas, onFramePainted, onCodecFallback) {
         }));
       } catch (err) {
         seenKey = false;
-        if (onCodecFallback) onCodecFallback(err);
+        fail(err);
       }
     },
     reset() {
+      if (decoder && decoder.state !== 'closed') decoder.close();
+      decoder = null;
+      codec = '';
       seenKey = false;
       needKeyAfterDrop = false;
     },
     close() {
+      stopped = true;
       if (decoder && decoder.state !== 'closed') {
         try { decoder.close(); } catch (_) {}
       }
@@ -796,6 +823,7 @@ async function paintBlobToCanvas(canvas, blob) {
 
 function stopAllPreviewStreams() {
   for (const entry of quadSockets.values()) {
+    if (entry.stop) entry.stop();
     if (entry.rtc) try { entry.rtc.close(); } catch (_) {}
     if (entry.ws) try { entry.ws.close(); } catch (_) {}
     if (entry.player) try { entry.player.close(); } catch (_) {}
@@ -867,65 +895,18 @@ async function renderPreviewsTab(forceRestart = false) {
     }
 
     if (!quadSockets.has(sc.id)) {
-      const quadFps = quality === '1080' ? 20 : (quality === '720' ? 18 : 15);
-      const startWsStream = () => {
-        if (!previewStreaming || page !== 'previews') return;
-        video.hidden = true;
-        canvas.hidden = false;
-        pill.textContent = 'Connecting...';
-        let frames = 0;
-        let stamp = performance.now();
-        const onPaint = (w, h) => {
-          frames += 1;
-          const now = performance.now();
-          if (now - stamp >= 1000) {
-            const fps = Math.round((frames * 1000) / (now - stamp));
-            pill.textContent = `LIVE · ${fps} FPS`;
-            pill.className = 'state-pill running';
-            ageEl.textContent = `GPU H.264 ${w}×${h} · tap for 1080p`;
-            frames = 0;
-            stamp = now;
-          }
-        };
-        const player = SUPPORTS_WEBCODECS ? createH264Player(canvas, onPaint, null) : null;
-        const ws = new WebSocket(wsUrlFor(sc.id, quality, quadFps));
-        ws.binaryType = 'arraybuffer';
-        quadSockets.set(sc.id, { ws, player, rtc: null });
-        ws.onmessage = async (ev) => {
-          if (ev.data instanceof ArrayBuffer) {
-            const u8 = new Uint8Array(ev.data);
-            if (u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8) {
-              try {
-                await paintBlobToCanvas(canvas, new Blob([ev.data], { type: 'image/jpeg' }));
-                onPaint(canvas.width, canvas.height);
-              } catch (_) {}
-              if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ack' }));
-            } else if (player) {
-              player.push(ev.data);
-            }
-          } else {
-            try {
-              const j = JSON.parse(ev.data);
-              if (j.error) {
-                pill.textContent = 'unavailable';
-                pill.className = 'state-pill error';
-                ageEl.textContent = j.error;
-              }
-            } catch (_) {}
-          }
-        };
-        ws.onclose = () => {
-          const cur = quadSockets.get(sc.id);
-          if (cur && cur.ws === ws) {
-            if (cur.player) cur.player.close();
-            quadSockets.delete(sc.id);
-          }
-        };
-      };
-
-      // Use instant Intel QSV GPU H.264 over existing HTTPS wss:// for Quad View:
-      // connects in <0.3s even over Tailscale DERP relay, zero 4x Python cold-start, zero PC/phone hang!
-      startWsStream();
+      video.hidden = true;
+      canvas.hidden = false;
+      const transport = createCanvasStream({
+        target: sc.id, quality, fps: 15, canvas,
+        onPaint: () => {},
+        onState: (label, error) => {
+          pill.textContent = error ? 'Needs attention' : (label.startsWith('LIVE') ? 'LIVE' : 'Connecting');
+          pill.className = 'state-pill' + (error ? ' error' : ' running');
+          ageEl.textContent = label;
+        },
+      });
+      quadSockets.set(sc.id, { stop: () => transport.close() });
     }
   }
 }
@@ -1837,8 +1818,53 @@ $('openCapturesFolder').addEventListener('click', () => {
   post('/api/open-folder', { kind: 'captures', serial: targetSerial }, 'Opened captures folder on PC');
 });
 
+async function loadStreamDiagnostics() {
+  const [identity, health, paired] = await Promise.all([
+    api('/api/identity'), api('/api/screen-diagnostics'), api('/api/devices')
+  ]);
+  $('hostIdentity').textContent = `Build ${identity.build} · PID ${identity.pid} · Engine: ${identity.engine_root} · Host: ${identity.host_path}`;
+  $('streamHealth').innerHTML = health.screens.map(screen => {
+    const st = screen.stream || {};
+    const age = st.frame_age == null ? 'No captured frame yet' : `Last capture ${st.frame_age.toFixed(1)}s ago`;
+    return `<div class="panel"><strong>${esc(screen.label)}</strong><p>${esc(age)} · ${esc(st.codec || 'No active stream')} · ${esc(st.backend || '')}</p>
+      <p>${esc(screen.adb_state ? 'ADB: ' + screen.adb_state : '')} ${esc(st.error || '')}</p><small>${esc(screen.recovery)}</small></div>`;
+  }).join('');
+  const discovery = health.discovery;
+  const online = discovery.devices.filter(d => d.state === 'device' && /^emulator-\d+$/.test(d.serial));
+  $('deviceDiscovery').innerHTML = discovery.accounts.map(account => `<div class="toolbar">
+    <span>${esc(account.name)} (${esc(account.serial)}) → ${esc(account.device)}</span>
+    <select data-map-account="${esc(account.serial)}">${online.map(d => `<option value="${esc(d.serial)}" ${d.serial === account.device ? 'selected' : ''}>${esc(d.serial)}</option>`).join('')}</select>
+    <button type="button" data-save-device="${esc(account.serial)}" ${online.length ? '' : 'disabled'}>Assign device</button></div>`).join('') +
+    `<p>${esc(discovery.error || (online.length ? online.length + ' online emulator(s)' : 'No online emulators. Start LDPlayer and enable ADB.'))}</p>`;
+  $('pairedDevices').innerHTML = paired.devices.map(device => `<div class="toolbar"><span>${esc(device.name)} · ${esc(device.role)} · last seen ${esc(new Date(device.last_seen * 1000).toLocaleString())}</span>
+    <button class="danger-outline" type="button" data-revoke-device="${esc(device.id)}">Revoke</button></div>`).join('') || '<p>No individually paired devices yet.</p>';
+}
+$('refreshStreamHealth').addEventListener('click', () => loadStreamDiagnostics().catch(e => msg(e.message)));
+$('retryStreams').addEventListener('click', async () => {
+  await post('/api/stream/retry', {}, 'Capture reset; viewers will reconnect');
+  loadStreamDiagnostics().catch(e => msg(e.message));
+});
+$('createViewInvite').addEventListener('click', async () => {
+  const result = await post('/api/devices/invite', {}, 'One-use key created; expires in ten minutes');
+  if (result) $('viewInvite').textContent = 'Enter this key on the viewing device: ' + result.token;
+});
+$('deviceDiscovery').addEventListener('click', async ev => {
+  const button = ev.target.closest('[data-save-device]');
+  if (!button) return;
+  const select = button.parentElement.querySelector('select');
+  await post('/api/discovery/map', { account: button.dataset.saveDevice, device: select.value }, 'Device assignment saved');
+  loadStreamDiagnostics().catch(e => msg(e.message));
+});
+$('pairedDevices').addEventListener('click', async ev => {
+  const button = ev.target.closest('[data-revoke-device]');
+  if (!button) return;
+  await post('/api/devices/revoke', { id: button.dataset.revokeDevice }, 'Device revoked');
+  loadStreamDiagnostics().catch(e => msg(e.message));
+});
+
 // Diagnostics Tab
 async function loadDiagnostics(forceProbe = false) {
+  loadStreamDiagnostics().catch(e => { $('streamHealth').textContent = e.message; });
   try {
     const d = await api('/api/diagnostics' + (forceProbe ? '?refresh=1' : ''));
     $('pythonPath').value = d.python.path || '';
@@ -2213,6 +2239,7 @@ function renderScreenSwitchers() {
 }
 
 function sendWsInput(payload) {
+  if (data?.access_role === 'view') return true;
   if (mainWs && mainWs.readyState === WebSocket.OPEN) {
     mainWs.send(JSON.stringify(payload));
     return true;
@@ -2237,6 +2264,7 @@ let mainForceWs = false;
 let mainForceJpeg = false;
 
 function stopDesktopStream() {
+  if (mainCanvasStream) { mainCanvasStream.close(); mainCanvasStream = null; }
   clearTimeout(mainWsReconnectTimer);
   if (mainRtc) {
     mainRtc.close();
@@ -2256,80 +2284,22 @@ function stopDesktopStream() {
 
 function startDesktopWsStream() {
   if (!desktopViewing || page !== 'desktop') return;
-  const quality = $('desktopQuality').value || '1080';
-  const fps = Number($('desktopMode').value || '60');
-  const codec = (SUPPORTS_WEBCODECS && !mainForceJpeg) ? 'h264' : 'jpeg';
   const canvas = $('desktopCanvas');
   const video = $('desktopVideo');
   if (video) video.hidden = true;
-  $('desktopPlaceholder').hidden = true;
   canvas.hidden = false;
-  $('liveFpsBadge').textContent = `Connecting (${codec.toUpperCase()})...`;
-  $('liveFpsBadge').className = 'tag';
-  mainFpsFrames = 0;
-  mainFpsStamp = performance.now();
-
-  const onPainted = (w, h) => {
-    mainFpsFrames += 1;
-    const now = performance.now();
-    if (now - mainFpsStamp >= 1000) {
-      const realFps = Math.round((mainFpsFrames * 1000) / (now - mainFpsStamp));
-      $('liveFpsBadge').textContent = `LIVE ${codec.toUpperCase()} · ${realFps} FPS · ${w}×${h}`;
-      $('liveFpsBadge').className = 'tag ok';
-      mainFpsFrames = 0;
-      mainFpsStamp = now;
-    }
-  };
-
-  if (codec === 'h264') {
-    mainPlayer = createH264Player(canvas, onPainted, () => {
-      mainForceJpeg = true;
-      startDesktopView();
-    });
-  }
-
-  const ws = new WebSocket(wsUrlFor(activeScreenId, quality, fps, codec));
-  ws.binaryType = 'arraybuffer';
-  mainWs = ws;
-
-  ws.onopen = () => {
-    $('desktopHint').textContent = `Connected (${codec.toUpperCase()}) to ${activeScreenId} · Touch: tap=click, drag=move/swipe, hold=right-click`;
-  };
-
-  ws.onmessage = async (ev) => {
-    if (mainWs !== ws) return;
-    if (ev.data instanceof ArrayBuffer) {
-      const u8 = new Uint8Array(ev.data);
-      if (u8.length >= 2 && u8[0] === 0xff && u8[1] === 0xd8) {
-        try {
-          await paintBlobToCanvas(canvas, new Blob([ev.data], { type: 'image/jpeg' }));
-          onPainted(canvas.width, canvas.height);
-        } catch (_) {}
-        if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ack' }));
-      } else if (mainPlayer) {
-        mainPlayer.push(ev.data);
-      }
-    } else {
-      try {
-        const j = JSON.parse(ev.data);
-        if (j.error) {
-          $('desktopHint').textContent = j.error;
-          msg(j.error);
-        }
-      } catch (_) {}
-    }
-  };
-
-  ws.onclose = () => {
-    if (mainWs === ws) {
-      mainWs = null;
-      if (desktopViewing && page === 'desktop') {
-        $('liveFpsBadge').textContent = 'Reconnecting...';
-        $('liveFpsBadge').className = 'tag err';
-        mainWsReconnectTimer = setTimeout(startDesktopView, 1500);
-      }
-    }
-  };
+  $('desktopPlaceholder').hidden = true;
+  mainCanvasStream = createCanvasStream({
+    target: activeScreenId, quality: $('desktopQuality').value || 'auto',
+    fps: Number($('desktopMode').value || '30'), canvas,
+    onSocket: (ws) => { mainWs = ws; },
+    onPaint: () => {},
+    onState: (label, error) => {
+      $('liveFpsBadge').textContent = label;
+      $('liveFpsBadge').className = 'tag' + (error ? ' err' : ' ok');
+      $('desktopHint').textContent = label;
+    },
+  });
 }
 
 function startDesktopView() {
@@ -2340,7 +2310,7 @@ function startDesktopView() {
   const video = $('desktopVideo');
   const canvas = $('desktopCanvas');
 
-  if (SUPPORTS_WEBRTC && !mainForceWs && video && Date.now() >= webrtcSkipUntil) {
+  if (quality !== 'auto' && SUPPORTS_WEBRTC && !mainForceWs && video && Date.now() >= webrtcSkipUntil) {
     $('desktopPlaceholder').hidden = true;
     canvas.hidden = true;
     video.hidden = true;
@@ -3206,6 +3176,9 @@ async function refresh() {
       $('humanHoldText').textContent = `Human touch active — holding worker(s) (${maxRem}s left before auto-resume)`;
     }
     $('sleepBadge').hidden = !data.sleep_guard_active;
+    document.body.classList.toggle('view-only', data.access_role === 'view');
+    $('viewOnlyBanner').hidden = data.access_role !== 'view';
+    if (data.access_role === 'view') desktopManual = false;
     $('footerText').textContent = `FarmBot ${data.version} · Verified ledger accounting`;
 
     const labels = data.accounts.map((a) => `${a.name} · ${a.serial}`);

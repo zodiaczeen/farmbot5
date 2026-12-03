@@ -130,7 +130,7 @@ def _is_keyframe_au(au_bytes, codec='h264'):
 class H264Encoder:
     """Persistent zero-latency H.264 High / HEVC Main GPU Annex-B encoder."""
 
-    def __init__(self, width, height, fps=60, bitrate_kbps=8500, codec='h264'):
+    def __init__(self, width, height, fps=60, bitrate_kbps=8500, codec='h264', force_software=False):
         self.ffmpeg = find_ffmpeg()
         if not self.ffmpeg:
             raise RuntimeError('ffmpeg not available for video streaming')
@@ -140,11 +140,11 @@ class H264Encoder:
         self.bitrate = max(350, min(25000, int(bitrate_kbps)))
         self.maxrate = int(self.bitrate * 1.45)
         self.bufsize = max(500, int(self.bitrate * 0.75))
-        self.gop = max(self.fps, min(180, self.fps * 3))
+        self.gop = max(self.fps, min(120, self.fps * 2))
         self.closed = False
         self.start_ts = time.monotonic()
 
-        self.backend, self.active_codec = select_backend(self.ffmpeg, codec)
+        self.backend, self.active_codec = ('libx264', 'h264') if force_software else select_backend(self.ffmpeg, codec)
         self.aud_marker = AUD_HEVC if self.active_codec == 'hevc' else AUD_H264
 
         base = [
@@ -260,11 +260,13 @@ class H264Encoder:
                 'pipe:1',
             ]
 
+        import tempfile
+        self.error_log = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=self.error_log,
             bufsize=0,
             creationflags=CREATE_NO_WINDOW,
         )
@@ -330,16 +332,16 @@ class H264Encoder:
     def close(self):
         self.closed = True
         try:
-            if self.proc.stdin:
-                self.proc.stdin.close()
-        except Exception:
-            pass
-        try:
             self.proc.terminate()
             self.proc.wait(timeout=1.5)
         except Exception:
             try:
                 self.proc.kill()
+            except Exception:
+                pass
+        for pipe in (self.proc.stdin, self.proc.stdout, self.error_log):
+            try:
+                pipe.close()
             except Exception:
                 pass
 
@@ -355,7 +357,7 @@ class GdiGrabH264Encoder:
         self.bitrate = max(350, min(25000, int(bitrate_kbps)))
         self.maxrate = int(self.bitrate * 1.45)
         self.bufsize = max(500, int(self.bitrate * 0.75))
-        self.gop = max(self.fps, min(180, self.fps * 3))
+        self.gop = max(self.fps, min(120, self.fps * 2))
         self.active_codec = 'h264'
         self.backend = 'libx264'
         self.aud_marker = AUD_H264

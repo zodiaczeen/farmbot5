@@ -38,7 +38,7 @@ class KernelTouchDriver:
         self.adb = adb_path
         self.serial = serial
         self.event_dev = event_dev
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
         self.proc = None
         self.is_down = False
         self.tracking_id = 1
@@ -138,6 +138,10 @@ class KernelTouchDriver:
 
     def close(self):
         with self.lock:
+            try:
+                self.up()
+            except OSError:
+                pass
             if self.proc is not None:
                 try:
                     self.proc.kill()

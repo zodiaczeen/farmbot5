@@ -1265,3 +1265,13 @@ footer {
     font-size: 13px;
   }
 }
+
+/* View-only capability is also enforced by every backend route and WS input. */
+.view-only [data-act], .view-only [data-save-name], .view-only .name-row input,
+.view-only [data-page="pcfiles"], .view-only [data-page="accounts"],
+.view-only [data-page="strategy"], .view-only [data-page="logs"],
+.view-only [data-page="diagnostics"], .view-only #overviewReset,
+.view-only #ldplayerPanel, .view-only #inputToggle, .view-only #fsInputToggle,
+.view-only [data-hot], .view-only #desktopText { display: none !important; }
+#streamHealth { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+#hostIdentity, #viewInvite, #streamHealth p { overflow-wrap: anywhere; }
