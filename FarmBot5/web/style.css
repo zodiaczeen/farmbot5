@@ -1266,12 +1266,28 @@ footer {
   }
 }
 
-/* View-only capability is also enforced by every backend route and WS input. */
+/* View-only and granular restricted guest capabilities (also enforced strictly on backend). */
 .view-only [data-act], .view-only [data-save-name], .view-only .name-row input,
 .view-only [data-page="pcfiles"], .view-only [data-page="accounts"],
 .view-only [data-page="strategy"], .view-only [data-page="logs"],
 .view-only [data-page="diagnostics"], .view-only #overviewReset,
 .view-only #ldplayerPanel, .view-only #inputToggle, .view-only #fsInputToggle,
-.view-only [data-hot], .view-only #desktopText { display: none !important; }
+.view-only [data-hot], .view-only #desktopText,
+.guest-restricted [data-page="accounts"], .guest-restricted [data-page="strategy"],
+.guest-restricted [data-page="logs"], .guest-restricted [data-page="diagnostics"],
+.guest-restricted #overviewReset,
+.guest-no-files [data-page="pcfiles"],
+.guest-no-bot [data-page="overview"], .guest-no-bot [data-page="analytics"],
+.guest-no-bot [data-act], .guest-no-bot [data-save-name], .guest-no-bot #ldplayerPanel,
+.guest-no-pc [data-hot], .guest-no-pc #desktopText, .guest-no-pc #sendText { display: none !important; }
 #streamHealth { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
 #hostIdentity, #viewInvite, #streamHealth p { overflow-wrap: anywhere; }
+/* Windows Explorer style side-by-side live preview pane */
+.pcfiles-split { display: grid; grid-template-columns: minmax(280px, 1fr) minmax(300px, 1.15fr); gap: 14px; align-items: start; }
+.pcfiles-split:has(.pcfiles-preview[hidden]) { grid-template-columns: 1fr; }
+.pcfiles-list { max-height: 78vh; overflow-y: auto; }
+.pcfiles-preview { position: sticky; top: 12px; max-height: 82vh; overflow-y: auto; }
+@media (max-width: 780px) {
+  .pcfiles-split { grid-template-columns: 1fr; }
+  .pcfiles-preview { position: fixed; inset: 54px 10px 10px 10px; z-index: 90; max-height: none; box-shadow: 0 12px 48px rgba(0,0,0,0.85); }
+}

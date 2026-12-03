@@ -36,6 +36,29 @@ class StreamingControllerTests(unittest.TestCase):
             self.assertEqual(dispatch(self.ctrl, 'POST', path, {}, headers=view)[0], 403, path)
         self.assertEqual(dispatch(self.ctrl, 'POST', '/api/pair', {'token': invite['token']})[0], 403)
 
+    def test_restricted_guest_granular_permissions_and_live_toggle(self):
+        # Main Admin creates a guest invite with PC Control ON, but CoC Bot & PC Files OFF
+        inv = self.ctrl.access.create_invite(
+            label='GF Phone',
+            perms={'pc_control': True, 'bot_control': False, 'files': False},
+            session_hours=24,
+        )
+        guest = self.pair(inv['token'])
+        # Guest cannot browse PC files, cannot control CoC bot, cannot manage devices
+        self.assertEqual(dispatch(self.ctrl, 'GET', '/api/pc/drives', headers=guest)[0], 403)
+        self.assertEqual(dispatch(self.ctrl, 'POST', '/api/action', {'serial': self.s0, 'action': 'start'}, headers=guest)[0], 403)
+        self.assertEqual(dispatch(self.ctrl, 'POST', '/api/devices/invite', {}, headers=guest)[0], 403)
+        # Main Admin toggles PC Files ON live for that guest device!
+        dev_id = [d['id'] for d in self.ctrl.access.list_devices() if d['name'] == 'GF Phone'][0]
+        st, _, _ = dispatch(self.ctrl, 'POST', '/api/devices/permissions',
+                            {'id': dev_id, 'perms': {'pc_control': True, 'bot_control': False, 'files': True}},
+                            headers=self.auth)
+        self.assertEqual(st, 200)
+        # Now guest can access PC drives, still blocked from CoC bot & admin routes!
+        self.assertEqual(dispatch(self.ctrl, 'GET', '/api/pc/drives', headers=guest)[0], 200)
+        self.assertEqual(dispatch(self.ctrl, 'POST', '/api/action', {'serial': self.s0, 'action': 'start'}, headers=guest)[0], 403)
+        self.assertEqual(dispatch(self.ctrl, 'GET', '/api/diagnostics', headers=guest)[0], 403)
+
     def test_individual_revocation_preserves_other_credentials(self):
         first = self.pair(self.ctrl.token)
         second = self.pair(self.ctrl.token)

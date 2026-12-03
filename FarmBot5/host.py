@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 606
-APK_VERSION_NAME = '6.0.0-alpha7'
+APK_VERSION_CODE = 607
+APK_VERSION_NAME = '6.0.0-alpha8'
 _WOL_CACHE = None
 
 
@@ -1973,8 +1973,10 @@ class Controller:
             if kind == 'pup':
                 self.release_stream_input(connection)
                 return
-            if kind in ('pdown', 'pmove'):
+            if kind in ('pdown', 'pmove') or (kind == 'pen' and msg.get('action') in ('down', 'move')):
                 self.input_owners[key] = (connection, target, msg.get('button', 'left'), time.monotonic())
+            elif kind == 'pen' and msg.get('action') in ('up', 'cancel'):
+                self.input_owners.pop(key, None)
             try:
                 return self.dispatch_stream_input(target, msg)
             except Exception:
@@ -2495,6 +2497,31 @@ class Controller:
             return {'ok': True}
         if target.startswith('monitor:'):
             mon_idx = int(target.split(':', 1)[1])
+            if kind == 'pen':
+                if not self.remote:
+                    raise ValueError('Desktop control disabled on PC')
+                action = str(msg.get('action', 'hover'))
+                if action not in ('hover', 'hover_exit', 'down', 'move', 'up', 'cancel'):
+                    return {'ok': True}
+                if action in ('down', 'move'):
+                    for s in self.serials:
+                        if self.running(s):
+                            self.touch_human_hold(s, seconds=12.0)
+                _fc().inject_pen_monitor(
+                    mon_idx,
+                    float(msg.get('x', 0.5)),
+                    float(msg.get('y', 0.5)),
+                    action,
+                    pressure=float(msg.get('pressure', 0.5)),
+                    tilt_x=float(msg.get('tiltX', 0)),
+                    tilt_y=float(msg.get('tiltY', 0)),
+                    barrel=bool(msg.get('barrel', False)),
+                    eraser=bool(msg.get('eraser', False)),
+                )
+                return {'ok': True}
+            if kind == 'mod':
+                self.desktop_input({'kind': 'mod', 'key': str(msg.get('key', '')), 'down': bool(msg.get('down', False)), 'monitor': mon_idx})
+                return {'ok': True}
             if kind in ('pdown', 'pmove', 'pup'):
                 if not self.remote:
                     raise ValueError('Desktop control disabled on PC')
@@ -2620,7 +2647,9 @@ class Controller:
                 keys = body.get('keys')
                 allowed_hotkeys = (
                     ['ctrl', 's'], ['ctrl', 'c'], ['ctrl', 'v'], ['ctrl', 'a'], ['ctrl', 'z'],
-                    ['ctrl', 'shift', 'p'], ['ctrl', '`'], ['alt', 'tab'], ['alt', 'f4'],
+                    ['ctrl', 'shift', 'z'], ['ctrl', 'alt', 'z'], ['ctrl', 'shift', 'p'],
+                    ['ctrl', '`'], ['ctrl', '='], ['ctrl', '-'], ['ctrl', '0'],
+                    ['alt', 'tab'], ['alt', 'f4'],
                 )
                 if keys not in allowed_hotkeys:
                     raise ValueError('Unsupported shortcut')
@@ -2634,10 +2663,22 @@ class Controller:
             elif kind == 'key':
                 import pyautogui as pg
                 key = body.get('key')
-                allowed = {'enter', 'esc', 'backspace', 'tab', 'up', 'down', 'left', 'right', 'space', 'win', 'f5', 'delete'}
+                allowed = {
+                    'enter', 'esc', 'backspace', 'tab', 'up', 'down', 'left', 'right',
+                    'space', 'win', 'f5', 'delete', '[', ']', 'b', 'e', 'h', 'v', 'l', 'x', 'd',
+                }
                 if key not in allowed:
                     raise ValueError('Unknown key')
                 pg.press(key)
+            elif kind == 'mod':
+                import pyautogui as pg
+                mod = str(body.get('key', '')).lower()
+                if mod not in ('alt', 'shift', 'ctrl', 'space'):
+                    raise ValueError('Unsupported modifier')
+                if body.get('down'):
+                    pg.keyDown(mod)
+                else:
+                    pg.keyUp(mod)
             else:
                 raise ValueError('Unknown input')
 
@@ -3042,6 +3083,136 @@ else {
             mime, kind = 'application/octet-stream', 'other'
         return {'mode': 'file', 'path': p, 'mime': mime, 'kind': kind, 'name': p.name}
 
+    def pc_overview(self):
+        """Return live PC specs: hostname, battery, CPU %, RAM, monitors, and currently open windows."""
+        info = {
+            'hostname': socket.gethostname(),
+            'cpu_percent': None,
+            'ram_used_gb': None,
+            'ram_total_gb': None,
+            'ram_percent': None,
+            'battery_percent': None,
+            'battery_plugged': None,
+            'battery_charging': None,
+            'monitors': _fc().list_monitors(),
+            'open_windows': [],
+            'uptime_seconds': int(time.time() - self.host_started_at),
+            'remote_desktop': self.remote,
+        }
+        if os.name == 'nt':
+            import ctypes
+            import ctypes.wintypes as wt
+            k32 = ctypes.windll.kernel32
+            u32 = ctypes.windll.user32
+            # 1. Battery & AC Power
+            try:
+                class _SPS(ctypes.Structure):
+                    _fields_ = [
+                        ('ACLineStatus', ctypes.c_byte),
+                        ('BatteryFlag', ctypes.c_byte),
+                        ('BatteryLifePercent', ctypes.c_byte),
+                        ('SystemStatusFlag', ctypes.c_byte),
+                        ('BatteryLifeTime', wt.DWORD),
+                        ('BatteryFullLifeTime', wt.DWORD),
+                    ]
+                sps = _SPS()
+                if k32.GetSystemPowerStatus(ctypes.byref(sps)):
+                    pct = int(sps.BatteryLifePercent & 0xFF)
+                    if pct <= 100:
+                        info['battery_percent'] = pct
+                    ac = int(sps.ACLineStatus & 0xFF)
+                    if ac in (0, 1):
+                        info['battery_plugged'] = (ac == 1)
+                    info['battery_charging'] = bool((sps.BatteryFlag & 8) != 0)
+            except Exception:
+                pass
+            # 2. RAM Usage
+            try:
+                class _MSE(ctypes.Structure):
+                    _fields_ = [
+                        ('dwLength', wt.DWORD),
+                        ('dwMemoryLoad', wt.DWORD),
+                        ('ullTotalPhys', ctypes.c_uint64),
+                        ('ullAvailPhys', ctypes.c_uint64),
+                        ('ullTotalPageFile', ctypes.c_uint64),
+                        ('ullAvailPageFile', ctypes.c_uint64),
+                        ('ullTotalVirtual', ctypes.c_uint64),
+                        ('ullAvailVirtual', ctypes.c_uint64),
+                        ('ullAvailExtendedVirtual', ctypes.c_uint64),
+                    ]
+                mse = _MSE()
+                mse.dwLength = ctypes.sizeof(_MSE)
+                if k32.GlobalMemoryStatusEx(ctypes.byref(mse)):
+                    tot = mse.ullTotalPhys / (1024.0 ** 3)
+                    used = (mse.ullTotalPhys - mse.ullAvailPhys) / (1024.0 ** 3)
+                    info['ram_total_gb'] = round(tot, 1)
+                    info['ram_used_gb'] = round(used, 1)
+                    info['ram_percent'] = int(mse.dwMemoryLoad)
+            except Exception:
+                pass
+            # 3. CPU % (non-blocking delta between polls via GetSystemTimes)
+            try:
+                class _FT(ctypes.Structure):
+                    _fields_ = [('dwLowDateTime', wt.DWORD), ('dwHighDateTime', wt.DWORD)]
+                idle, kern, usr = _FT(), _FT(), _FT()
+                if k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(usr)):
+                    def _ft(f): return (f.dwHighDateTime << 32) | f.dwLowDateTime
+                    cur = (_ft(idle), _ft(kern) + _ft(usr))
+                    prev = getattr(self, '_last_cpu_times', None)
+                    self._last_cpu_times = cur
+                    if prev:
+                        di = cur[0] - prev[0]
+                        dt = cur[1] - prev[1]
+                        if dt > 0:
+                            info['cpu_percent'] = max(0, min(100, int(round(100.0 * (1.0 - (di / float(dt)))))))
+                    else:
+                        time.sleep(0.08)
+                        if k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(usr)):
+                            cur2 = (_ft(idle), _ft(kern) + _ft(usr))
+                            self._last_cpu_times = cur2
+                            di, dt = cur2[0] - cur[0], cur2[1] - cur[1]
+                            if dt > 0:
+                                info['cpu_percent'] = max(0, min(100, int(round(100.0 * (1.0 - (di / float(dt)))))))
+            except Exception:
+                pass
+            # 4. Currently Open Visible Windows
+            try:
+                wins = []
+                WNDENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+                skip_titles = {'Program Manager', 'Windows Input Experience', 'Settings', ''}
+                fg = u32.GetForegroundWindow()
+
+                def _cb(hwnd, _lp):
+                    if not u32.IsWindowVisible(hwnd):
+                        return True
+                    length = u32.GetWindowTextLengthW(hwnd)
+                    if length <= 0 or length > 220:
+                        return True
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    u32.GetWindowTextW(hwnd, buf, length + 1)
+                    t = buf.value.strip()
+                    if not t or t in skip_titles:
+                        return True
+                    wins.append({'hwnd': int(hwnd), 'title': t[:90], 'active': int(hwnd) == int(fg)})
+                    return len(wins) < 25
+
+                u32.EnumWindows(WNDENUM(_cb), 0)
+                info['open_windows'] = wins
+            except Exception:
+                pass
+        return info
+
+    def pc_focus_window(self, hwnd):
+        if os.name != 'nt':
+            return {'ok': False}
+        import ctypes
+        u32 = ctypes.windll.user32
+        h = int(hwnd)
+        if u32.IsIconic(h):
+            u32.ShowWindow(h, 9)  # SW_RESTORE
+        u32.SetForegroundWindow(h)
+        return {'ok': True}
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -3104,8 +3275,14 @@ class Handler(BaseHTTPRequestHandler):
                 return False
         access = self.server.ctrl.access.authenticate(supplied, self.server.ctrl.token)
         self.access_role = access['role'] if access else ''
+        self.access_perms = access.get('perms', {}) if access else {}
         self.device_id = access['id'] if access else ''
         return access is not None
+
+    def has_perm(self, name):
+        if self.access_role == 'control' or self.access_perms.get('admin'):
+            return True
+        return bool(self.access_perms.get(name, False))
 
     def body(self, max_bytes=65536):
         ctype = self.headers.get('Content-Type', '').split(';')[0].strip().lower()
@@ -3159,14 +3336,25 @@ class Handler(BaseHTTPRequestHandler):
             if not self.auth():
                 self.send(401, {'error': 'Pair with PC'})
                 return
-            if self.access_role == 'view' and path not in (
+            if not self.has_perm('admin'):
+                view_allowed = (
                     '/api/status', '/api/screens', '/api/preview', '/api/emulator-stream',
                     '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
-                    '/api/apk/version', '/api/apk/download'):
-                self.send(403, {'error': 'View-only device: this operation requires control access'})
-                return
+                    '/api/apk/version', '/api/apk/download', '/api/pc/overview',
+                )
+                files_allowed = (
+                    '/api/pc/drives', '/api/pc/files', '/api/pc/search',
+                    '/api/pc/selection', '/api/pc/download', '/api/pc/preview', '/api/pc/video-stream',
+                )
+                if path in files_allowed:
+                    if not self.has_perm('files'):
+                        self.send(403, {'error': 'Restricted access: PC Files permission disabled by Admin'})
+                        return
+                elif path not in view_allowed:
+                    self.send(403, {'error': 'Restricted access: Main Admin permission required'})
+                    return
             if path == '/api/session':
-                self.send(200, {'role': self.access_role, 'id': self.device_id})
+                self.send(200, {'role': self.access_role, 'id': self.device_id, 'perms': self.access_perms})
                 return
             if path == '/api/screen-diagnostics':
                 self.send(200, c.screen_diagnostics())
@@ -3175,7 +3363,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, c.export_diagnostics(), headers={'Content-Disposition': 'attachment; filename="farmbot-diagnostics.json"'})
                 return
             if path == '/api/devices':
-                self.send(200, {'devices': c.access.list_devices()})
+                self.send(200, {'devices': c.access.list_devices(), 'requests': c.access.list_requests()})
                 return
             if path == '/api/discovery':
                 self.send(200, c.discover_devices())
@@ -3191,6 +3379,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/status':
                 status = c.status(q.get('scope', [c.scope_current])[0])
                 status['access_role'] = self.access_role
+                status['access_perms'] = self.access_perms
                 self.send(200, status)
                 return
             if path == '/api/chart':
@@ -3330,6 +3519,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/pc/drives':
                 self.send(200, c.pc_drives())
                 return
+            if path == '/api/pc/overview':
+                self.send(200, c.pc_overview())
+                return
             if path == '/api/pc/files':
                 dir_path = q.get('path', [''])[0]
                 self.send(200, c.pc_list_files(dir_path))
@@ -3437,6 +3629,48 @@ class Handler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
+                return
+            if path == '/api/pc/video-stream':
+                req_path = q.get('path', [''])[0]
+                fp_path = Path(req_path.strip())
+                if not str(fp_path) or not fp_path.is_file():
+                    self.send(404, {'error': 'Video file not found'})
+                    return
+                ff = _h264().find_ffmpeg()
+                if not ff:
+                    self.send(500, {'error': 'ffmpeg unavailable for live video transcoding'})
+                    return
+                cmd = [
+                    ff, '-hide_banner', '-loglevel', 'error',
+                    '-i', str(fp_path),
+                    '-c:v', 'libx264', '-preset', 'ultrafast', '-tune', 'zerolatency', '-pix_fmt', 'yuv420p',
+                    '-c:a', 'aac', '-b:a', '128k', '-ac', '2',
+                    '-movflags', 'frag_keyframe+empty_moov+default_base_moof',
+                    '-f', 'mp4', 'pipe:1',
+                ]
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=CREATE_NO_WINDOW)
+                try:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'video/mp4')
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    while True:
+                        chunk = proc.stdout.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1.5)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
                 return
             if path == '/api/highlights':
                 serial = q.get('serial', [c.serials[0]])[0]
@@ -3548,18 +3782,99 @@ class Handler(BaseHTTPRequestHandler):
                     headers={'Set-Cookie': f'fb_session={session_token}; Path=/; HttpOnly; SameSite=Strict{secure}'},
                 )
                 return
+            if path == '/api/access-request':
+                if not self._allow_request(ip, 'access_req', 10, 60):
+                    self.send(429, {'error': 'Too many access requests; wait a minute'})
+                    return
+                req_info = c.access.submit_request(
+                    name=b.get('name', 'Guest Phone'),
+                    ua=self.headers.get('User-Agent', ''),
+                )
+                try:
+                    c.notify(
+                        'access_request',
+                        'Access Request · ' + req_info['name'],
+                        f"{req_info['name']} is requesting PC access. Open Diagnostics → Paired Devices to Approve or Deny.",
+                        force=True,
+                    )
+                except Exception:
+                    pass
+                self.send(200, req_info)
+                return
+            if path == '/api/access-request/claim':
+                res = c.access.claim_request(b.get('req_id', ''), b.get('claim_secret', ''))
+                if res.get('status') == 'approved' and res.get('credential'):
+                    origin = self.headers.get('Origin', '')
+                    proto = self.headers.get('X-Forwarded-Proto', '')
+                    secure = '; Secure' if (origin.startswith('https://') or proto == 'https') else ''
+                    self.send(
+                        200,
+                        {'status': 'approved', 'role': res['role'], 'perms': res['perms']},
+                        headers={'Set-Cookie': f'fb_session={res["credential"]}; Path=/; HttpOnly; SameSite=Strict{secure}'},
+                    )
+                else:
+                    self.send(200, {'status': res.get('status', 'pending')})
+                return
             if not self.auth():
                 self.send(401, {'error': 'Pair with PC'})
                 return
-            if self.access_role == 'view' and path != '/api/webrtc/offer':
-                self.send(403, {'error': 'View-only device: controls are disabled'})
-                return
-            if path in ('/api/devices/invite', '/api/devices/revoke'):
-                if not self._is_local_direct():
-                    self.send(403, {'error': 'Manage paired devices on the PC'})
+            if not self.has_perm('admin'):
+                if path == '/api/webrtc/offer':
+                    pass  # Viewing screens allowed for any authenticated guest
+                elif path in ('/api/input', '/api/pc/focus-window'):
+                    if not self.has_perm('pc_control'):
+                        self.send(403, {'error': 'Restricted access: PC Control disabled by Admin'})
+                        return
+                elif path in ('/api/action', '/api/emulator-tap', '/api/emulator-swipe', '/api/emulator-key',
+                              '/api/ldplayer', '/api/release-human', '/api/settings', '/api/strategy',
+                              '/api/crop-ref', '/api/delete-ref', '/api/clear-pending', '/api/copy-profile', '/api/reset'):
+                    if not self.has_perm('bot_control'):
+                        self.send(403, {'error': 'Restricted access: CoC Bot Control disabled by Admin'})
+                        return
+                else:
+                    self.send(403, {'error': 'Restricted access: Main Admin permission required'})
+                    return
+            if path in ('/api/devices/invite', '/api/devices/revoke', '/api/devices/permissions',
+                        '/api/access-requests/approve', '/api/access-requests/deny'):
+                if not self.has_perm('admin'):
+                    self.send(403, {'error': 'Only Main Admin can manage paired devices'})
                     return
                 if path.endswith('/invite'):
-                    self.send(200, c.access.view_invitation())
+                    inv = c.access.create_invite(
+                        label=b.get('label', 'Guest'),
+                        perms=b.get('perms'),
+                        session_hours=b.get('session_hours'),
+                        session_minutes=b.get('session_minutes'),
+                    )
+                    pinfo = c.pair_info()
+                    base_u = (pinfo.get('active_url') or '').rstrip('/')
+                    if base_u:
+                        from urllib.parse import quote as _q
+                        extra_sync = ''
+                        if c.cf_sync_url and c.cf_sync_secret:
+                            extra_sync = f'&su={_q(c.cf_sync_url, safe="")}&sk={_q(c.cf_sync_secret, safe="")}'
+                        magic = f'farmbot5://connect?u={_q(base_u, safe="")}&k={_q(inv["token"], safe="")}{extra_sync}'
+                        inv['url'] = base_u
+                        inv['magic_link'] = magic
+                        inv['web_link'] = f'{base_u}/?pair={_q(inv["token"], safe="")}'
+                        try:
+                            import mini_qr
+                            inv['qr_svg'] = mini_qr.to_svg(magic, box_px=6, border=4)
+                        except Exception:
+                            inv['qr_svg'] = ''
+                    self.send(200, inv)
+                elif path.endswith('/permissions'):
+                    updated = c.access.update_permissions(str(b.get('id', '')), b.get('perms'))
+                    self.send(200, {'ok': True, 'device': updated})
+                elif path.endswith('/approve'):
+                    approved = c.access.approve_request(
+                        str(b.get('id', '')),
+                        perms=b.get('perms'),
+                        session_minutes=b.get('session_minutes', 60),
+                    )
+                    self.send(200, approved)
+                elif path.endswith('/deny'):
+                    self.send(200, c.access.deny_request(str(b.get('id', ''))))
                 else:
                     c.access.revoke(str(b.get('id', '')))
                     c.close_media_sessions()
@@ -3734,6 +4049,9 @@ class Handler(BaseHTTPRequestHandler):
                 c.desktop_input(b)
                 self.send(200, {'ok': True})
                 return
+            if path == '/api/pc/focus-window':
+                self.send(200, c.pc_focus_window(b.get('hwnd', 0)))
+                return
             self.send(404, {'error': 'Not found'})
         except (ValueError, KeyError, TypeError, OSError) as e:
             self.send(400, {'error': str(e)})
@@ -3798,8 +4116,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not self.auth():
                         closed.set()
                         break
-                    if self.access_role == 'view':
-                        raise ValueError('View-only device: controls are disabled')
+                    if tgt.startswith('monitor:') and not self.has_perm('pc_control'):
+                        raise ValueError('Restricted access: PC Control disabled by Admin')
+                    if tgt.startswith('emu:') and not self.has_perm('bot_control'):
+                        raise ValueError('Restricted access: CoC Control disabled by Admin')
                     c.session_stream_input(self.connection, tgt, payload)
                 except Exception as exc:
                     try:

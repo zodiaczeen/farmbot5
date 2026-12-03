@@ -588,7 +588,8 @@ public class PhoneVaultActivity extends Activity {
         if (ext.equals("jpg") || ext.equals("jpeg") || ext.equals("png") || ext.equals("webp")
                 || ext.equals("bmp") || ext.equals("gif") || ext.equals("tif") || ext.equals("tiff")) return "image";
         if (ext.equals("pdf")) return "pdf";
-        if (ext.equals("mp4") || ext.equals("m4v") || ext.equals("webm") || ext.equals("mov") || ext.equals("mkv")) return "video";
+        if (ext.equals("mp4") || ext.equals("m4v") || ext.equals("webm") || ext.equals("mov")
+                || ext.equals("mkv") || ext.equals("avi") || ext.equals("wmv")) return "video";
         if (ext.equals("mp3") || ext.equals("wav") || ext.equals("m4a") || ext.equals("ogg") || ext.equals("flac") || ext.equals("aac")) return "audio";
         if (ext.equals("txt") || ext.equals("log") || ext.equals("md") || ext.equals("json") || ext.equals("csv")
                 || ext.equals("tsv") || ext.equals("xml") || ext.equals("yaml") || ext.equals("yml") || ext.equals("ini")
@@ -731,7 +732,10 @@ public class PhoneVaultActivity extends Activity {
 
         if ("video".equals(kind) || "audio".equals(kind)) {
             try {
-                String streamUrl = base + "/api/pc/preview?raw=1&path=" + URLEncoder.encode(pcPath, "UTF-8");
+                String lowN = rawName == null ? "" : rawName.toLowerCase(Locale.US);
+                boolean needsTranscode = lowN.endsWith(".mkv") || lowN.endsWith(".avi") || lowN.endsWith(".wmv");
+                String streamUrl = base + (needsTranscode ? "/api/pc/video-stream?path=" : "/api/pc/preview?raw=1&path=")
+                    + URLEncoder.encode(pcPath, "UTF-8");
                 VideoView vv = new VideoView(this);
                 videoHolder[0] = vv;
                 MediaController mc = new MediaController(this);

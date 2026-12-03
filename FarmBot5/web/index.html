@@ -27,19 +27,27 @@
         <h1>Connect to your PC</h1>
         <p>Enter the private pairing key shown by FarmBot 5 on Windows (stored in <code>astra/farmbot5_host.json</code>).</p>
         <form id="pairForm" class="stack">
-          <input id="token" type="password" placeholder="Pairing key" autocomplete="off" required>
+          <input id="token" type="password" placeholder="Pairing key or Guest Invite key" autocomplete="off" required>
           <button type="submit" id="pairBtn">Connect</button>
         </form>
+        <hr style="border:0;border-top:1px solid var(--line);margin:14px 0;">
+        <div class="stack">
+          <small style="color:var(--muted)">Logged out or need temporary access?</small>
+          <input id="reqAccessName" placeholder="Your name (e.g. Sakshi Phone)" autocomplete="off">
+          <button type="button" id="reqAccessBtn" class="secondary">Request Access from Admin</button>
+          <p id="reqAccessStatus" class="hint-line"></p>
+        </div>
       </div>
     </section>
 
     <div id="app" hidden>
       <p id="viewOnlyBanner" class="panel" hidden>View-only device · screen viewing is available; controls and files are disabled.</p>
       <nav id="nav" aria-label="Primary">
-        <button data-page="overview" class="active">Overview</button>
+        <button data-page="pcoverview" class="active">Overview</button>
         <button data-page="desktop">Live Console</button>
-        <button data-page="pcfiles">PC Files</button>
         <button data-page="previews">All 4 Live</button>
+        <button data-page="pcfiles">PC Files</button>
+        <button data-page="overview">BotFarm</button>
         <button data-page="accounts">Accounts</button>
         <button data-page="strategy">Strategy</button>
         <button data-page="analytics">Analytics</button>
@@ -47,12 +55,44 @@
         <button data-page="diagnostics">Diagnostics</button>
       </nav>
 
-      <!-- OVERVIEW -->
-      <section id="overview" class="page">
+      <!-- PC OVERVIEW (DEFAULT HOME DASHBOARD) -->
+      <section id="pcoverview" class="page">
         <div class="heading">
           <div>
-            <small>LIVE OPERATIONS</small>
-            <h1>Overview</h1>
+            <small>PC COMMAND CENTER</small>
+            <h1 id="pcOverviewTitle">My PC Overview</h1>
+          </div>
+          <div class="actions">
+            <button id="pcOverviewOpenMon1" type="button">Open PC1 Fullscreen (60 FPS)</button>
+            <button id="pcOverviewOpenFiles" class="secondary" type="button">Browse PC Files</button>
+            <button id="pcOverviewRefresh" class="secondary" type="button">Refresh</button>
+          </div>
+        </div>
+        <div id="pcSpecMetrics" class="metrics"></div>
+        <div class="accounts">
+          <div class="panel stack">
+            <div class="heading">
+              <div><small>MAIN MONITOR LIVE SNAPSHOT</small><h2>Monitor 1</h2></div>
+              <button id="pcOverviewMon2Btn" class="secondary small-btn" type="button">Open Monitor 2</button>
+            </div>
+            <img id="pcOverviewMonitorImg" alt="Main Monitor Preview" style="width:100%;border-radius:10px;background:#090710;cursor:pointer;min-height:140px;object-fit:contain;">
+            <p class="hint-line">Tap monitor preview to launch 60 FPS Ultra HEVC + S Pen control.</p>
+          </div>
+          <div class="panel stack">
+            <div class="heading">
+              <div><small>CURRENTLY OPEN ON PC</small><h2>Active Apps &amp; Windows</h2></div>
+            </div>
+            <div id="pcOpenWindowsList" class="stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- BOTFARM (COC FARMING OPERATIONS) -->
+      <section id="overview" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>CLASH OF CLANS AUTOMATION</small>
+            <h1>BotFarm</h1>
           </div>
           <div class="actions">
             <button data-act="start" data-serial="all">Start both</button>
@@ -329,20 +369,22 @@
           <span id="pcFilesPath" class="tag">My PC Drives</span>
           <button id="pcCopyCurDirBtn" class="small-btn" type="button" hidden>Copy This Folder to Phone</button>
         </div>
-        <div id="pcFilesList" class="panel stack"></div>
-        <div id="pcPreviewPanel" class="panel stack" hidden>
-          <div class="heading">
-            <div>
-              <small>LIVE PC FILE PREVIEW</small>
-              <h2 id="pcPreviewTitle">Preview</h2>
+        <div class="pcfiles-split">
+          <div id="pcFilesList" class="panel stack pcfiles-list"></div>
+          <aside id="pcPreviewPanel" class="panel stack pcfiles-preview" hidden>
+            <div class="heading">
+              <div style="min-width:0;flex:1;">
+                <small>LIVE PREVIEW</small>
+                <h2 id="pcPreviewTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Preview</h2>
+              </div>
+              <div class="actions">
+                <button id="pcPreviewOpenRawBtn" class="secondary small-btn" type="button">Open</button>
+                <button id="pcPreviewCopyBtn" class="small-btn" type="button">Copy→Phone</button>
+                <button id="pcPreviewCloseBtn" class="secondary small-btn" type="button">&times;</button>
+              </div>
             </div>
-            <div class="actions">
-              <button id="pcPreviewOpenRawBtn" class="secondary small-btn" type="button">Open in New Tab</button>
-              <button id="pcPreviewCopyBtn" class="small-btn" type="button">Copy to Phone</button>
-              <button id="pcPreviewCloseBtn" class="secondary small-btn" type="button">Close</button>
-            </div>
-          </div>
-          <div id="pcPreviewBody"></div>
+            <div id="pcPreviewBody"></div>
+          </aside>
         </div>
       </section>
 
@@ -396,11 +438,45 @@
           <h2>Account to emulator assignments</h2>
           <p class="small-note">Stop workers before changing assignments. Each account must have its own online LDPlayer device.</p>
           <div id="deviceDiscovery" class="stack"></div>
-          <h2>Paired devices</h2>
-          <p class="small-note">Devices paired with this build have separate credentials. Revoking a device also reconnects active viewers. Older shared-key clients require pairing-key rotation.</p>
+          <h2>Paired devices &amp; restricted guest access (Main Admin)</h2>
+          <p class="small-note">You are the Main Admin. Generate a one-time invite with exact permissions &amp; session timer, approve incoming access requests, toggle permissions live, or log out any device instantly.</p>
+          <div id="pendingRequests" class="stack"></div>
           <div id="pairedDevices" class="stack"></div>
-          <button id="createViewInvite" class="secondary" type="button">Create one-use view-only pairing key (PC only)</button>
-          <p id="viewInvite" class="small-note"></p>
+          <div class="panel stack" style="margin-top:10px;">
+            <strong>Create Restricted Guest Invite (1-Use QR &amp; Key)</strong>
+            <div class="toolbar">
+              <input id="guestLabel" placeholder="Device label (e.g. GF Phone)" value="GF Phone">
+              <select id="guestMinutes">
+                <option value="1">1 minute</option>
+                <option value="10">10 minutes</option>
+                <option value="30">30 minutes</option>
+                <option value="60" selected>1 hour</option>
+                <option value="360">6 hours</option>
+                <option value="1440">24 hours</option>
+                <option value="10080">7 days</option>
+                <option value="0">Unlimited</option>
+              </select>
+            </div>
+            <div class="actions">
+              <label class="checkbox-inline"><input id="guestPermPc" type="checkbox">Control PC Screen</label>
+              <label class="checkbox-inline"><input id="guestPermBot" type="checkbox">Control CoC Bot</label>
+              <label class="checkbox-inline"><input id="guestPermFiles" type="checkbox">Browse &amp; Copy PC Files</label>
+            </div>
+            <div class="actions">
+              <button id="createViewInvite" type="button">Generate Guest QR &amp; Key</button>
+            </div>
+            <div id="guestInviteBox" class="qr-card" hidden>
+              <div id="guestInviteQr" class="qr-svg-wrap"></div>
+              <div class="qr-meta">
+                <strong id="guestInviteTitle">Guest Invite Ready</strong>
+                <p id="viewInvite" class="small-note"></p>
+                <div class="actions">
+                  <button id="copyGuestLinkBtn" class="small-btn" type="button">Copy 1-Tap Link</button>
+                  <button id="copyGuestKeyBtn" class="secondary small-btn" type="button">Copy Key Only</button>
+                </div>
+              </div>
+            </div>
+          </div>
         </div>
         <div class="heading">
           <div>

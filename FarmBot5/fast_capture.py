@@ -625,6 +625,220 @@ def release_mouse(button='left'):
         with _WIN32_LOCK:
             ctypes.windll.user32.mouse_event(
                 MOUSEEVENTF_RIGHTUP if button == 'right' else MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+    release_pen()
+
+
+# ---------- Native Windows 11 Ink Synthetic Pen (Wacom / S Pen Pressure + Tilt + Hover) ----------
+
+PT_PEN = 3
+POINTER_FEEDBACK_INDIRECT = 2
+POINTER_FLAG_INRANGE = 0x00000002
+POINTER_FLAG_INCONTACT = 0x00000004
+POINTER_FLAG_FIRSTBUTTON = 0x00000010
+POINTER_FLAG_SECONDBUTTON = 0x00000020
+POINTER_FLAG_PRIMARY = 0x00002000
+POINTER_FLAG_CANCELED = 0x00008000
+POINTER_FLAG_DOWN = 0x00010000
+POINTER_FLAG_UPDATE = 0x00020000
+POINTER_FLAG_UP = 0x00040000
+
+PEN_FLAG_BARREL = 0x00000001
+PEN_FLAG_INVERTED = 0x00000002
+PEN_FLAG_ERASER = 0x00000004
+PEN_MASK_PRESSURE = 0x00000001
+PEN_MASK_TILT_X = 0x00000004
+PEN_MASK_TILT_Y = 0x00000008
+
+
+class _POINTER_INFO(ctypes.Structure):
+    _fields_ = [
+        ('pointerType', wt.DWORD),
+        ('pointerId', wt.UINT),
+        ('frameId', wt.UINT),
+        ('pointerFlags', wt.UINT),
+        ('sourceDevice', wt.HANDLE),
+        ('hwndTarget', wt.HWND),
+        ('ptPixelLocation', wt.POINT),
+        ('ptHimetricLocation', wt.POINT),
+        ('ptPixelLocationRaw', wt.POINT),
+        ('ptHimetricLocationRaw', wt.POINT),
+        ('dwTime', wt.DWORD),
+        ('historyCount', wt.UINT),
+        ('InputData', ctypes.c_int32),
+        ('dwKeyStates', wt.DWORD),
+        ('PerformanceCount', ctypes.c_uint64),
+        ('ButtonChangeType', ctypes.c_int),
+    ]
+
+
+class _POINTER_PEN_INFO(ctypes.Structure):
+    _fields_ = [
+        ('pointerInfo', _POINTER_INFO),
+        ('penFlags', wt.UINT),
+        ('penMask', wt.UINT),
+        ('pressure', wt.UINT),
+        ('rotation', wt.UINT),
+        ('tiltX', ctypes.c_int32),
+        ('tiltY', ctypes.c_int32),
+    ]
+
+
+class _PTI_UNION(ctypes.Union):
+    _fields_ = [
+        ('penInfo', _POINTER_PEN_INFO),
+        ('_pad', ctypes.c_byte * 144),
+    ]
+
+
+class _POINTER_TYPE_INFO(ctypes.Structure):
+    _fields_ = [
+        ('type', wt.DWORD),
+        ('u', _PTI_UNION),
+    ]
+
+
+_PEN_LOCK = threading.Lock()
+_PEN_HANDLE = None
+_PEN_UNAVAILABLE = False
+_PEN_IN_CONTACT = False
+_PEN_LAST_XY = (0, 0)
+_PEN_SIGS_DONE = False
+
+
+def _ensure_pen_device():
+    global _PEN_HANDLE, _PEN_UNAVAILABLE, _PEN_SIGS_DONE
+    if os.name != 'nt' or _PEN_UNAVAILABLE:
+        return None
+    if _PEN_HANDLE:
+        return _PEN_HANDLE
+    try:
+        u32 = ctypes.windll.user32
+        if not _PEN_SIGS_DONE:
+            u32.CreateSyntheticPointerDevice.argtypes = [wt.DWORD, wt.ULONG, wt.DWORD]
+            u32.CreateSyntheticPointerDevice.restype = wt.HANDLE
+            u32.DestroySyntheticPointerDevice.argtypes = [wt.HANDLE]
+            u32.InjectSyntheticPointerInput.argtypes = [wt.HANDLE, ctypes.POINTER(_POINTER_TYPE_INFO), wt.UINT]
+            u32.InjectSyntheticPointerInput.restype = wt.BOOL
+            _PEN_SIGS_DONE = True
+        h = u32.CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_INDIRECT)
+        if not h:
+            _PEN_UNAVAILABLE = True
+            return None
+        _PEN_HANDLE = h
+        return _PEN_HANDLE
+    except Exception:
+        _PEN_UNAVAILABLE = True
+        return None
+
+
+def _inject_pen_struct(h, px, py, pflags, pressure_1024, tx, ty, barrel, eraser):
+    pti = _POINTER_TYPE_INFO()
+    pti.type = PT_PEN
+    pi = pti.u.penInfo
+    pi.pointerInfo.pointerType = PT_PEN
+    pi.pointerInfo.pointerId = 1
+    pi.pointerInfo.pointerFlags = pflags
+    pi.pointerInfo.ptPixelLocation.x = int(px)
+    pi.pointerInfo.ptPixelLocation.y = int(py)
+    pen_flags = 0
+    if barrel:
+        pen_flags |= PEN_FLAG_BARREL
+    if eraser:
+        pen_flags |= PEN_FLAG_ERASER | PEN_FLAG_INVERTED
+    pi.penFlags = pen_flags
+    pi.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y
+    pi.pressure = int(pressure_1024)
+    pi.tiltX = int(tx)
+    pi.tiltY = int(ty)
+    return bool(ctypes.windll.user32.InjectSyntheticPointerInput(h, ctypes.byref(pti), 1))
+
+
+def _inject_pen_raw(px, py, action, pressure=0.5, tilt_x=0, tilt_y=0, barrel=False, eraser=False):
+    global _PEN_IN_CONTACT, _PEN_LAST_XY
+    with _PEN_LOCK:
+        h = _ensure_pen_device()
+        _PEN_LAST_XY = (int(px), int(py))
+        if not h:
+            u32 = ctypes.windll.user32
+            u32.SetCursorPos(int(px), int(py))
+            if action == 'down':
+                u32.mouse_event(MOUSEEVENTF_RIGHTDOWN if barrel else MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                _PEN_IN_CONTACT = True
+            elif action in ('up', 'cancel') and _PEN_IN_CONTACT:
+                u32.mouse_event(MOUSEEVENTF_RIGHTUP if barrel else MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                _PEN_IN_CONTACT = False
+            return False
+
+        p_val = max(0, min(1024, int(round(float(pressure) * 1024.0))))
+        tx = max(-90, min(90, int(round(float(tilt_x)))))
+        ty = max(-90, min(90, int(round(float(tilt_y)))))
+
+        pflags = POINTER_FLAG_PRIMARY
+        if action == 'hover':
+            if _PEN_IN_CONTACT:
+                _inject_pen_struct(h, px, py, POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP, 0, tx, ty, barrel, eraser)
+                _PEN_IN_CONTACT = False
+            pflags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE
+            p_val = 0
+        elif action == 'hover_exit':
+            if _PEN_IN_CONTACT:
+                _inject_pen_struct(h, px, py, POINTER_FLAG_PRIMARY | POINTER_FLAG_INRANGE | POINTER_FLAG_UP, 0, tx, ty, barrel, eraser)
+                _PEN_IN_CONTACT = False
+            pflags |= POINTER_FLAG_UPDATE
+            p_val = 0
+        elif action == 'down':
+            pflags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_DOWN | POINTER_FLAG_FIRSTBUTTON
+            if barrel:
+                pflags |= POINTER_FLAG_SECONDBUTTON
+            _PEN_IN_CONTACT = True
+        elif action == 'move':
+            if _PEN_IN_CONTACT:
+                pflags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_UPDATE | POINTER_FLAG_FIRSTBUTTON
+                if barrel:
+                    pflags |= POINTER_FLAG_SECONDBUTTON
+            else:
+                pflags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE
+                p_val = 0
+        elif action == 'up':
+            pflags |= POINTER_FLAG_INRANGE | POINTER_FLAG_UP
+            _PEN_IN_CONTACT = False
+            p_val = 0
+        else:
+            pflags |= POINTER_FLAG_CANCELED | POINTER_FLAG_UP
+            _PEN_IN_CONTACT = False
+            p_val = 0
+
+        ok = _inject_pen_struct(h, px, py, pflags, p_val, tx, ty, barrel, eraser)
+        if not ok:
+            ctypes.windll.user32.SetCursorPos(int(px), int(py))
+        return bool(ok)
+
+
+def inject_pen_monitor(monitor_index, x_norm, y_norm, action, pressure=0.5, tilt_x=0, tilt_y=0, barrel=False, eraser=False):
+    """Inject Windows Ink S Pen hover/contact/pressure/tilt onto Monitor 0/1."""
+    if os.name != 'nt':
+        return False
+    ensure_dpi_v2()
+    mons = list_monitors()
+    idx = int(monitor_index)
+    if not 0 <= idx < len(mons):
+        return False
+    m = mons[idx]
+    px = int(m['x'] + round(max(0.0, min(1.0, float(x_norm))) * max(1, m['width'] - 1)))
+    py = int(m['y'] + round(max(0.0, min(1.0, float(y_norm))) * max(1, m['height'] - 1)))
+    return _inject_pen_raw(px, py, action, pressure=pressure, tilt_x=tilt_x, tilt_y=tilt_y, barrel=barrel, eraser=eraser)
+
+
+def release_pen():
+    """Safely lift synthetic pen contact on disconnect so Photoshop brush never stays stuck."""
+    global _PEN_IN_CONTACT
+    if os.name != 'nt' or not _PEN_IN_CONTACT:
+        return
+    px, py = _PEN_LAST_XY
+    try:
+        _inject_pen_raw(px, py, 'up', pressure=0.0)
+    except Exception:
+        _PEN_IN_CONTACT = False
 
 
 def mouse_scroll_monitor(monitor_index, amount, x_norm=None, y_norm=None):

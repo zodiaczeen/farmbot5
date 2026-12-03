@@ -59,8 +59,10 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 606;
-    private static final String APP_VERSION_NAME = "6.0.0-alpha7";
+    private static final int APP_VERSION_CODE = 607;
+    private static final String APP_VERSION_NAME = "6.0.0-alpha8";
+    private static final String KEY_PROFILES_JSON = "pc_profiles_json";
+    private static final String KEY_ACTIVE_PROFILE_ID = "active_pc_profile_id";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
@@ -80,6 +82,7 @@ public class MainActivity extends Activity {
     private TextView updateBannerText;
     private Button lockBtn;
     private TextView statusLabel;
+    private Button pcSwitcherBtn;
     private WebView webView;
     private LinearLayout offlineOverlay;
     private LinearLayout lockOverlay;
@@ -209,6 +212,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 CookieManager.getInstance().flush();
                 syncAlertServiceCookie(currentUrl);
+                persistCurrentIntoActiveProfile();
             });
         }
 
@@ -237,6 +241,247 @@ public class MainActivity extends Activity {
         Intent i = new Intent(this, PhoneVaultActivity.class);
         if (tab != null && !tab.isEmpty()) i.putExtra(PhoneVaultActivity.EXTRA_TAB, tab);
         startActivity(i);
+    }
+
+    // ==================== INSTAGRAM-STYLE MULTI-PC ACCOUNT SWITCHER ====================
+
+    private org.json.JSONArray loadPcProfiles() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String raw = prefs.getString(KEY_PROFILES_JSON, "");
+        try {
+            if (raw != null && !raw.isEmpty()) return new org.json.JSONArray(raw);
+        } catch (Exception ignored) {}
+        org.json.JSONArray arr = new org.json.JSONArray();
+        String existingUrl = FarmBotApi.getCleanBaseUrl(this);
+        if (!existingUrl.isEmpty()) {
+            try {
+                org.json.JSONObject p = new org.json.JSONObject();
+                p.put("id", "pc_default");
+                p.put("name", "My PC");
+                p.put("url", existingUrl);
+                p.put("cookie", FarmBotApi.getCookie(this));
+                p.put("sync_url", prefs.getString(FarmBotApi.KEY_SYNC_URL, ""));
+                p.put("sync_secret", prefs.getString(FarmBotApi.KEY_SYNC_SECRET, ""));
+                p.put("wol_mac", prefs.getString(FarmBotApi.KEY_WOL_MAC, ""));
+                p.put("wol_broadcast", prefs.getString(FarmBotApi.KEY_WOL_BROADCAST, ""));
+                arr.put(p);
+                prefs.edit().putString(KEY_PROFILES_JSON, arr.toString()).putString(KEY_ACTIVE_PROFILE_ID, "pc_default").apply();
+            } catch (Exception ignored) {}
+        }
+        return arr;
+    }
+
+    private void savePcProfiles(org.json.JSONArray arr) {
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_PROFILES_JSON, arr.toString()).apply();
+    }
+
+    private String getActivePcName() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String activeId = prefs.getString(KEY_ACTIVE_PROFILE_ID, "");
+        org.json.JSONArray arr = loadPcProfiles();
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject p = arr.optJSONObject(i);
+            if (p != null && p.optString("id", "").equals(activeId)) {
+                return p.optString("name", "My PC");
+            }
+        }
+        if (arr.length() > 0 && arr.optJSONObject(0) != null) {
+            return arr.optJSONObject(0).optString("name", "My PC");
+        }
+        return "My PC";
+    }
+
+    private void persistCurrentIntoActiveProfile() {
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String url = FarmBotApi.getCleanBaseUrl(this);
+        if (url.isEmpty()) return;
+        String cookie = FarmBotApi.getCookie(this);
+        if (cookie.isEmpty()) {
+            String wc = CookieManager.getInstance().getCookie(url);
+            if (wc != null && wc.contains("fb_session=")) cookie = wc;
+        }
+        String activeId = prefs.getString(KEY_ACTIVE_PROFILE_ID, "");
+        org.json.JSONArray arr = loadPcProfiles();
+        org.json.JSONObject target = null;
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject p = arr.optJSONObject(i);
+            if (p != null && (p.optString("id", "").equals(activeId) || p.optString("url", "").equalsIgnoreCase(url))) {
+                target = p;
+                break;
+            }
+        }
+        try {
+            if (target == null) {
+                target = new org.json.JSONObject();
+                String newId = "pc_" + System.currentTimeMillis();
+                target.put("id", newId);
+                target.put("name", "PC " + (arr.length() + 1));
+                arr.put(target);
+                prefs.edit().putString(KEY_ACTIVE_PROFILE_ID, newId).apply();
+            }
+            target.put("url", url);
+            target.put("cookie", cookie);
+            target.put("sync_url", prefs.getString(FarmBotApi.KEY_SYNC_URL, ""));
+            target.put("sync_secret", prefs.getString(FarmBotApi.KEY_SYNC_SECRET, ""));
+            target.put("wol_mac", prefs.getString(FarmBotApi.KEY_WOL_MAC, ""));
+            target.put("wol_broadcast", prefs.getString(FarmBotApi.KEY_WOL_BROADCAST, ""));
+            savePcProfiles(arr);
+            if (pcSwitcherBtn != null) pcSwitcherBtn.setText(target.optString("name", "My PC") + " ▾");
+        } catch (Exception ignored) {}
+    }
+
+    private void switchToPcProfile(org.json.JSONObject target) {
+        if (target == null) return;
+        persistCurrentIntoActiveProfile();
+        String id = target.optString("id", "");
+        String name = target.optString("name", "My PC");
+        String url = target.optString("url", "");
+        String cookie = target.optString("cookie", "");
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        prefs.edit()
+            .putString(KEY_ACTIVE_PROFILE_ID, id)
+            .putString(KEY_URL, url)
+            .putString(AlertService.KEY_COOKIE, cookie)
+            .putString(FarmBotApi.KEY_SYNC_URL, target.optString("sync_url", ""))
+            .putString(FarmBotApi.KEY_SYNC_SECRET, target.optString("sync_secret", ""))
+            .putString(FarmBotApi.KEY_WOL_MAC, target.optString("wol_mac", ""))
+            .putString(FarmBotApi.KEY_WOL_BROADCAST, target.optString("wol_broadcast", ""))
+            .remove(AlertService.KEY_LAST_ALERT_ID)
+            .apply();
+
+        CookieManager cm = CookieManager.getInstance();
+        cm.removeAllCookies(null);
+        if (!url.isEmpty() && !cookie.isEmpty()) {
+            for (String part : cookie.split(";")) {
+                String tr = part.trim();
+                if (!tr.isEmpty()) cm.setCookie(url, tr + "; Path=/");
+            }
+        }
+        cm.flush();
+        if (pcSwitcherBtn != null) pcSwitcherBtn.setText(name + " ▾");
+        urlInput.setText(url);
+        Toast.makeText(this, "Switched to " + name, Toast.LENGTH_SHORT).show();
+        openDashboard(url);
+    }
+
+    private void showPcSwitcherDialog() {
+        persistCurrentIntoActiveProfile();
+        org.json.JSONArray arr = loadPcProfiles();
+        String activeId = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_ACTIVE_PROFILE_ID, "");
+        java.util.List<String> labels = new java.util.ArrayList<>();
+        final java.util.List<org.json.JSONObject> profiles = new java.util.ArrayList<>();
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject p = arr.optJSONObject(i);
+            if (p == null) continue;
+            profiles.add(p);
+            boolean act = p.optString("id", "").equals(activeId);
+            labels.add((act ? "● " : "○ ") + p.optString("name", "My PC") + (act ? "  (Active)" : ""));
+        }
+        labels.add("＋ Add / Pair Another PC");
+        labels.add("✎ Rename Current PC");
+        if (profiles.size() > 1) labels.add("🗑 Remove Current PC");
+
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Switch PC Account")
+            .setItems(labels.toArray(new String[0]), (d, which) -> {
+                if (which < profiles.size()) {
+                    switchToPcProfile(profiles.get(which));
+                } else if (which == profiles.size()) {
+                    promptAddAnotherPc();
+                } else if (which == profiles.size() + 1) {
+                    promptRenameCurrentPc();
+                } else {
+                    removeActivePcProfile();
+                }
+            })
+            .show();
+    }
+
+    private void promptAddAnotherPc() {
+        persistCurrentIntoActiveProfile();
+        EditText nameEt = new EditText(this);
+        nameEt.setHint("PC Name (e.g. Sakshi Laptop)");
+        EditText urlEt = new EditText(this);
+        urlEt.setHint("PC URL (https://....trycloudflare.com)");
+        EditText keyEt = new EditText(this);
+        keyEt.setHint("Pairing Key or Guest Invite Key (optional)");
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(10), dp(18), dp(4));
+        box.addView(nameEt);
+        box.addView(urlEt);
+        box.addView(keyEt);
+
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Add Another PC")
+            .setMessage("Tip: You can also scan a PC's QR code with your camera — it auto-adds as a new PC without erasing your existing PCs!")
+            .setView(box)
+            .setPositiveButton("Connect & Save", (dlg, w) -> {
+                String nm = nameEt.getText().toString().trim();
+                String u = urlEt.getText().toString().trim();
+                String k = keyEt.getText().toString().trim();
+                while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
+                if (u.isEmpty()) {
+                    Toast.makeText(this, "Enter the PC URL", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                if (nm.isEmpty()) nm = "PC " + (loadPcProfiles().length() + 1);
+                try {
+                    org.json.JSONArray arr = loadPcProfiles();
+                    org.json.JSONObject p = new org.json.JSONObject();
+                    p.put("id", "pc_" + System.currentTimeMillis());
+                    p.put("name", nm);
+                    p.put("url", u);
+                    p.put("cookie", "");
+                    p.put("sync_url", "");
+                    p.put("sync_secret", "");
+                    arr.put(p);
+                    savePcProfiles(arr);
+                    switchToPcProfile(p);
+                    if (!k.isEmpty()) {
+                        webView.loadUrl(u + "/?pair=" + Uri.encode(k));
+                    }
+                } catch (Exception ignored) {}
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void promptRenameCurrentPc() {
+        EditText et = new EditText(this);
+        et.setText(getActivePcName());
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Rename Current PC")
+            .setView(et)
+            .setPositiveButton("Save", (d, w) -> {
+                String nm = et.getText().toString().trim();
+                if (nm.isEmpty()) return;
+                String activeId = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_ACTIVE_PROFILE_ID, "");
+                org.json.JSONArray arr = loadPcProfiles();
+                for (int i = 0; i < arr.length(); i++) {
+                    org.json.JSONObject p = arr.optJSONObject(i);
+                    if (p != null && p.optString("id", "").equals(activeId)) {
+                        try { p.put("name", nm); } catch (Exception ignored) {}
+                        break;
+                    }
+                }
+                savePcProfiles(arr);
+                if (pcSwitcherBtn != null) pcSwitcherBtn.setText(nm + " ▾");
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void removeActivePcProfile() {
+        String activeId = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_ACTIVE_PROFILE_ID, "");
+        org.json.JSONArray arr = loadPcProfiles();
+        org.json.JSONArray next = new org.json.JSONArray();
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject p = arr.optJSONObject(i);
+            if (p != null && !p.optString("id", "").equals(activeId)) next.put(p);
+        }
+        savePcProfiles(next);
+        if (next.length() > 0) switchToPcProfile(next.optJSONObject(0));
     }
 
     private void startQuickCopyFromPc(String pcPath, String displayName) {
@@ -361,6 +606,31 @@ public class MainActivity extends Activity {
             if (u != null && !u.trim().isEmpty()) {
                 String cleanBase = u.trim();
                 while (cleanBase.endsWith("/")) cleanBase = cleanBase.substring(0, cleanBase.length() - 1);
+                persistCurrentIntoActiveProfile();
+                // Create or select matching PC profile so scanning another PC never overwrites your existing PC!
+                try {
+                    org.json.JSONArray arr = loadPcProfiles();
+                    String matchedId = "";
+                    for (int i = 0; i < arr.length(); i++) {
+                        org.json.JSONObject p = arr.optJSONObject(i);
+                        if (p != null && cleanBase.equalsIgnoreCase(p.optString("url", ""))) {
+                            matchedId = p.optString("id", "");
+                            break;
+                        }
+                    }
+                    if (matchedId.isEmpty()) {
+                        matchedId = "pc_" + System.currentTimeMillis();
+                        org.json.JSONObject np = new org.json.JSONObject();
+                        np.put("id", matchedId);
+                        np.put("name", "PC " + (arr.length() + 1));
+                        np.put("url", cleanBase);
+                        np.put("cookie", "");
+                        arr.put(np);
+                        savePcProfiles(arr);
+                    }
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_ACTIVE_PROFILE_ID, matchedId).apply();
+                    if (pcSwitcherBtn != null) pcSwitcherBtn.setText(getActivePcName() + " ▾");
+                } catch (Exception ignored) {}
                 saveServerUrl(cleanBase);
                 if (su != null && !su.trim().isEmpty() && sk != null && !sk.trim().isEmpty()) {
                     getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
@@ -408,17 +678,19 @@ public class MainActivity extends Activity {
         topBar.setBackgroundColor(Color.parseColor("#140F21"));
         topBar.setPadding(dp(12), dp(8), dp(12), dp(8));
 
-        TextView brand = new TextView(this);
-        brand.setText("FarmBot 6");
-        brand.setTextColor(TEXT_WHITE);
-        brand.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        brand.setTypeface(Typeface.DEFAULT_BOLD);
-        topBar.addView(brand);
+        // Instagram-style Multi-PC Account Switcher pill (e.g. "Dell G15 ▾" <-> "Sakshi Laptop ▾")
+        pcSwitcherBtn = makeCompactButton(getActivePcName() + " ▾", Color.parseColor("#241B38"), PANEL_LINE);
+        pcSwitcherBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        pcSwitcherBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            showPcSwitcherDialog();
+        });
+        topBar.addView(pcSwitcherBtn);
 
         statusLabel = new TextView(this);
         statusLabel.setText("  •  Setup");
         statusLabel.setTextColor(TEXT_MUTED);
-        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         topBar.addView(statusLabel, stLp);
 

@@ -1,9 +1,31 @@
-"""Per-device credentials; only SHA-256 credential digests are persisted."""
+"""Per-device credentials with Admin vs Restricted Guest permissions; only SHA-256 digests are persisted."""
 import hashlib
 import hmac
 import secrets
 import threading
 import time
+
+ADMIN_PERMS = {'pc_control': True, 'bot_control': True, 'files': True, 'admin': True}
+VIEW_ONLY_PERMS = {'pc_control': False, 'bot_control': False, 'files': False, 'admin': False}
+
+
+def normalize_guest_perms(raw):
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        'pc_control': bool(src.get('pc_control', False)),
+        'bot_control': bool(src.get('bot_control', False)),
+        'files': bool(src.get('files', False)),
+        'admin': False,  # Guests can never escalate to admin
+    }
+
+
+def perms_for_item(item):
+    role = (item or {}).get('role', 'view')
+    if role == 'control':
+        return dict(ADMIN_PERMS)
+    if isinstance((item or {}).get('perms'), dict):
+        return normalize_guest_perms(item['perms'])
+    return dict(VIEW_ONLY_PERMS)
 
 
 class AccessSessions:
@@ -11,6 +33,8 @@ class AccessSessions:
         self.path, self.write = path, write
         self.lock = threading.RLock()
         self.items = read(path, {})
+        self.invites = {}  # token -> {'expires_at', 'role', 'label', 'perms', 'session_ttl'}
+        self.requests = {}  # req_id -> {'id', 'name', 'ua', 'created', 'status', 'claim_secret', 'credential', 'role', 'perms'}
         self.invite = ''
         self.invite_until = 0
         self._prune()
@@ -19,32 +43,191 @@ class AccessSessions:
         now = time.time()
         self.items = {k: v for k, v in self.items.items()
                       if isinstance(v, dict) and v.get('expires', 0) > now}
+        self.invites = {k: v for k, v in self.invites.items()
+                        if isinstance(v, dict) and v.get('expires_at', 0) > now}
+        self.requests = {k: v for k, v in self.requests.items()
+                         if isinstance(v, dict) and now - v.get('created', 0) < 900}
+
+    @staticmethod
+    def _ttl_seconds(session_minutes=None, session_hours=None):
+        """Convert duration (1 min, 10 min, 1 hr, ..., or <=0 for Unlimited) into seconds."""
+        if session_minutes is not None:
+            m = float(session_minutes)
+            if m <= 0:
+                return 10 * 365 * 86400  # Unlimited (~10 years)
+            return max(60, min(10 * 365 * 86400, int(round(m * 60))))
+        if session_hours is not None:
+            h = float(session_hours)
+            if h <= 0:
+                return 10 * 365 * 86400
+            return max(60, min(10 * 365 * 86400, int(round(h * 3600))))
+        return 30 * 86400
+
+    def create_invite(self, label='Guest', perms=None, session_hours=None, session_minutes=None):
+        """Create a one-use 15-minute guest invite with exact admin-selected permissions & duration."""
+        with self.lock:
+            self._prune()
+            clean_perms = normalize_guest_perms(perms)
+            has_any_ctrl = clean_perms['pc_control'] or clean_perms['bot_control'] or clean_perms['files']
+            role = 'guest' if has_any_ctrl else 'view'
+            token = secrets.token_urlsafe(32)
+            expires_at = time.time() + 900  # 15 min to redeem once
+            ttl_sec = self._ttl_seconds(session_minutes=session_minutes, session_hours=session_hours)
+            clean_label = str(label or 'Guest').strip()[:60] or 'Guest'
+            self.invites[token] = {
+                'expires_at': expires_at,
+                'role': role,
+                'label': clean_label,
+                'perms': clean_perms,
+                'session_ttl': ttl_sec,
+            }
+            self.invite = token
+            self.invite_until = expires_at
+            return {
+                'token': token,
+                'expires_at': expires_at,
+                'role': role,
+                'label': clean_label,
+                'perms': clean_perms,
+                'session_minutes': 0 if ttl_sec >= 365 * 86400 else round(ttl_sec / 60.0, 2),
+            }
+
+    def submit_request(self, name='Guest', ua=''):
+        """Guest device requests access after logout/expiry; notifies Main Admin."""
+        with self.lock:
+            self._prune()
+            if len(self.requests) >= 20:
+                # Drop oldest completed/pending request
+                oldest = sorted(self.requests.values(), key=lambda r: r['created'])[0]['id']
+                self.requests.pop(oldest, None)
+            req_id = secrets.token_urlsafe(12)
+            claim_secret = secrets.token_urlsafe(24)
+            clean_name = str(name or 'Guest Phone').strip()[:60] or 'Guest Phone'
+            entry = {
+                'id': req_id,
+                'name': clean_name,
+                'ua': str(ua or '')[:120],
+                'created': time.time(),
+                'status': 'pending',
+                'claim_secret': claim_secret,
+                'credential': '',
+                'role': '',
+                'perms': dict(VIEW_ONLY_PERMS),
+            }
+            self.requests[req_id] = entry
+            return {'req_id': req_id, 'claim_secret': claim_secret, 'name': clean_name, 'status': 'pending'}
+
+    def list_requests(self):
+        with self.lock:
+            self._prune()
+            return [
+                {'id': r['id'], 'name': r['name'], 'ua': r['ua'], 'created': r['created'], 'status': r['status']}
+                for r in sorted(self.requests.values(), key=lambda x: x['created'], reverse=True)
+                if r['status'] == 'pending'
+            ]
+
+    def approve_request(self, req_id, perms=None, session_minutes=60):
+        with self.lock:
+            self._prune()
+            req = self.requests.get(req_id)
+            if not req or req['status'] != 'pending':
+                raise ValueError('Access request not found or already handled')
+            clean_perms = normalize_guest_perms(perms)
+            has_any = clean_perms['pc_control'] or clean_perms['bot_control'] or clean_perms['files']
+            role = 'guest' if has_any else 'view'
+            ttl_sec = self._ttl_seconds(session_minutes=session_minutes)
+            credential = secrets.token_urlsafe(32)
+            digest = hashlib.sha256(credential.encode()).hexdigest()
+            now = time.time()
+            self.items[digest] = {
+                'id': digest[:16],
+                'name': req['name'][:100],
+                'role': role,
+                'perms': clean_perms,
+                'created': now,
+                'last_seen': now,
+                'expires': now + ttl_sec,
+            }
+            self.write(self.path, self.items)
+            req['status'] = 'approved'
+            req['credential'] = credential
+            req['role'] = role
+            req['perms'] = clean_perms
+            return {'ok': True, 'id': digest[:16], 'name': req['name'], 'role': role, 'perms': clean_perms}
+
+    def deny_request(self, req_id):
+        with self.lock:
+            self._prune()
+            req = self.requests.get(req_id)
+            if not req:
+                return {'ok': True}
+            req['status'] = 'denied'
+            req['credential'] = ''
+            return {'ok': True}
+
+    def claim_request(self, req_id, claim_secret):
+        with self.lock:
+            self._prune()
+            req = self.requests.get(req_id)
+            if not req or not hmac.compare_digest(str(claim_secret or ''), req['claim_secret']):
+                return {'status': 'expired'}
+            st = req['status']
+            if st == 'approved' and req.get('credential'):
+                cred = req['credential']
+                role = req['role']
+                perms = dict(req['perms'])
+                self.requests.pop(req_id, None)  # Claimable strictly once!
+                return {'status': 'approved', 'credential': cred, 'role': role, 'perms': perms}
+            if st == 'denied':
+                self.requests.pop(req_id, None)
+                return {'status': 'denied'}
+            return {'status': 'pending'}
 
     def view_invitation(self):
-        with self.lock:
-            self.invite = secrets.token_urlsafe(32)
-            self.invite_until = time.time() + 600
-            return {'token': self.invite, 'expires_at': self.invite_until, 'role': 'view'}
+        return self.create_invite(label='Viewer', perms=VIEW_ONLY_PERMS, session_hours=720)
 
     def pair(self, supplied, master, name):
         with self.lock:
             if not isinstance(supplied, str) or not supplied:
                 raise ValueError('Invalid pairing key')
-            role = 'control' if hmac.compare_digest(supplied, master) else ''
-            if not role and self.invite and time.time() < self.invite_until and hmac.compare_digest(supplied, self.invite):
-                role = 'view'
-                self.invite = ''  # One use, ten minute invitation.
+            self._prune()
+            role = ''
+            perms = dict(ADMIN_PERMS)
+            session_ttl = 30 * 86400
+            label_override = ''
+            if hmac.compare_digest(supplied, master):
+                role = 'control'
+            else:
+                matched_tok = None
+                for tok, inv in list(self.invites.items()):
+                    if hmac.compare_digest(supplied, tok) and time.time() < inv['expires_at']:
+                        matched_tok = tok
+                        role = inv['role']
+                        perms = dict(inv['perms'])
+                        session_ttl = inv['session_ttl']
+                        label_override = inv.get('label', '')
+                        break
+                if matched_tok is not None:
+                    self.invites.pop(matched_tok, None)  # Strictly one-use!
+                    if self.invite == matched_tok:
+                        self.invite = ''
             if not role:
                 raise ValueError('Invalid or expired pairing key')
-            self._prune()
             if len(self.items) >= 100:
                 raise ValueError('Device limit reached; revoke an unused device')
             credential = secrets.token_urlsafe(32)
             digest = hashlib.sha256(credential.encode()).hexdigest()
             now = time.time()
-            self.items[digest] = {'id': digest[:16], 'name': str(name or 'Browser')[:100],
-                                  'role': role, 'created': now, 'last_seen': now,
-                                  'expires': now + 30 * 86400}
+            dev_name = label_override or str(name or 'Browser')
+            self.items[digest] = {
+                'id': digest[:16],
+                'name': dev_name[:100],
+                'role': role,
+                'perms': perms,
+                'created': now,
+                'last_seen': now,
+                'expires': now + session_ttl,
+            }
             self.write(self.path, self.items)
             return credential, role
 
@@ -52,24 +235,47 @@ class AccessSessions:
         if not isinstance(supplied, str) or not supplied:
             return None
         if hmac.compare_digest(supplied, master):
-            return {'id': 'owner-key', 'role': 'control'}
+            return {'id': 'owner-key', 'role': 'control', 'perms': dict(ADMIN_PERMS)}
         digest = hashlib.sha256(supplied.encode()).hexdigest()
         with self.lock:
             item = self.items.get(digest)
             if not item or item['expires'] <= time.time():
                 return None
             item['last_seen'] = time.time()
-            return dict(item)
+            out = dict(item)
+            out['perms'] = perms_for_item(item)
+            return out
+
+    def update_permissions(self, device_id, perms):
+        with self.lock:
+            for item in self.items.values():
+                if item.get('id') == device_id:
+                    if item.get('role') == 'control':
+                        raise ValueError('Cannot restrict Main Admin device; revoke it instead')
+                    clean = normalize_guest_perms(perms)
+                    item['perms'] = clean
+                    item['role'] = 'guest' if (clean['pc_control'] or clean['bot_control'] or clean['files']) else 'view'
+                    self.write(self.path, self.items)
+                    out = dict(item)
+                    out['perms'] = clean
+                    return out
+            raise ValueError('Device not found')
 
     def list_devices(self):
         with self.lock:
             self._prune()
-            return list(self.items.values())
+            out = []
+            for item in self.items.values():
+                d = dict(item)
+                d['perms'] = perms_for_item(item)
+                out.append(d)
+            return out
 
     def revoke(self, device_id=None):
         with self.lock:
             if device_id is None:
                 self.items.clear()
+                self.invites.clear()
                 self.invite = ''
             else:
                 self.items = {k: v for k, v in self.items.items() if v['id'] != device_id}

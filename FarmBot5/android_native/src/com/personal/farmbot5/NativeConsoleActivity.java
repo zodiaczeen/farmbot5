@@ -76,6 +76,20 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private int videoHeight = 1080;
     private volatile boolean copyingToPhone = false;
     private Button copyBtnRef;
+    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef;
+    private LinearLayout psStrip;
+    private boolean penOnlyMode = false;
+    private boolean psStripVisible = false;
+    private boolean altHeld = false;
+    private Button altModBtn;
+    private long lastStylusEventMs = 0L;
+    private long lastHoverSendMs = 0L;
+    private int multiFingerMaxCount = 0;
+    private long multiFingerDownMs = 0L;
+    private volatile boolean allowPcControl = true;
+    private volatile boolean allowBotControl = true;
+    private volatile boolean allowFiles = true;
+    private final java.util.concurrent.ExecutorService sendExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
 
     private volatile boolean running = false;
     private volatile int sessionGen = 0;
@@ -119,11 +133,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER);
         surfaceView.getHolder().addCallback(this);
         surfaceView.setOnTouchListener(this::handleSurfaceTouch);
+        surfaceView.setOnHoverListener(this::handleSurfaceHover);
         root.addView(surfaceView, svLp);
 
         buildHudOverlay(root);
+        buildPhotoshopStrip(root);
         setContentView(root);
         enterImmersive();
+        loadSessionPermissions();
     }
 
     private int dp(int v) {
@@ -172,13 +189,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         hudBadge.setTypeface(Typeface.DEFAULT_BOLD);
         hudBar.addView(hudBadge);
 
-        Button bLd1 = hudBtn("LD1", Color.parseColor("#251D38"));
-        bLd1.setOnClickListener(v -> switchStream("emu:emulator-5554", currentQuality));
-        hudBar.addView(bLd1);
+        ld1BtnRef = hudBtn("LD1", Color.parseColor("#251D38"));
+        ld1BtnRef.setOnClickListener(v -> switchStream("emu:emulator-5554", currentQuality));
+        hudBar.addView(ld1BtnRef);
 
-        Button bLd2 = hudBtn("LD2", Color.parseColor("#251D38"));
-        bLd2.setOnClickListener(v -> switchStream("emu:emulator-5556", currentQuality));
-        hudBar.addView(bLd2);
+        ld2BtnRef = hudBtn("LD2", Color.parseColor("#251D38"));
+        ld2BtnRef.setOnClickListener(v -> switchStream("emu:emulator-5556", currentQuality));
+        hudBar.addView(ld2BtnRef);
 
         Button bM1 = hudBtn("PC1", Color.parseColor("#251D38"));
         bM1.setOnClickListener(v -> switchStream("monitor:0", currentQuality));
@@ -196,13 +213,36 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         });
         hudBar.addView(bQual);
 
+        penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#251D38"));
+        penModeBtnRef.setOnClickListener(v -> {
+            penOnlyMode = !penOnlyMode;
+            penModeBtnRef.setText(penOnlyMode ? "Pen:ONLY" : "Pen:Auto");
+            penModeBtnRef.setBackground(pillBg(
+                Color.parseColor(penOnlyMode ? "#6D28D9" : "#251D38"),
+                Color.parseColor("#4C3B6E"), 8));
+            Toast.makeText(this,
+                penOnlyMode ? "Palm Rejection: Pen Only (2-finger Undo, 3-finger Redo)" : "Touch + S Pen Auto Mode",
+                Toast.LENGTH_SHORT).show();
+        });
+        hudBar.addView(penModeBtnRef);
+
+        psToggleBtnRef = hudBtn("PS", Color.parseColor("#251D38"));
+        psToggleBtnRef.setOnClickListener(v -> {
+            psStripVisible = !psStripVisible;
+            if (psStrip != null) psStrip.setVisibility(psStripVisible ? View.VISIBLE : View.GONE);
+            psToggleBtnRef.setBackground(pillBg(
+                Color.parseColor(psStripVisible ? "#0E7490" : "#251D38"),
+                Color.parseColor("#4C3B6E"), 8));
+        });
+        hudBar.addView(psToggleBtnRef);
+
         copyBtnRef = hudBtn("Copy→Phone", Color.parseColor("#1D4E4A"));
         copyBtnRef.setOnClickListener(v -> triggerCopyFromPc());
         hudBar.addView(copyBtnRef);
 
-        Button bVault = hudBtn("Vault", Color.parseColor("#251D38"));
-        bVault.setOnClickListener(v -> openPhoneVault("vault"));
-        hudBar.addView(bVault);
+        vaultBtnRef = hudBtn("Vault", Color.parseColor("#251D38"));
+        vaultBtnRef.setOnClickListener(v -> openPhoneVault("vault"));
+        hudBar.addView(vaultBtnRef);
 
         Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
         bBack.setOnClickListener(v -> sendKey("back"));
@@ -242,6 +282,99 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         togLp.topMargin = dp(8);
         togLp.rightMargin = dp(10);
         root.addView(hudToggleBtn, togLp);
+    }
+
+    private Button psBtn(String label, int fill) {
+        Button b = hudBtn(label, fill);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(4);
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void buildPhotoshopStrip(FrameLayout root) {
+        psStrip = new LinearLayout(this);
+        psStrip.setOrientation(LinearLayout.VERTICAL);
+        psStrip.setBackground(pillBg(Color.parseColor("#CC140F21"), Color.parseColor("#4C3B6E"), 12));
+        psStrip.setPadding(dp(6), dp(6), dp(6), dp(6));
+        psStrip.setVisibility(View.GONE);
+
+        Button bUndo = psBtn("Undo", Color.parseColor("#251D38"));
+        bUndo.setOnClickListener(v -> sendHotkey("ctrl", "z"));
+        psStrip.addView(bUndo);
+
+        Button bRedo = psBtn("Redo", Color.parseColor("#251D38"));
+        bRedo.setOnClickListener(v -> sendHotkey("ctrl", "shift", "z"));
+        psStrip.addView(bRedo);
+
+        Button bSm = psBtn("Size -", Color.parseColor("#251D38"));
+        bSm.setOnClickListener(v -> sendKey("["));
+        psStrip.addView(bSm);
+
+        Button bLg = psBtn("Size +", Color.parseColor("#251D38"));
+        bLg.setOnClickListener(v -> sendKey("]"));
+        psStrip.addView(bLg);
+
+        Button bBrush = psBtn("Brush", Color.parseColor("#2D2246"));
+        bBrush.setOnClickListener(v -> sendKey("b"));
+        psStrip.addView(bBrush);
+
+        Button bErase = psBtn("Eraser", Color.parseColor("#2D2246"));
+        bErase.setOnClickListener(v -> sendKey("e"));
+        psStrip.addView(bErase);
+
+        Button bZi = psBtn("Zoom +", Color.parseColor("#251D38"));
+        bZi.setOnClickListener(v -> sendHotkey("ctrl", "="));
+        psStrip.addView(bZi);
+
+        Button bZo = psBtn("Zoom -", Color.parseColor("#251D38"));
+        bZo.setOnClickListener(v -> sendHotkey("ctrl", "-"));
+        psStrip.addView(bZo);
+
+        Button bFit = psBtn("Fit", Color.parseColor("#251D38"));
+        bFit.setOnClickListener(v -> sendHotkey("ctrl", "0"));
+        psStrip.addView(bFit);
+
+        altModBtn = psBtn("Alt", Color.parseColor("#251D38"));
+        altModBtn.setOnClickListener(v -> {
+            altHeld = !altHeld;
+            sendMod("alt", altHeld);
+            altModBtn.setBackground(pillBg(
+                Color.parseColor(altHeld ? "#0E7490" : "#251D38"),
+                Color.parseColor("#4C3B6E"), 8));
+        });
+        psStrip.addView(altModBtn);
+
+        FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL);
+        slp.leftMargin = dp(8);
+        root.addView(psStrip, slp);
+    }
+
+    private void loadSessionPermissions() {
+        new Thread(() -> {
+            try {
+                JSONObject j = FarmBotApi.getJson(NativeConsoleActivity.this, "/api/session");
+                String role = j.optString("role", "control");
+                JSONObject p = j.optJSONObject("perms");
+                boolean isAdmin = "control".equals(role) || (p != null && p.optBoolean("admin", false));
+                allowPcControl = isAdmin || (p != null && p.optBoolean("pc_control", false));
+                allowBotControl = isAdmin || (p != null && p.optBoolean("bot_control", false));
+                allowFiles = isAdmin || (p != null && p.optBoolean("files", false));
+                uiHandler.post(() -> {
+                    if (ld1BtnRef != null) ld1BtnRef.setVisibility(allowBotControl ? View.VISIBLE : View.GONE);
+                    if (ld2BtnRef != null) ld2BtnRef.setVisibility(allowBotControl ? View.VISIBLE : View.GONE);
+                    if (copyBtnRef != null) copyBtnRef.setVisibility(allowFiles ? View.VISIBLE : View.GONE);
+                    if (vaultBtnRef != null) vaultBtnRef.setVisibility(allowFiles ? View.VISIBLE : View.GONE);
+                    if (penModeBtnRef != null) penModeBtnRef.setVisibility(allowPcControl ? View.VISIBLE : View.GONE);
+                    if (psToggleBtnRef != null) psToggleBtnRef.setVisibility(allowPcControl ? View.VISIBLE : View.GONE);
+                    if (!allowBotControl && currentTarget.startsWith("emu:")) {
+                        switchStream("monitor:0", currentQuality);
+                    }
+                });
+            } catch (Exception ignored) {}
+        }, "FarmBot6-SessionPerms").start();
     }
 
     private static String qualityLabel(String q) {
@@ -737,7 +870,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private void sendWsFrame(int opcode, byte[] payload) {
         final OutputStream out = activeOut;
         if (out == null) return;
-        new Thread(() -> {
+        sendExecutor.execute(() -> {
             synchronized (sendLock) {
                 try {
                     ByteArrayOutputStream f = new ByteArrayOutputStream(payload.length + 14);
@@ -764,7 +897,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 } catch (Exception ignored) {
                 }
             }
-        }).start();
+        });
     }
 
     private void sendJson(JSONObject obj) {
@@ -780,14 +913,143 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         } catch (Exception ignored) {}
     }
 
+    private void sendHotkey(String... keys) {
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray();
+            for (String k : keys) arr.put(k);
+            JSONObject j = new JSONObject();
+            j.put("type", "hotkey");
+            j.put("keys", arr);
+            sendJson(j);
+        } catch (Exception ignored) {}
+    }
+
+    private void sendMod(String key, boolean down) {
+        try {
+            JSONObject j = new JSONObject();
+            j.put("type", "mod");
+            j.put("key", key);
+            j.put("down", down);
+            sendJson(j);
+        } catch (Exception ignored) {}
+    }
+
+    private void sendPenEvent(String action, float nx, float ny, MotionEvent ev) {
+        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return;
+        try {
+            float pressure = Math.max(0f, Math.min(1f, ev.getPressure()));
+            float tiltRad = ev.getAxisValue(MotionEvent.AXIS_TILT);
+            float orient = ev.getAxisValue(MotionEvent.AXIS_ORIENTATION);
+            float tiltDeg = (float) Math.toDegrees(tiltRad);
+            int tiltX = Math.max(-90, Math.min(90, Math.round((float) (Math.sin(orient) * tiltDeg))));
+            int tiltY = Math.max(-90, Math.min(90, Math.round((float) (-Math.cos(orient) * tiltDeg))));
+            int tool = ev.getToolType(0);
+            boolean eraser = (tool == MotionEvent.TOOL_TYPE_ERASER);
+            boolean barrel = (ev.getButtonState() & MotionEvent.BUTTON_STYLUS_PRIMARY) != 0;
+
+            JSONObject j = new JSONObject();
+            j.put("type", "pen");
+            j.put("action", action);
+            j.put("x", nx);
+            j.put("y", ny);
+            j.put("pressure", pressure);
+            j.put("tiltX", tiltX);
+            j.put("tiltY", tiltY);
+            j.put("barrel", barrel);
+            j.put("eraser", eraser);
+            sendJson(j);
+        } catch (Exception ignored) {}
+    }
+
+    private boolean isStylusEvent(MotionEvent ev) {
+        int tt = ev.getToolType(0);
+        return tt == MotionEvent.TOOL_TYPE_STYLUS || tt == MotionEvent.TOOL_TYPE_ERASER;
+    }
+
+    private boolean handleSurfaceHover(View v, MotionEvent ev) {
+        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return false;
+        if (!isStylusEvent(ev)) return false;
+        int w = v.getWidth();
+        int h = v.getHeight();
+        if (w <= 0 || h <= 0) return true;
+        lastStylusEventMs = System.currentTimeMillis();
+        float nx = Math.max(0f, Math.min(1f, ev.getX() / (float) w));
+        float ny = Math.max(0f, Math.min(1f, ev.getY() / (float) h));
+        int act = ev.getActionMasked();
+        if (act == MotionEvent.ACTION_HOVER_EXIT) {
+            sendPenEvent("hover_exit", nx, ny, ev);
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (act == MotionEvent.ACTION_HOVER_ENTER || now - lastHoverSendMs >= 8L) {
+            lastHoverSendMs = now;
+            sendPenEvent("hover", nx, ny, ev);
+        }
+        return true;
+    }
+
     private boolean handleSurfaceTouch(View v, MotionEvent ev) {
+        boolean canControl = currentTarget.startsWith("monitor:") ? allowPcControl : allowBotControl;
+        if (!canControl) return true;
         int w = v.getWidth();
         int h = v.getHeight();
         if (w <= 0 || h <= 0) return true;
         float nx = Math.max(0f, Math.min(1f, ev.getX() / (float) w));
         float ny = Math.max(0f, Math.min(1f, ev.getY() / (float) h));
 
-        switch (ev.getActionMasked()) {
+        // 1. Native S Pen / Stylus Path (120 Hz Windows Ink Pressure + Tilt + Barrel + Eraser!)
+        if (isStylusEvent(ev) && currentTarget.startsWith("monitor:")) {
+            lastStylusEventMs = System.currentTimeMillis();
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                sendPenEvent("down", nx, ny, ev);
+            } else if (act == MotionEvent.ACTION_MOVE) {
+                long now = System.currentTimeMillis();
+                if (now - lastMoveSendMs >= 8L) {
+                    lastMoveSendMs = now;
+                    sendPenEvent("move", nx, ny, ev);
+                }
+            } else if (act == MotionEvent.ACTION_UP) {
+                sendPenEvent("up", nx, ny, ev);
+            } else if (act == MotionEvent.ACTION_CANCEL) {
+                sendPenEvent("cancel", nx, ny, ev);
+            }
+            return true;
+        }
+
+        // 2. Two-Finger Undo (Ctrl+Z) & Three-Finger Redo (Ctrl+Shift+Z) on PC screens!
+        int act = ev.getActionMasked();
+        if (currentTarget.startsWith("monitor:")) {
+            if (act == MotionEvent.ACTION_DOWN) {
+                multiFingerMaxCount = 1;
+                multiFingerDownMs = System.currentTimeMillis();
+            } else if (act == MotionEvent.ACTION_POINTER_DOWN) {
+                multiFingerMaxCount = Math.max(multiFingerMaxCount, ev.getPointerCount());
+                if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+                return true;
+            } else if (act == MotionEvent.ACTION_UP && multiFingerMaxCount >= 2) {
+                long dur = System.currentTimeMillis() - multiFingerDownMs;
+                int fingers = multiFingerMaxCount;
+                multiFingerMaxCount = 0;
+                if (dur < 380L) {
+                    if (fingers == 2) {
+                        sendHotkey("ctrl", "z");
+                        Toast.makeText(this, "Undo (Ctrl+Z)", Toast.LENGTH_SHORT).show();
+                    } else if (fingers >= 3) {
+                        sendHotkey("ctrl", "shift", "z");
+                        Toast.makeText(this, "Redo (Ctrl+Shift+Z)", Toast.LENGTH_SHORT).show();
+                    }
+                }
+                return true;
+            }
+        }
+
+        // 3. True Palm Rejection: ignore finger/palm touches while S Pen is active OR in Pen Only mode!
+        if (currentTarget.startsWith("monitor:") && (penOnlyMode || (System.currentTimeMillis() - lastStylusEventMs) < 700L)) {
+            return true;
+        }
+
+        switch (act) {
             case MotionEvent.ACTION_DOWN:
                 downX = ev.getX();
                 downY = ev.getY();
@@ -830,7 +1092,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 }
                 if (dragging) {
                     long now = System.currentTimeMillis();
-                    if (now - lastMoveSendMs >= 20L) {
+                    if (now - lastMoveSendMs >= 8L) {
                         lastMoveSendMs = now;
                         try {
                             JSONObject j = new JSONObject();
@@ -889,7 +1151,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     @Override
     protected void onDestroy() {
+        if (altHeld) sendMod("alt", false);
         stopStream();
+        sendExecutor.shutdownNow();
         super.onDestroy();
     }
 }

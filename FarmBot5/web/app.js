@@ -12,7 +12,7 @@ const esc = (v) =>
 
 // Global state
 let data = null;
-let page = 'overview';
+let page = 'pcoverview';
 let busy = false;
 let noticeTimer = null;
 let lastChartFetch = 0;
@@ -1836,8 +1836,110 @@ async function loadStreamDiagnostics() {
     <select data-map-account="${esc(account.serial)}">${online.map(d => `<option value="${esc(d.serial)}" ${d.serial === account.device ? 'selected' : ''}>${esc(d.serial)}</option>`).join('')}</select>
     <button type="button" data-save-device="${esc(account.serial)}" ${online.length ? '' : 'disabled'}>Assign device</button></div>`).join('') +
     `<p>${esc(discovery.error || (online.length ? online.length + ' online emulator(s)' : 'No online emulators. Start LDPlayer and enable ADB.'))}</p>`;
-  $('pairedDevices').innerHTML = paired.devices.map(device => `<div class="toolbar"><span>${esc(device.name)} · ${esc(device.role)} · last seen ${esc(new Date(device.last_seen * 1000).toLocaleString())}</span>
-    <button class="danger-outline" type="button" data-revoke-device="${esc(device.id)}">Revoke</button></div>`).join('') || '<p>No individually paired devices yet.</p>';
+  if ($('pendingRequests')) {
+    const reqs = paired.requests || [];
+    $('pendingRequests').innerHTML = reqs.length ? reqs.map(r => `
+      <div class="panel" style="border-color:var(--accent);padding:10px;">
+        <strong>🔔 Access Request: ${esc(r.name)}</strong>
+        <div class="toolbar" style="margin-top:6px;">
+          <select data-req-mins="${esc(r.id)}">
+            <option value="1">1 min</option>
+            <option value="10">10 min</option>
+            <option value="30">30 min</option>
+            <option value="60" selected>1 hr</option>
+            <option value="360">6 hr</option>
+            <option value="1440">24 hr</option>
+            <option value="0">Unlimited</option>
+          </select>
+          <label class="checkbox-inline"><input type="checkbox" data-req-pc="${esc(r.id)}">PC</label>
+          <label class="checkbox-inline"><input type="checkbox" data-req-bot="${esc(r.id)}">CoC</label>
+          <label class="checkbox-inline"><input type="checkbox" data-req-files="${esc(r.id)}">Files</label>
+        </div>
+        <div class="actions" style="margin-top:6px;">
+          <button type="button" class="small-btn" data-approve-req="${esc(r.id)}">Approve</button>
+          <button type="button" class="danger-outline small-btn" data-deny-req="${esc(r.id)}">Deny</button>
+        </div>
+      </div>`).join('') : '';
+  }
+  $('pairedDevices').innerHTML = paired.devices.map(device => {
+    const p = device.perms || {};
+    const isAdmin = device.role === 'control' || p.admin;
+    const badge = isAdmin ? 'MAIN ADMIN' : (device.role === 'guest' ? 'GUEST' : 'VIEW ONLY');
+    const remSec = Math.max(0, Math.round((device.expires || 0) - Date.now() / 1000));
+    const expTxt = remSec > 365 * 86400 ? 'Unlimited' : (remSec >= 3600 ? `${Math.round(remSec / 3600)}h left` : `${Math.max(1, Math.round(remSec / 60))}m left`);
+    const toggles = isAdmin ? '' : `
+      <div class="actions" style="margin-top:6px;">
+        <button type="button" class="small-btn ${p.pc_control ? '' : 'secondary'}" data-toggle-perm="pc_control" data-dev-id="${esc(device.id)}" data-perms='${esc(JSON.stringify(p))}'>PC Control: ${p.pc_control ? 'ON' : 'OFF'}</button>
+        <button type="button" class="small-btn ${p.bot_control ? '' : 'secondary'}" data-toggle-perm="bot_control" data-dev-id="${esc(device.id)}" data-perms='${esc(JSON.stringify(p))}'>CoC Bot: ${p.bot_control ? 'ON' : 'OFF'}</button>
+        <button type="button" class="small-btn ${p.files ? '' : 'secondary'}" data-toggle-perm="files" data-dev-id="${esc(device.id)}" data-perms='${esc(JSON.stringify(p))}'>PC Files: ${p.files ? 'ON' : 'OFF'}</button>
+      </div>`;
+    return `<div class="panel" style="padding:10px;"><div class="toolbar"><span><strong>${esc(device.name)}</strong> · ${badge} · ${expTxt}</span>
+      <button class="danger-outline small-btn" type="button" data-revoke-device="${esc(device.id)}">Log Out</button></div>${toggles}</div>`;
+  }).join('') || '<p>No individually paired devices yet.</p>';
+}
+let latestGuestInvite = null;
+let accessReqTimer = null;
+if ($('reqAccessBtn')) {
+  $('reqAccessBtn').addEventListener('click', async () => {
+    const name = ($('reqAccessName')?.value || 'Guest Phone').trim() || 'Guest Phone';
+    const stEl = $('reqAccessStatus');
+    if (stEl) stEl.textContent = 'Sending request to Main Admin...';
+    try {
+      const r = await fetch('/api/access-request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name }),
+      });
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || 'Request failed');
+      if (stEl) stEl.textContent = 'Notification sent to Main Admin! Waiting for approval...';
+      clearInterval(accessReqTimer);
+      accessReqTimer = setInterval(async () => {
+        try {
+          const cr = await fetch('/api/access-request/claim', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            credentials: 'same-origin',
+            body: JSON.stringify({ req_id: data.req_id, claim_secret: data.claim_secret }),
+          });
+          const cd = await cr.json();
+          if (cd.status === 'approved') {
+            clearInterval(accessReqTimer);
+            if (stEl) stEl.textContent = 'Approved! Logging in...';
+            if (window.FarmBotNative && typeof window.FarmBotNative.onPaired === 'function') window.FarmBotNative.onPaired();
+            window.location.reload();
+          } else if (cd.status === 'denied' || cd.status === 'expired') {
+            clearInterval(accessReqTimer);
+            if (stEl) stEl.textContent = cd.status === 'denied' ? 'Request denied by Main Admin.' : 'Request expired.';
+          }
+        } catch (_) {}
+      }, 2000);
+    } catch (e) {
+      if (stEl) stEl.textContent = 'Error: ' + e.message;
+    }
+  });
+}
+if ($('pendingRequests')) {
+  $('pendingRequests').addEventListener('click', async ev => {
+    const appBtn = ev.target.closest('[data-approve-req]');
+    if (appBtn) {
+      const id = appBtn.dataset.approveReq;
+      const mins = Number(document.querySelector(`[data-req-mins="${id}"]`)?.value ?? 60);
+      const perms = {
+        pc_control: !!document.querySelector(`[data-req-pc="${id}"]`)?.checked,
+        bot_control: !!document.querySelector(`[data-req-bot="${id}"]`)?.checked,
+        files: !!document.querySelector(`[data-req-files="${id}"]`)?.checked,
+      };
+      await post('/api/access-requests/approve', { id, session_minutes: mins, perms }, 'Access approved!');
+      loadStreamDiagnostics().catch(e => msg(e.message));
+      return;
+    }
+    const denyBtn = ev.target.closest('[data-deny-req]');
+    if (denyBtn) {
+      await post('/api/access-requests/deny', { id: denyBtn.dataset.denyReq }, 'Access request denied');
+      loadStreamDiagnostics().catch(e => msg(e.message));
+    }
+  });
 }
 $('refreshStreamHealth').addEventListener('click', () => loadStreamDiagnostics().catch(e => msg(e.message)));
 $('retryStreams').addEventListener('click', async () => {
@@ -1845,9 +1947,38 @@ $('retryStreams').addEventListener('click', async () => {
   loadStreamDiagnostics().catch(e => msg(e.message));
 });
 $('createViewInvite').addEventListener('click', async () => {
-  const result = await post('/api/devices/invite', {}, 'One-use key created; expires in ten minutes');
-  if (result) $('viewInvite').textContent = 'Enter this key on the viewing device: ' + result.token;
+  const payload = {
+    label: ($('guestLabel')?.value || 'Guest').trim() || 'Guest',
+    session_minutes: Number($('guestMinutes')?.value ?? 60),
+    perms: {
+      pc_control: !!$('guestPermPc')?.checked,
+      bot_control: !!$('guestPermBot')?.checked,
+      files: !!$('guestPermFiles')?.checked,
+    },
+  };
+  const result = await post('/api/devices/invite', payload, 'One-use guest invite created (valid 15 min to pair)');
+  if (!result) return;
+  latestGuestInvite = result;
+  const p = result.perms || {};
+  const allowed = ['View', p.pc_control && 'PC Control', p.bot_control && 'CoC Bot', p.files && 'PC Files'].filter(Boolean).join(' + ');
+  if ($('guestInviteTitle')) $('guestInviteTitle').textContent = `${result.label} (${allowed})`;
+  $('viewInvite').textContent = '1-use invite key: ' + result.token;
+  if ($('guestInviteQr')) $('guestInviteQr').innerHTML = result.qr_svg || '';
+  if ($('guestInviteBox')) $('guestInviteBox').hidden = false;
 });
+if ($('copyGuestLinkBtn')) {
+  $('copyGuestLinkBtn').addEventListener('click', () => {
+    if (!latestGuestInvite) return;
+    const text = latestGuestInvite.magic_link || latestGuestInvite.token;
+    navigator.clipboard?.writeText(text).then(() => msg('Copied 1-tap guest invite link!'));
+  });
+}
+if ($('copyGuestKeyBtn')) {
+  $('copyGuestKeyBtn').addEventListener('click', () => {
+    if (!latestGuestInvite) return;
+    navigator.clipboard?.writeText(latestGuestInvite.token).then(() => msg('Copied 1-use guest invite key!'));
+  });
+}
 $('deviceDiscovery').addEventListener('click', async ev => {
   const button = ev.target.closest('[data-save-device]');
   if (!button) return;
@@ -1856,6 +1987,16 @@ $('deviceDiscovery').addEventListener('click', async ev => {
   loadStreamDiagnostics().catch(e => msg(e.message));
 });
 $('pairedDevices').addEventListener('click', async ev => {
+  const permBtn = ev.target.closest('[data-toggle-perm]');
+  if (permBtn) {
+    const key = permBtn.dataset.togglePerm;
+    let cur = {};
+    try { cur = JSON.parse(permBtn.dataset.perms || '{}'); } catch (_) {}
+    cur[key] = !cur[key];
+    await post('/api/devices/permissions', { id: permBtn.dataset.devId, perms: cur }, `Updated ${key} permission live`);
+    loadStreamDiagnostics().catch(e => msg(e.message));
+    return;
+  }
   const button = ev.target.closest('[data-revoke-device]');
   if (!button) return;
   await post('/api/devices/revoke', { id: button.dataset.revokeDevice }, 'Device revoked');
@@ -2783,18 +2924,19 @@ function openPcFilePreviewWeb(pcPath, dispName) {
   pcPreviewCurrent = { path: pcPath, name: dispName || 'file' };
   $('pcPreviewTitle').textContent = dispName || pcPath;
   panel.hidden = false;
-  panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
   const ext = ((dispName || pcPath).split('.').pop() || '').toLowerCase();
   const pvUrl = `/api/pc/preview?path=${encodeURIComponent(pcPath)}`;
   const rawUrl = `/api/pc/preview?raw=1&path=${encodeURIComponent(pcPath)}`;
+  const liveVidUrl = `/api/pc/video-stream?path=${encodeURIComponent(pcPath)}`;
 
   if (['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'tif', 'tiff'].includes(ext)) {
-    body.innerHTML = `<img src="${pvUrl}" alt="${esc(dispName)}" style="max-width:100%;max-height:70vh;border-radius:10px;display:block;margin:0 auto">`;
+    body.innerHTML = `<img src="${pvUrl}" alt="${esc(dispName)}" style="max-width:100%;max-height:72vh;border-radius:10px;display:block;margin:0 auto">`;
     return;
   }
-  if (['mp4', 'm4v', 'webm', 'mov', 'mkv'].includes(ext)) {
-    body.innerHTML = `<video src="${rawUrl}" controls autoplay playsinline style="width:100%;max-height:70vh;border-radius:10px;background:#000"></video>`;
+  if (['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'wmv'].includes(ext)) {
+    const streamSrc = ['mkv', 'avi', 'wmv'].includes(ext) ? liveVidUrl : rawUrl;
+    body.innerHTML = `<video src="${streamSrc}" controls autoplay playsinline style="width:100%;max-height:72vh;border-radius:10px;background:#000"></video><p class="hint-line">Streaming directly from PC (no download required).</p>`;
     return;
   }
   if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'].includes(ext)) {
@@ -3037,6 +3179,52 @@ if ($('pcGrabSelBtn')) {
   });
 }
 
+async function loadPcOverview() {
+  if (!$('pcSpecMetrics')) return;
+  try {
+    const d = await api('/api/pc/overview');
+    if ($('pcOverviewTitle')) $('pcOverviewTitle').textContent = `${d.hostname || 'My PC'} · Live Specs`;
+    const battVal = d.battery_percent != null
+      ? `${d.battery_percent}%${d.battery_charging ? ' ⚡ Charging' : (d.battery_plugged ? ' 🔌 Plugged' : ' 🔋 Battery')}`
+      : 'Desktop AC';
+    const cpuVal = d.cpu_percent != null ? `${d.cpu_percent}%` : '—';
+    const ramVal = d.ram_total_gb != null ? `${d.ram_used_gb} / ${d.ram_total_gb} GB (${d.ram_percent}%)` : '—';
+    const mons = d.monitors || [];
+    const monVal = mons.length ? mons.map(m => `${m.width}×${m.height}`).join(' + ') : '1 Display';
+    $('pcSpecMetrics').innerHTML = `
+      <div class="metric"><small>Battery / Power</small><strong>${esc(battVal)}</strong></div>
+      <div class="metric"><small>CPU Load</small><strong>${esc(cpuVal)}</strong></div>
+      <div class="metric"><small>RAM Memory</small><strong>${esc(ramVal)}</strong></div>
+      <div class="metric"><small>Displays (${mons.length})</small><strong>${esc(monVal)}</strong></div>`;
+    const img = $('pcOverviewMonitorImg');
+    if (img) img.src = `/api/desktop?monitor=0&quality=720&t=${Date.now()}`;
+    const list = $('pcOpenWindowsList');
+    if (list) {
+      const wins = d.open_windows || [];
+      list.innerHTML = wins.length ? wins.map(w => `
+        <div class="toolbar" style="border-bottom:1px solid var(--line);padding:6px 0;">
+          <span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${w.active ? '🟢 ' : '🪟 '}${esc(w.title)}</span>
+          <button type="button" class="secondary small-btn" data-focus-hwnd="${w.hwnd}">Focus</button>
+        </div>`).join('') : '<p class="hint-line">No open windows detected.</p>';
+    }
+  } catch (err) {
+    if ($('pcOpenWindowsList')) $('pcOpenWindowsList').innerHTML = `<p class="hint-line">${esc(err.message)}</p>`;
+  }
+}
+if ($('pcOverviewRefresh')) $('pcOverviewRefresh').addEventListener('click', () => loadPcOverview());
+if ($('pcOverviewOpenMon1')) $('pcOverviewOpenMon1').addEventListener('click', () => openScreenInConsole('monitor:0', true));
+if ($('pcOverviewMon2Btn')) $('pcOverviewMon2Btn').addEventListener('click', () => openScreenInConsole('monitor:1', true));
+if ($('pcOverviewMonitorImg')) $('pcOverviewMonitorImg').addEventListener('click', () => openScreenInConsole('monitor:0', true));
+if ($('pcOverviewOpenFiles')) $('pcOverviewOpenFiles').addEventListener('click', () => switchPage('pcfiles'));
+if ($('pcOpenWindowsList')) {
+  $('pcOpenWindowsList').addEventListener('click', async (ev) => {
+    const btn = ev.target.closest('[data-focus-hwnd]');
+    if (!btn) return;
+    await post('/api/pc/focus-window', { hwnd: Number(btn.dataset.focusHwnd) }, 'Brought window to front');
+    setTimeout(loadPcOverview, 400);
+  });
+}
+
 function switchPage(nextPage) {
   if (page === 'desktop' && nextPage !== 'desktop' && desktopViewing) {
     stopDesktopStream();
@@ -3047,6 +3235,7 @@ function switchPage(nextPage) {
   page = nextPage;
   document.querySelectorAll('.page').forEach((p) => (p.hidden = p.id !== page));
   document.querySelectorAll('[data-page]').forEach((btn) => btn.classList.toggle('active', btn.dataset.page === page));
+  if (page === 'pcoverview') loadPcOverview();
   if (page === 'overview') {
     renderOverview();
     refreshLdplayer(false);
@@ -3261,9 +3450,30 @@ async function refresh() {
       $('humanHoldText').textContent = `Human touch active — holding worker(s) (${maxRem}s left before auto-resume)`;
     }
     $('sleepBadge').hidden = !data.sleep_guard_active;
-    document.body.classList.toggle('view-only', data.access_role === 'view');
-    $('viewOnlyBanner').hidden = data.access_role !== 'view';
-    if (data.access_role === 'view') desktopManual = false;
+    const perms = data.access_perms || {};
+    const isAdmin = data.access_role === 'control' || !!perms.admin;
+    const isViewOnly = !isAdmin && !perms.pc_control && !perms.bot_control && !perms.files;
+    document.body.classList.toggle('view-only', isViewOnly);
+    document.body.classList.toggle('guest-restricted', !isAdmin);
+    document.body.classList.toggle('guest-no-files', !isAdmin && !perms.files);
+    document.body.classList.toggle('guest-no-bot', !isAdmin && !perms.bot_control);
+    document.body.classList.toggle('guest-no-pc', !isAdmin && !perms.pc_control);
+    // If guest does NOT have CoC Bot permission, hide all CoC pages (BotFarm/Accounts/Strategy/Analytics/Logs/Diagnostics)
+    if (!isAdmin && !perms.bot_control && ['overview', 'accounts', 'strategy', 'analytics', 'logs', 'diagnostics'].includes(page)) {
+      switchPage('pcoverview');
+    }
+    if (!isAdmin && !perms.files && page === 'pcfiles') {
+      switchPage('desktop');
+    }
+    const vb = $('viewOnlyBanner');
+    if (vb) {
+      vb.hidden = isAdmin;
+      if (!isAdmin) {
+        const list = ['Screen Share', perms.pc_control && 'PC Control', perms.bot_control && 'CoC Bot', perms.files && 'PC Files'].filter(Boolean).join(' + ');
+        vb.textContent = `Guest Access (${list}) — managed by Main Admin.`;
+      }
+    }
+    if (!isAdmin && !perms.pc_control) desktopManual = false;
     $('footerText').textContent = `FarmBot ${data.version} · Verified ledger accounting`;
 
     const labels = data.accounts.map((a) => `${a.name} · ${a.serial}`);
@@ -3273,7 +3483,8 @@ async function refresh() {
     syncSelect('logSelect', [...labels, 'Host System Log (PC)'], [...serials, '__host__']);
     syncSelect('scope', data.periods);
 
-    if (page === 'overview') {
+    if (page === 'pcoverview') loadPcOverview();
+  if (page === 'overview') {
       renderOverview();
       refreshLdplayer(false);
     }
