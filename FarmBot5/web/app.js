@@ -2875,6 +2875,74 @@ async function loadPcFiles(dirPath = '') {
   }
 }
 
+async function searchPcFilesWeb() {
+  const box = $('pcFilesList');
+  const q = ($('pcFilesSearchInput')?.value || '').trim();
+  if (!box) return;
+  if (!q) {
+    if ($('pcFilesSearchClearBtn')) $('pcFilesSearchClearBtn').hidden = true;
+    loadPcFiles(pcFilesCurrentPath);
+    return;
+  }
+  if ($('pcFilesSearchClearBtn')) $('pcFilesSearchClearBtn').hidden = false;
+  $('pcFilesPath').textContent = `Search "${q}" in ${pcFilesCurrentPath || 'My PC'}`;
+  box.innerHTML = `<p class="hint-line">Searching PC for "${esc(q)}"...</p>`;
+  try {
+    const data = await api(`/api/pc/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(pcFilesCurrentPath)}`);
+    const entries = data.entries || [];
+    box.innerHTML = '';
+    if (!entries.length) {
+      box.innerHTML = `<p class="hint-line">No PC folders or files matched "${esc(q)}".</p>`;
+      return;
+    }
+    entries.forEach((e) => {
+      const row = document.createElement('div');
+      row.className = 'actions';
+      row.style.justifyContent = 'space-between';
+      row.style.borderBottom = '1px solid var(--line)';
+      row.style.padding = '8px 0';
+      const left = document.createElement('div');
+      left.style.cursor = e.is_dir ? 'pointer' : 'default';
+      left.style.flex = '1';
+      const sub = `${e.is_dir ? 'Folder' : formatFileSize(e.size)}${e.parent ? ' · ' + e.parent : ''}`;
+      left.innerHTML = `<strong>${e.is_dir ? '📁' : '📄'} ${esc(e.name)}</strong><br><small style="color:var(--muted)">${esc(sub)}</small>`;
+      if (e.is_dir) {
+        left.addEventListener('click', () => {
+          if ($('pcFilesSearchInput')) $('pcFilesSearchInput').value = '';
+          if ($('pcFilesSearchClearBtn')) $('pcFilesSearchClearBtn').hidden = true;
+          loadPcFiles(e.path);
+        });
+      }
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'small-btn';
+      btn.textContent = 'Copy to Phone';
+      btn.addEventListener('click', () => triggerCopyPcPathToPhone(e.path, e.name));
+      row.appendChild(left);
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
+  } catch (err) {
+    box.innerHTML = `<p class="hint-line">Search failed: ${esc(err.message)}</p>`;
+  }
+}
+
+if ($('pcFilesSearchBtn')) {
+  $('pcFilesSearchBtn').addEventListener('click', () => searchPcFilesWeb());
+}
+if ($('pcFilesSearchInput')) {
+  $('pcFilesSearchInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') searchPcFilesWeb();
+  });
+}
+if ($('pcFilesSearchClearBtn')) {
+  $('pcFilesSearchClearBtn').addEventListener('click', () => {
+    if ($('pcFilesSearchInput')) $('pcFilesSearchInput').value = '';
+    $('pcFilesSearchClearBtn').hidden = true;
+    loadPcFiles(pcFilesCurrentPath);
+  });
+}
+
 if ($('openPhoneVaultBtn')) {
   $('openPhoneVaultBtn').addEventListener('click', () => {
     if (window.FarmBotNative && typeof window.FarmBotNative.openPhoneVault === 'function') {

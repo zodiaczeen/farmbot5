@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 603
-APK_VERSION_NAME = '6.0.0-alpha4'
+APK_VERSION_CODE = 604
+APK_VERSION_NAME = '6.0.0-alpha5'
 _WOL_CACHE = None
 
 
@@ -2626,6 +2626,111 @@ class Controller:
             'entries': dirs + files,
         }
 
+    def pc_search_files(self, query, base_path='', limit=120):
+        """Fast bounded recursive search for matching PC folders and files."""
+        q_raw = (query or '').strip()
+        if not q_raw:
+            return {'query': '', 'base_path': base_path or '', 'truncated': False, 'entries': []}
+        terms = [t.lower() for t in q_raw.split() if t.strip()]
+        if not terms:
+            return {'query': '', 'base_path': base_path or '', 'truncated': False, 'entries': []}
+
+        limit = max(10, min(250, int(limit or 120)))
+        skip_dirs = {
+            '$recycle.bin', 'system volume information', 'windows', 'program files',
+            'program files (x86)', 'programdata', 'appdata', 'node_modules', '.git',
+            '.venv', 'venv', '__pycache__', 'build', 'dist', '.gradle', '.idea',
+            'recovery', 'perflogs', 'msocache',
+        }
+
+        roots = []
+        raw_base = (base_path or '').strip()
+        if raw_base:
+            bp = Path(raw_base)
+            if not bp.exists():
+                raise ValueError(f'Search folder not found: {raw_base}')
+            roots.append(bp.resolve())
+        else:
+            info = self.pc_drives()
+            seen_roots = set()
+            for sc in info.get('shortcuts', []):
+                p = Path(sc['path']).resolve()
+                key = str(p).lower()
+                if key not in seen_roots and p.is_dir():
+                    seen_roots.add(key)
+                    roots.append(p)
+            for drv in info.get('drives', []):
+                p = Path(drv['path']).resolve()
+                key = str(p).lower()
+                # Skip scanning C:\ root blindly if user home/shortcuts already cover user files; scan D:\, E:\, etc.
+                if key in seen_roots or key == 'c:\\':
+                    continue
+                seen_roots.add(key)
+                roots.append(p)
+
+        deadline = time.monotonic() + 3.5
+        results_dirs = []
+        results_files = []
+        visited = set()
+        truncated = False
+        queue = collections.deque([(r, 0) for r in roots])
+        max_depth = 7 if raw_base else 5
+
+        while queue:
+            if time.monotonic() > deadline or (len(results_dirs) + len(results_files)) >= limit:
+                truncated = True
+                break
+            cur_dir, depth = queue.popleft()
+            cur_key = str(cur_dir).lower()
+            if cur_key in visited:
+                continue
+            visited.add(cur_key)
+            try:
+                with os.scandir(str(cur_dir)) as it:
+                    for entry in it:
+                        if time.monotonic() > deadline or (len(results_dirs) + len(results_files)) >= limit:
+                            truncated = True
+                            break
+                        name = entry.name
+                        low = name.lower()
+                        try:
+                            is_dir = entry.is_dir(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if is_dir and low in skip_dirs:
+                            continue
+                        if all(t in low for t in terms):
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                                item = {
+                                    'name': name,
+                                    'path': entry.path,
+                                    'parent': str(cur_dir),
+                                    'is_dir': is_dir,
+                                    'size': 0 if is_dir else int(st.st_size),
+                                    'mtime': int(st.st_mtime),
+                                    'ext': '' if is_dir else Path(name).suffix.lower().lstrip('.'),
+                                }
+                                if is_dir:
+                                    results_dirs.append(item)
+                                else:
+                                    results_files.append(item)
+                            except OSError:
+                                pass
+                        if is_dir and depth < max_depth:
+                            queue.append((Path(entry.path), depth + 1))
+            except OSError:
+                continue
+
+        results_dirs.sort(key=lambda x: x['name'].lower())
+        results_files.sort(key=lambda x: x['name'].lower())
+        return {
+            'query': q_raw,
+            'base_path': raw_base,
+            'truncated': truncated,
+            'entries': (results_dirs + results_files)[:limit],
+        }
+
     def pc_active_selection(self):
         """Detect currently selected file(s)/folder(s) in Windows File Explorer or Clipboard."""
         if os.name != 'nt':
@@ -3007,6 +3112,12 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/pc/files':
                 dir_path = q.get('path', [''])[0]
                 self.send(200, c.pc_list_files(dir_path))
+                return
+            if path == '/api/pc/search':
+                query = q.get('q', [''])[0]
+                dir_path = q.get('path', [''])[0]
+                limit = int(q.get('limit', ['120'])[0])
+                self.send(200, c.pc_search_files(query, base_path=dir_path, limit=limit))
                 return
             if path == '/api/pc/selection':
                 self.send(200, c.pc_active_selection())
@@ -3453,6 +3564,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if use_video_enc:
             _fc().ensure_1ms_timer()
+            _fc().set_stream_display_awake(+1)
             presets_h264 = {
                 '1080u': (1920, 1080, 14000),
                 '1080': (1920, 1080, 8500),
@@ -3573,6 +3685,7 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             finally:
+                _fc().set_stream_display_awake(-1)
                 closed.set()
             return
 

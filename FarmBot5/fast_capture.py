@@ -14,7 +14,61 @@ import numpy as np
 
 _DPI_DONE = False
 _TIMER_1MS = False
+_GDI_SIGS_DONE = False
 _WIN32_LOCK = threading.Lock()
+_DISPLAY_AWAKE_REFS = 0
+
+
+def _init_gdi_signatures():
+    """Set exact 64-bit Win32 HANDLE argtypes/restypes to prevent signed 32-bit HDC truncation."""
+    global _GDI_SIGS_DONE
+    if _GDI_SIGS_DONE or os.name != 'nt':
+        return
+    _GDI_SIGS_DONE = True
+    try:
+        u32 = ctypes.windll.user32
+        g32 = ctypes.windll.gdi32
+        u32.GetDC.argtypes = [wt.HWND]
+        u32.GetDC.restype = wt.HDC
+        u32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+        u32.ReleaseDC.restype = ctypes.c_int
+        u32.PrintWindow.argtypes = [wt.HWND, wt.HDC, wt.UINT]
+        u32.PrintWindow.restype = wt.BOOL
+        g32.CreateCompatibleDC.argtypes = [wt.HDC]
+        g32.CreateCompatibleDC.restype = wt.HDC
+        g32.CreateCompatibleBitmap.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
+        g32.CreateCompatibleBitmap.restype = wt.HBITMAP
+        g32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+        g32.SelectObject.restype = wt.HGDIOBJ
+        g32.BitBlt.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.HDC, ctypes.c_int, ctypes.c_int, wt.DWORD]
+        g32.BitBlt.restype = wt.BOOL
+        g32.GetDIBits.argtypes = [wt.HDC, wt.HBITMAP, wt.UINT, wt.UINT, ctypes.c_void_p, ctypes.c_void_p, wt.UINT]
+        g32.GetDIBits.restype = ctypes.c_int
+        g32.DeleteObject.argtypes = [wt.HGDIOBJ]
+        g32.DeleteObject.restype = wt.BOOL
+        g32.DeleteDC.argtypes = [wt.HDC]
+        g32.DeleteDC.restype = wt.BOOL
+    except Exception:
+        pass
+
+
+def set_stream_display_awake(delta):
+    """Ref-counted Windows keep-display-awake guard while Live Console is streaming."""
+    global _DISPLAY_AWAKE_REFS
+    if os.name != 'nt':
+        return
+    with _WIN32_LOCK:
+        _DISPLAY_AWAKE_REFS = max(0, _DISPLAY_AWAKE_REFS + int(delta))
+        try:
+            k32 = ctypes.windll.kernel32
+            if _DISPLAY_AWAKE_REFS > 0:
+                # ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED
+                k32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000002)
+            else:
+                # ES_CONTINUOUS (restore normal Windows power policy)
+                k32.SetThreadExecutionState(0x80000000)
+        except Exception:
+            pass
 _DXGI_LOCK = threading.Lock()
 _DXGI_CAMS = {}
 _DXGI_LAST = {}
@@ -233,6 +287,7 @@ def capture_monitor_bgra_into(monitor_index=0, reuse=None):
     if os.name != 'nt':
         raise ValueError('Windows capture unavailable')
     ensure_dpi_v2()
+    _init_gdi_signatures()
     mons = list_monitors()
     if not mons:
         raise ValueError('No monitors detected')
@@ -246,7 +301,7 @@ def capture_monitor_bgra_into(monitor_index=0, reuse=None):
 
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
-    hdc_screen = user32.GetDC(0)
+    hdc_screen = user32.GetDC(None)
     if not hdc_screen:
         raise ValueError('Desktop capture unavailable (screen locked or headless session)')
     hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
@@ -255,7 +310,9 @@ def capture_monitor_bgra_into(monitor_index=0, reuse=None):
     try:
         ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT)
         if not ok:
-            raise ValueError('BitBlt capture failed (Windows desktop may be locked)')
+            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY)
+        if not ok:
+            raise ValueError('PC screen is locked — unlock Windows on PC to view live screen (PC Files still work)')
         bmi = BITMAPINFO()
         bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
         bmi.bmiHeader.biWidth = w
@@ -272,7 +329,7 @@ def capture_monitor_bgra_into(monitor_index=0, reuse=None):
         gdi32.SelectObject(hdc_mem, old)
         gdi32.DeleteObject(hbmp)
         gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(0, hdc_screen)
+        user32.ReleaseDC(None, hdc_screen)
 
 
 def capture_hwnd_bgra_into(hwnd, reuse=None):
@@ -280,6 +337,7 @@ def capture_hwnd_bgra_into(hwnd, reuse=None):
     if os.name != 'nt' or not hwnd:
         return None
     ensure_dpi_v2()
+    _init_gdi_signatures()
     user32 = ctypes.windll.user32
     gdi32 = ctypes.windll.gdi32
     if user32.IsIconic(hwnd):

@@ -10,12 +10,15 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.InputType;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -62,6 +65,10 @@ public class PhoneVaultActivity extends Activity {
     private File vaultSubDir = null;
 
     private Button tabPcBtn, tabVaultBtn, tabBinBtn;
+    private LinearLayout searchBarRow;
+    private EditText searchInput;
+    private Button searchGoBtn, searchClearBtn;
+    private String currentSearchQuery = "";
     private LinearLayout transferBar;
     private TextView transferText;
     private ProgressBar transferProg;
@@ -96,6 +103,7 @@ public class PhoneVaultActivity extends Activity {
 
         root.addView(buildTopBar());
         root.addView(buildTabRow());
+        root.addView(buildSearchBar());
         root.addView(buildTransferBar());
         root.addView(buildSubHeader());
 
@@ -199,6 +207,125 @@ public class PhoneVaultActivity extends Activity {
         return row;
     }
 
+    private LinearLayout buildSearchBar() {
+        searchBarRow = new LinearLayout(this);
+        searchBarRow.setOrientation(LinearLayout.HORIZONTAL);
+        searchBarRow.setGravity(Gravity.CENTER_VERTICAL);
+        searchBarRow.setPadding(dp(12), dp(6), dp(12), dp(2));
+
+        searchInput = new EditText(this);
+        searchInput.setHint("Search PC folders & files...");
+        searchInput.setHintTextColor(TEXT_MUTED);
+        searchInput.setTextColor(TEXT_MAIN);
+        searchInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        searchInput.setSingleLine(true);
+        searchInput.setInputType(InputType.TYPE_CLASS_TEXT);
+        searchInput.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        searchInput.setBackground(box(CARD_BG, CARD_LINE, 8));
+        searchInput.setPadding(dp(10), dp(7), dp(10), dp(7));
+        searchInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (actionId == EditorInfo.IME_ACTION_SEARCH || actionId == EditorInfo.IME_ACTION_DONE) {
+                runSearch();
+                return true;
+            }
+            return false;
+        });
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ilp.rightMargin = dp(6);
+        searchBarRow.addView(searchInput, ilp);
+
+        searchGoBtn = smallBtn("Search", PURPLE, Color.WHITE);
+        searchGoBtn.setOnClickListener(v -> runSearch());
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        glp.rightMargin = dp(4);
+        searchBarRow.addView(searchGoBtn, glp);
+
+        searchClearBtn = smallBtn("✕", CARD_BG, TEXT_MUTED);
+        searchClearBtn.setVisibility(View.GONE);
+        searchClearBtn.setOnClickListener(v -> {
+            currentSearchQuery = "";
+            searchInput.setText("");
+            searchClearBtn.setVisibility(View.GONE);
+            reloadCurrentTab();
+        });
+        searchBarRow.addView(searchClearBtn);
+        return searchBarRow;
+    }
+
+    private void runSearch() {
+        currentSearchQuery = searchInput.getText() == null ? "" : searchInput.getText().toString().trim();
+        searchClearBtn.setVisibility(currentSearchQuery.isEmpty() ? View.GONE : View.VISIBLE);
+        if (currentSearchQuery.isEmpty()) {
+            reloadCurrentTab();
+            return;
+        }
+        if ("pc".equals(activeTab)) {
+            searchPcFiles(currentSearchQuery);
+        } else if ("vault".equals(activeTab)) {
+            renderVault();
+        } else {
+            renderBin();
+        }
+    }
+
+    private void searchPcFiles(String query) {
+        upBtn.setVisibility(View.GONE);
+        String scope = pcCurrentPath.isEmpty() ? "My PC" : pcCurrentPath;
+        pathLabel.setText("Search \"" + query + "\" in " + scope);
+        actionHeaderBtn.setVisibility(View.VISIBLE);
+        actionHeaderBtn.setText("Clear Search");
+        actionHeaderBtn.setBackground(box(CARD_BG, CARD_LINE, 8));
+        actionHeaderBtn.setTextColor(TEXT_MAIN);
+        actionHeaderBtn.setOnClickListener(v -> {
+            currentSearchQuery = "";
+            searchInput.setText("");
+            searchClearBtn.setVisibility(View.GONE);
+            loadPcFolder(pcCurrentPath);
+        });
+
+        listContainer.removeAllViews();
+        addInfoBanner("Searching PC for \"" + query + "\"...");
+
+        new Thread(() -> {
+            try {
+                String ep = "/api/pc/search?q=" + URLEncoder.encode(query, "UTF-8")
+                    + "&path=" + URLEncoder.encode(pcCurrentPath, "UTF-8");
+                JSONObject j = FarmBotApi.getJson(PhoneVaultActivity.this, ep);
+                ui.post(() -> renderPcSearchResults(j));
+            } catch (Exception e) {
+                ui.post(() -> {
+                    listContainer.removeAllViews();
+                    addInfoBanner("Search failed: " + e.getMessage());
+                });
+            }
+        }, "FarmBot6-PcSearch").start();
+    }
+
+    private void renderPcSearchResults(JSONObject j) {
+        listContainer.removeAllViews();
+        JSONArray entries = j.optJSONArray("entries");
+        if (entries == null || entries.length() == 0) {
+            addInfoBanner("No PC folders or files matched \"" + j.optString("query", "") + "\".");
+            return;
+        }
+        boolean trunc = j.optBoolean("truncated", false);
+        addSectionTitle("FOUND " + entries.length() + (trunc ? "+" : "") + " MATCHING ITEMS");
+        for (int i = 0; i < entries.length(); i++) {
+            JSONObject e = entries.optJSONObject(i);
+            if (e == null) continue;
+            String name = e.optString("name", "");
+            String p = e.optString("path", "");
+            String parent = e.optString("parent", "");
+            boolean isDir = e.optBoolean("is_dir", false);
+            long sz = e.optLong("size", 0L);
+            String icon = isDir ? "📁 " : fileIcon(name);
+            String sub = (isDir ? "Folder" : VaultManager.formatBytes(sz))
+                + (parent.isEmpty() ? "" : (" · " + parent));
+            addPcRow(icon + name, sub, isDir, name, p);
+        }
+    }
+
     private LinearLayout buildTransferBar() {
         transferBar = new LinearLayout(this);
         transferBar.setOrientation(LinearLayout.VERTICAL);
@@ -250,6 +377,13 @@ public class PhoneVaultActivity extends Activity {
 
     private void selectTab(String tab) {
         activeTab = tab;
+        currentSearchQuery = "";
+        if (searchInput != null) {
+            searchInput.setText("");
+            searchInput.setHint("pc".equals(tab) ? "Search PC folders & files..." : "Filter saved files...");
+        }
+        if (searchClearBtn != null) searchClearBtn.setVisibility(View.GONE);
+        if (searchBarRow != null) searchBarRow.setVisibility("bin".equals(tab) ? View.GONE : View.VISIBLE);
         styleTab(tabPcBtn, "pc".equals(tab));
         styleTab(tabVaultBtn, "vault".equals(tab));
         styleTab(tabBinBtn, "bin".equals(tab));
@@ -508,7 +642,14 @@ public class PhoneVaultActivity extends Activity {
         boolean atRoot = (vaultSubDir == null);
 
         upBtn.setVisibility(atRoot ? View.GONE : View.VISIBLE);
-        List<VaultManager.VaultItem> items = VaultManager.listDir(this, targetDir, false);
+        List<VaultManager.VaultItem> allItems = VaultManager.listDir(this, targetDir, false);
+        List<VaultManager.VaultItem> items = new java.util.ArrayList<>();
+        String filterLow = currentSearchQuery == null ? "" : currentSearchQuery.trim().toLowerCase(Locale.US);
+        for (VaultManager.VaultItem it : allItems) {
+            if (filterLow.isEmpty() || it.name.toLowerCase(Locale.US).contains(filterLow)) {
+                items.add(it);
+            }
+        }
         long totalSz = VaultManager.computeSize(targetDir);
         pathLabel.setText(atRoot
             ? "Permanent Local Vault · " + items.size() + " items · " + VaultManager.formatBytes(totalSz)
