@@ -1,10 +1,8 @@
-name = "farmbot6-sync"
+﻿name = "farmbot6-sync"
 main = "worker.js"
 compatibility_date = "2026-01-01"
 workers_dev = true
 
-# After creating your free KV namespace (`npx wrangler kv namespace create FARMBOT_KV`),
-# paste its id below (or bind FARMBOT_KV directly in the Cloudflare Workers Dashboard):
-# [[kv_namespaces]]
-# binding = "FARMBOT_KV"
-# id = "YOUR_KV_NAMESPACE_ID"
+[[kv_namespaces]]
+binding = "FARMBOT_KV"
+id = "30cb3c848bd5422da22b871b63370a7e"

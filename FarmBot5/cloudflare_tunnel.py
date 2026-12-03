@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import ssl
 import subprocess
 import threading
 import time
@@ -19,6 +20,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 TRY_URL_RE = re.compile(r'https://[a-z0-9-]+\.trycloudflare\.com', re.IGNORECASE)
+
+
+def _tls_context():
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
 
 
 def find_cloudflared():
@@ -35,10 +44,10 @@ def publish_sync_url(sync_url, sync_secret, tunnel_url):
     tu = str(tunnel_url or '').strip().rstrip('/')
     if not su or not sk or not tu:
         return False, 'Sync URL or secret not configured'
-    payload = json.dumps({'url': tu}).encode('utf-8')
+    payload_str = json.dumps({'url': tu})
     req = urllib.request.Request(
         su + '/update',
-        data=payload,
+        data=payload_str.encode('utf-8'),
         headers={
             'Content-Type': 'application/json',
             'Authorization': 'Bearer ' + sk,
@@ -47,9 +56,32 @@ def publish_sync_url(sync_url, sync_secret, tunnel_url):
         method='POST',
     )
     try:
-        with urllib.request.urlopen(req, timeout=8) as r:
+        with urllib.request.urlopen(req, timeout=8, context=_tls_context()) as r:
             return (200 <= r.status < 300), ''
     except Exception as exc:
+        # Fallback to Windows built-in curl.exe (uses up-to-date Windows Schannel CA store with full TLS verification)
+        curl = shutil.which('curl.exe') or shutil.which('curl')
+        if curl:
+            try:
+                r = subprocess.run(
+                    [
+                        curl, '-fsS', '--max-time', '8', '-X', 'POST', su + '/update',
+                        '-H', 'Content-Type: application/json',
+                        '-H', 'Authorization: Bearer ' + sk,
+                        '-H', 'User-Agent: FarmBot6/6.0',
+                        '--data-binary', '@-',
+                    ],
+                    input=payload_str,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if r.returncode == 0:
+                    return True, ''
+                return False, (r.stderr or r.stdout or str(exc)).strip()[:200]
+            except Exception as exc2:
+                return False, str(exc2)
         return False, str(exc)
 
 
