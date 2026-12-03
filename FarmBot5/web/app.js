@@ -2793,6 +2793,127 @@ function desktopFrame() {
 }
 
 // Navigation & Global Event Delegation
+let pcFilesCurrentPath = '';
+let pcFilesParentPath = '';
+
+function formatFileSize(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function triggerCopyPcPathToPhone(pcPath, dispName) {
+  if (window.FarmBotNative && typeof window.FarmBotNative.copyFromPc === 'function') {
+    window.FarmBotNative.copyFromPc(pcPath, dispName || 'item');
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = `/api/pc/download?path=${encodeURIComponent(pcPath)}`;
+  a.download = dispName || 'download';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+async function loadPcFiles(dirPath = '') {
+  const box = $('pcFilesList');
+  if (!box) return;
+  pcFilesCurrentPath = dirPath || '';
+  $('pcFilesPath').textContent = pcFilesCurrentPath || 'My PC Drives & Quick Folders';
+  $('pcFilesUpBtn').hidden = !pcFilesCurrentPath;
+  $('pcCopyCurDirBtn').hidden = !pcFilesCurrentPath;
+  box.innerHTML = '<p class="hint-line">Loading PC directory...</p>';
+  try {
+    const url = pcFilesCurrentPath
+      ? `/api/pc/files?path=${encodeURIComponent(pcFilesCurrentPath)}`
+      : '/api/pc/drives';
+    const data = await api(url);
+    pcFilesParentPath = data.parent || '';
+    box.innerHTML = '';
+    const rows = [];
+    if (!pcFilesCurrentPath) {
+      (data.shortcuts || []).forEach((s) => rows.push({ name: s.name, path: s.path, is_dir: true, sub: s.path, icon: '📁' }));
+      (data.drives || []).forEach((d) => rows.push({
+        name: d.name, path: d.path, is_dir: true,
+        sub: d.total ? `${formatFileSize(d.free)} free of ${formatFileSize(d.total)}` : d.path, icon: '💾',
+      }));
+    } else {
+      (data.entries || []).forEach((e) => rows.push({
+        name: e.name, path: e.path, is_dir: !!e.is_dir,
+        sub: e.is_dir ? 'Folder · Click to open' : formatFileSize(e.size),
+        icon: e.is_dir ? '📁' : '📄',
+      }));
+    }
+    if (!rows.length) {
+      box.innerHTML = '<p class="hint-line">Folder is empty.</p>';
+      return;
+    }
+    rows.forEach((r) => {
+      const row = document.createElement('div');
+      row.className = 'actions';
+      row.style.justifyContent = 'space-between';
+      row.style.borderBottom = '1px solid var(--line)';
+      row.style.padding = '8px 0';
+      const left = document.createElement('div');
+      left.style.cursor = r.is_dir ? 'pointer' : 'default';
+      left.style.flex = '1';
+      left.innerHTML = `<strong>${r.icon} ${esc(r.name)}</strong><br><small style="color:var(--muted)">${esc(r.sub)}</small>`;
+      if (r.is_dir) left.addEventListener('click', () => loadPcFiles(r.path));
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'small-btn';
+      btn.textContent = 'Copy to Phone';
+      btn.addEventListener('click', () => triggerCopyPcPathToPhone(r.path, r.name));
+      row.appendChild(left);
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
+  } catch (err) {
+    box.innerHTML = `<p class="hint-line">Failed to browse PC: ${esc(err.message)}</p>`;
+  }
+}
+
+if ($('openPhoneVaultBtn')) {
+  $('openPhoneVaultBtn').addEventListener('click', () => {
+    if (window.FarmBotNative && typeof window.FarmBotNative.openPhoneVault === 'function') {
+      window.FarmBotNative.openPhoneVault('vault');
+    } else {
+      toast('Phone Vault is available inside the Android APK (permanent offline storage).');
+    }
+  });
+}
+if ($('pcFilesUpBtn')) {
+  $('pcFilesUpBtn').addEventListener('click', () => loadPcFiles(pcFilesParentPath));
+}
+if ($('pcFilesRefreshBtn')) {
+  $('pcFilesRefreshBtn').addEventListener('click', () => loadPcFiles(pcFilesCurrentPath));
+}
+if ($('pcCopyCurDirBtn')) {
+  $('pcCopyCurDirBtn').addEventListener('click', () => {
+    if (!pcFilesCurrentPath) return;
+    const parts = pcFilesCurrentPath.replace(/[\\/]+$/, '').split(/[\\/]/);
+    triggerCopyPcPathToPhone(pcFilesCurrentPath, parts[parts.length - 1] || 'Folder');
+  });
+}
+if ($('pcGrabSelBtn')) {
+  $('pcGrabSelBtn').addEventListener('click', async () => {
+    try {
+      const res = await api('/api/pc/selection');
+      const items = res.items || [];
+      if (!items.length) {
+        toast('No file/folder selected in Windows Explorer (or press Ctrl+C on PC).');
+        return;
+      }
+      items.forEach((it) => triggerCopyPcPathToPhone(it.path, it.name));
+      toast(`Copying ${items.length} selected item(s) to Phone!`);
+    } catch (err) {
+      toast('Selection check failed: ' + err.message);
+    }
+  });
+}
+
 function switchPage(nextPage) {
   if (page === 'desktop' && nextPage !== 'desktop' && desktopViewing) {
     stopDesktopStream();
@@ -2820,6 +2941,7 @@ function switchPage(nextPage) {
       if (desktopViewing) startDesktopView();
     });
   }
+  if (page === 'pcfiles') loadPcFiles(pcFilesCurrentPath);
   if (page === 'logs') refreshCaptureGallery(false);
   if (page === 'diagnostics') loadDiagnostics(false);
   refresh();

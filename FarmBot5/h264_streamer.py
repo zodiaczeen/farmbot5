@@ -1,14 +1,15 @@
-"""Zero-latency Annex-B H.264 encoder for OSLink-grade 30 FPS 1080p WebCodecs streaming.
+"""Zero-latency Annex-B H.264 & HEVC (H.265) hardware encoder for razor-sharp 1080p 60 FPS streaming.
 
-Pipes raw BGR frames into libx264 (-preset ultrafast -tune zerolatency -profile:v baseline
--bf 0 -x264-params repeat-headers=1:annexb=1:aud=1) and emits individual H.264 Access Units
-tagged as keyframe (0x01) or delta (0x00) at ~10 KB/frame (~2.5 Mbps for 1080p 30 FPS).
+Automatically picks the sharpest available GPU encoder:
+- HEVC (H.265): hevc_nvenc -> hevc_qsv (Main profile, async_depth=1, ~45% sharper text per Mbps)
+- H.264 (AVC):  h264_nvenc -> h264_qsv (High profile CABAC + 8x8, async_depth=1) -> libx264 High
+
+Emits individual Annex-B Access Units framed as [is_key(1B)][ts_ms(4B)][AU bytes].
 """
 import os
 import shutil
 import struct
 import subprocess
-import threading
 import time
 from pathlib import Path
 import cv2
@@ -16,8 +17,9 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-AUD_MARKER = b'\x00\x00\x00\x01\x09'
-_QSV_CACHE = None
+AUD_H264 = b'\x00\x00\x00\x01\x09'
+AUD_HEVC = b'\x00\x00\x00\x01\x46'
+_PROBE_CACHE = {}
 
 
 def find_ffmpeg():
@@ -37,61 +39,114 @@ def find_ffmpeg():
     return ''
 
 
-def _qsv_available(ffmpeg_exe):
-    global _QSV_CACHE
-    if _QSV_CACHE is not None:
-        return _QSV_CACHE
+def _probe_backend(ffmpeg_exe, backend):
+    key = (ffmpeg_exe, backend)
+    if key in _PROBE_CACHE:
+        return _PROBE_CACHE[key]
     try:
+        if backend == 'hevc_nvenc':
+            args = [
+                '-pix_fmt', 'nv12', '-c:v', 'hevc_nvenc', '-preset', 'p4',
+                '-tune', 'ull', '-profile:v', 'main', '-bf', '0', '-aud', '1',
+                '-zerolatency', '1', '-f', 'hevc', 'pipe:1',
+            ]
+            aud = AUD_HEVC
+        elif backend == 'hevc_qsv':
+            args = [
+                '-pix_fmt', 'nv12', '-c:v', 'hevc_qsv', '-preset', 'faster',
+                '-profile:v', 'main', '-async_depth', '1', '-look_ahead', '0',
+                '-bf', '0', '-aud', '1', '-f', 'hevc', 'pipe:1',
+            ]
+            aud = AUD_HEVC
+        elif backend == 'h264_nvenc':
+            args = [
+                '-pix_fmt', 'nv12', '-c:v', 'h264_nvenc', '-preset', 'p4',
+                '-tune', 'ull', '-profile:v', 'high', '-bf', '0', '-aud', '1',
+                '-zerolatency', '1', '-f', 'h264', 'pipe:1',
+            ]
+            aud = AUD_H264
+        elif backend == 'h264_qsv':
+            args = [
+                '-pix_fmt', 'nv12', '-c:v', 'h264_qsv', '-preset', 'faster',
+                '-profile:v', 'high', '-async_depth', '1', '-look_ahead', '0',
+                '-bf', '0', '-aud', '1', '-f', 'h264', 'pipe:1',
+            ]
+            aud = AUD_H264
+        else:
+            _PROBE_CACHE[key] = False
+            return False
         r = subprocess.run(
             [
                 ffmpeg_exe, '-hide_banner', '-loglevel', 'error',
-                '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=15:d=0.15',
-                '-pix_fmt', 'nv12', '-c:v', 'h264_qsv', '-preset', 'veryfast',
-                '-low_power', '1', '-profile:v', 'baseline', '-bf', '0', '-aud', '1',
-                '-f', 'h264', 'pipe:1',
+                '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=15:d=0.2',
+                *args,
             ],
             capture_output=True,
-            timeout=5,
+            timeout=6,
             creationflags=CREATE_NO_WINDOW,
         )
-        _QSV_CACHE = (r.returncode == 0 and AUD_MARKER in r.stdout)
+        ok = (r.returncode == 0 and aud in r.stdout)
     except Exception:
-        _QSV_CACHE = False
-    return _QSV_CACHE
+        ok = False
+    _PROBE_CACHE[key] = ok
+    return ok
 
 
-def _is_keyframe_au(au_bytes):
-    """Detect IDR slice (NAL type 5) inside an Annex-B Access Unit."""
+def select_backend(ffmpeg_exe, requested_codec='h264'):
+    """Pick the best hardware encoder for requested_codec ('hevc' or 'h264')."""
+    req = (requested_codec or 'h264').lower()
+    if req in ('hevc', 'h265'):
+        for cand in ('hevc_nvenc', 'hevc_qsv'):
+            if _probe_backend(ffmpeg_exe, cand):
+                return cand, 'hevc'
+    for cand in ('h264_nvenc', 'h264_qsv'):
+        if _probe_backend(ffmpeg_exe, cand):
+            return cand, 'h264'
+    return 'libx264', 'h264'
+
+
+def _is_keyframe_au(au_bytes, codec='h264'):
+    """Detect IDR/CRA keyframe NAL inside an Annex-B Access Unit (H.264 or HEVC)."""
     pos = 0
     n = len(au_bytes)
+    is_hevc = (codec == 'hevc')
     while pos < n - 4:
         idx = au_bytes.find(b'\x00\x00\x01', pos)
         if idx < 0 or idx + 3 >= n:
             break
-        nal_type = au_bytes[idx + 3] & 0x1F
-        if nal_type == 5:
-            return True
+        b = au_bytes[idx + 3]
+        if is_hevc:
+            nal_type = (b >> 1) & 0x3F
+            if nal_type in (19, 20, 21):  # IDR_W_RADL, IDR_N_LP, CRA_NUT
+                return True
+        else:
+            nal_type = b & 0x1F
+            if nal_type == 5:  # H.264 IDR slice
+                return True
         pos = idx + 3
     return False
 
 
 class H264Encoder:
-    """Persistent zero-latency H.264 Annex-B encoder using I420 YUV pipe (186+ FPS throughput)."""
+    """Persistent zero-latency H.264 High / HEVC Main GPU Annex-B encoder."""
 
-    def __init__(self, width, height, fps=60, bitrate_kbps=2800):
+    def __init__(self, width, height, fps=60, bitrate_kbps=8500, codec='h264'):
         self.ffmpeg = find_ffmpeg()
         if not self.ffmpeg:
-            raise RuntimeError('ffmpeg not available for H.264 streaming')
+            raise RuntimeError('ffmpeg not available for video streaming')
         self.width = int(width) & ~1
         self.height = int(height) & ~1
         self.fps = max(5, min(60, int(fps)))
-        self.bitrate = max(350, min(8000, int(bitrate_kbps)))
-        self.maxrate = int(self.bitrate * 1.25)
-        self.bufsize = max(300, int(self.bitrate * 0.5))
+        self.bitrate = max(350, min(25000, int(bitrate_kbps)))
+        self.maxrate = int(self.bitrate * 1.45)
+        self.bufsize = max(500, int(self.bitrate * 0.75))
+        self.gop = max(self.fps, min(180, self.fps * 3))
         self.closed = False
         self.start_ts = time.monotonic()
 
-        use_qsv = _qsv_available(self.ffmpeg)
+        self.backend, self.active_codec = select_backend(self.ffmpeg, codec)
+        self.aud_marker = AUD_HEVC if self.active_codec == 'hevc' else AUD_H264
+
         base = [
             self.ffmpeg,
             '-hide_banner', '-loglevel', 'error',
@@ -101,42 +156,110 @@ class H264Encoder:
             '-r', str(self.fps),
             '-i', 'pipe:0',
         ]
-        if use_qsv:
+        color_tags = [
+            '-color_range', 'tv',
+            '-colorspace', 'bt470bg',
+            '-color_primaries', 'bt709',
+            '-color_trc', 'bt709',
+        ]
+
+        if self.backend == 'hevc_nvenc':
             cmd = base + [
                 '-pix_fmt', 'nv12',
-                '-c:v', 'h264_qsv',
-                '-preset', 'veryfast',
-                '-low_power', '1',
-                '-profile:v', 'baseline',
+                '-c:v', 'hevc_nvenc',
+                '-preset', 'p4',
+                '-tune', 'ull',
+                '-profile:v', 'main',
+                '-rc', 'vbr',
+                '-b:v', f'{self.bitrate}k',
+                '-maxrate', f'{self.maxrate}k',
+                '-bufsize', f'{self.bufsize}k',
                 '-bf', '0',
-                '-g', str(self.fps),
-                '-keyint_min', str(self.fps),
+                '-g', str(self.gop),
+                '-aud', '1',
+                '-zerolatency', '1',
+                '-repeat-headers', '1',
+                *color_tags,
+                '-f', 'hevc',
+                'pipe:1',
+            ]
+        elif self.backend == 'hevc_qsv':
+            cmd = base + [
+                '-pix_fmt', 'nv12',
+                '-c:v', 'hevc_qsv',
+                '-preset', 'faster',
+                '-profile:v', 'main',
+                '-async_depth', '1',
+                '-look_ahead', '0',
+                '-bf', '0',
+                '-g', str(self.gop),
                 '-aud', '1',
                 '-b:v', f'{self.bitrate}k',
                 '-maxrate', f'{self.maxrate}k',
                 '-bufsize', f'{self.bufsize}k',
+                *color_tags,
+                '-f', 'hevc',
+                'pipe:1',
+            ]
+        elif self.backend == 'h264_nvenc':
+            cmd = base + [
+                '-pix_fmt', 'nv12',
+                '-c:v', 'h264_nvenc',
+                '-preset', 'p4',
+                '-tune', 'ull',
+                '-profile:v', 'high',
+                '-rc', 'vbr',
+                '-b:v', f'{self.bitrate}k',
+                '-maxrate', f'{self.maxrate}k',
+                '-bufsize', f'{self.bufsize}k',
+                '-bf', '0',
+                '-g', str(self.gop),
+                '-aud', '1',
+                '-zerolatency', '1',
+                '-repeat-headers', '1',
+                *color_tags,
+                '-f', 'h264',
+                'pipe:1',
+            ]
+        elif self.backend == 'h264_qsv':
+            cmd = base + [
+                '-pix_fmt', 'nv12',
+                '-c:v', 'h264_qsv',
+                '-preset', 'faster',
+                '-profile:v', 'high',
+                '-async_depth', '1',
+                '-look_ahead', '0',
+                '-bf', '0',
+                '-g', str(self.gop),
+                '-aud', '1',
+                '-b:v', f'{self.bitrate}k',
+                '-maxrate', f'{self.maxrate}k',
+                '-bufsize', f'{self.bufsize}k',
+                *color_tags,
                 '-f', 'h264',
                 'pipe:1',
             ]
         else:
             cmd = base + [
                 '-c:v', 'libx264',
-                '-preset', 'ultrafast',
+                '-preset', 'veryfast',
                 '-tune', 'zerolatency',
-                '-threads', '2',
-                '-profile:v', 'baseline',
+                '-threads', '4',
+                '-profile:v', 'high',
                 '-level', '4.2',
                 '-pix_fmt', 'yuv420p',
                 '-bf', '0',
-                '-g', str(self.fps),
-                '-keyint_min', str(self.fps),
+                '-g', str(self.gop),
+                '-keyint_min', str(self.gop),
                 '-b:v', f'{self.bitrate}k',
                 '-maxrate', f'{self.maxrate}k',
                 '-bufsize', f'{self.bufsize}k',
                 '-x264-params', 'repeat-headers=1:annexb=1:aud=1:sliced-threads=1',
+                *color_tags,
                 '-f', 'h264',
                 'pipe:1',
             ]
+
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
@@ -148,12 +271,13 @@ class H264Encoder:
         self._stdin_fd = self.proc.stdin.fileno()
 
     def push_frame(self, frame):
-        """Convert BGRA/BGR to compact YUV420p (3.1 MB vs 8.3 MB) and write directly to ffmpeg stdin."""
+        """Convert BGRA/BGR to YUV420p and write directly to ffmpeg stdin."""
         if self.closed or self.proc.poll() is not None:
             return False
         h, w = frame.shape[:2]
         if w != self.width or h != self.height:
-            frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+            interp = cv2.INTER_AREA if (self.width < w or self.height < h) else cv2.INTER_CUBIC
+            frame = cv2.resize(frame, (self.width, self.height), interpolation=interp)
         code = cv2.COLOR_BGRA2YUV_I420 if frame.shape[2] == 4 else cv2.COLOR_BGR2YUV_I420
         i420 = cv2.cvtColor(frame, code)
         mv = memoryview(i420).cast('B')
@@ -178,6 +302,9 @@ class H264Encoder:
         """Yield WebSocket-ready binary packets: [flag(1B)][ts_ms(4B)][Annex-B AU bytes]."""
         buf = bytearray()
         fd = self.proc.stdout.fileno()
+        marker = self.aud_marker
+        mlen = len(marker)
+        codec = self.active_codec
         while not self.closed:
             try:
                 chunk = os.read(fd, 65536)
@@ -186,18 +313,17 @@ class H264Encoder:
             if not chunk:
                 break
             buf.extend(chunk)
-            # Split cleanly on Access Unit Delimiters (00 00 00 01 09)
             while True:
-                first = buf.find(AUD_MARKER)
+                first = buf.find(marker)
                 if first < 0:
                     break
-                second = buf.find(AUD_MARKER, first + 5)
+                second = buf.find(marker, first + mlen)
                 if second < 0:
                     break
                 au = bytes(buf[first:second])
                 del buf[:second]
                 if len(au) > 8:
-                    is_key = 1 if _is_keyframe_au(au) else 0
+                    is_key = 1 if _is_keyframe_au(au, codec=codec) else 0
                     ts_ms = int((time.monotonic() - self.start_ts) * 1000) & 0xFFFFFFFF
                     yield struct.pack('!BI', is_key, ts_ms) + au
 
@@ -219,22 +345,26 @@ class H264Encoder:
 
 
 class GdiGrabH264Encoder:
-    """Direct C-level Windows gdigrab -> libx264 60 FPS encoder for Monitor 1 & Monitor 2 (zero Python copy!)."""
+    """Direct C-level Windows gdigrab -> libx264 High encoder for Monitor 1 & Monitor 2."""
 
-    def __init__(self, x, y, src_w, src_h, out_w, out_h, fps=60, bitrate_kbps=2800):
+    def __init__(self, x, y, src_w, src_h, out_w, out_h, fps=60, bitrate_kbps=8500):
         self.ffmpeg = find_ffmpeg()
         if not self.ffmpeg:
             raise RuntimeError('ffmpeg not available for H.264 streaming')
         self.fps = max(5, min(60, int(fps)))
-        self.bitrate = max(350, min(8000, int(bitrate_kbps)))
-        self.maxrate = int(self.bitrate * 1.25)
-        self.bufsize = max(300, int(self.bitrate * 0.5))
+        self.bitrate = max(350, min(25000, int(bitrate_kbps)))
+        self.maxrate = int(self.bitrate * 1.45)
+        self.bufsize = max(500, int(self.bitrate * 0.75))
+        self.gop = max(self.fps, min(180, self.fps * 3))
+        self.active_codec = 'h264'
+        self.backend = 'libx264'
+        self.aud_marker = AUD_H264
         self.closed = False
         self.start_ts = time.monotonic()
         out_w = int(out_w) & ~1
         out_h = int(out_h) & ~1
 
-        vf_args = ['-vf', f'scale={out_w}:{out_h}'] if (out_w != src_w or out_h != src_h) else []
+        vf_args = ['-vf', f'scale={out_w}:{out_h}:flags=lanczos'] if (out_w != src_w or out_h != src_h) else []
         cmd = [
             self.ffmpeg,
             '-hide_banner', '-loglevel', 'error',
@@ -248,15 +378,15 @@ class GdiGrabH264Encoder:
             '-i', 'desktop',
             *vf_args,
             '-c:v', 'libx264',
-            '-preset', 'ultrafast',
+            '-preset', 'veryfast',
             '-tune', 'zerolatency',
             '-threads', '4',
-            '-profile:v', 'baseline',
+            '-profile:v', 'high',
             '-level', '4.2',
             '-pix_fmt', 'yuv420p',
             '-bf', '0',
-            '-g', str(self.fps),
-            '-keyint_min', str(self.fps),
+            '-g', str(self.gop),
+            '-keyint_min', str(self.gop),
             '-b:v', f'{self.bitrate}k',
             '-maxrate', f'{self.maxrate}k',
             '-bufsize', f'{self.bufsize}k',

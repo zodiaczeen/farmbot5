@@ -1,11 +1,14 @@
 package com.personal.farmbot5;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.MediaCodec;
+import android.media.MediaCodecInfo;
+import android.media.MediaCodecList;
 import android.media.MediaFormat;
 import android.net.Uri;
 import android.os.Build;
@@ -65,10 +68,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private boolean hudHidden = false;
 
     private String currentTarget = "emu:emulator-5554";
-    private String currentQuality = "1080";
+    private String currentQuality = "1080u";
+    private String preferredCodec = "hevc";
+    private volatile String activeCodec = "h264";
     private int currentFps = 60;
     private int videoWidth = 1920;
     private int videoHeight = 1080;
+    private volatile boolean copyingToPhone = false;
+    private Button copyBtnRef;
 
     private volatile boolean running = false;
     private volatile int sessionGen = 0;
@@ -91,12 +98,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
 
+        preferredCodec = hasHevcDecoder() ? "hevc" : "h264";
         if (getIntent() != null) {
             String t = getIntent().getStringExtra(EXTRA_TARGET);
             String q = getIntent().getStringExtra(EXTRA_QUALITY);
             int f = getIntent().getIntExtra(EXTRA_FPS, 60);
             if (t != null && !t.isEmpty()) currentTarget = t;
-            if (q != null && !q.isEmpty()) currentQuality = q;
+            if (q != null && !q.isEmpty()) {
+                // Default 1080 requests to crisp 1080u (Ultra HD) on Native GPU console
+                currentQuality = "1080".equals(q) ? "1080u" : q;
+            }
             if (f >= 15 && f <= 60) currentFps = f;
         }
 
@@ -177,13 +188,21 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         bM2.setOnClickListener(v -> switchStream("monitor:1", currentQuality));
         hudBar.addView(bM2);
 
-        Button bQual = hudBtn(currentQuality + "p", Color.parseColor("#2D2246"));
+        Button bQual = hudBtn(qualityLabel(currentQuality), Color.parseColor("#2D2246"));
         bQual.setOnClickListener(v -> {
-            String nextQ = "1080".equals(currentQuality) ? "720" : "1080";
-            bQual.setText(nextQ + "p");
+            String nextQ = "1080u".equals(currentQuality) ? "1080" : ("1080".equals(currentQuality) ? "720" : "1080u");
+            bQual.setText(qualityLabel(nextQ));
             switchStream(currentTarget, nextQ);
         });
         hudBar.addView(bQual);
+
+        copyBtnRef = hudBtn("Copy→Phone", Color.parseColor("#1D4E4A"));
+        copyBtnRef.setOnClickListener(v -> triggerCopyFromPc());
+        hudBar.addView(copyBtnRef);
+
+        Button bVault = hudBtn("Vault", Color.parseColor("#251D38"));
+        bVault.setOnClickListener(v -> openPhoneVault("vault"));
+        hudBar.addView(bVault);
 
         Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
         bBack.setOnClickListener(v -> sendKey("back"));
@@ -223,6 +242,84 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         togLp.topMargin = dp(8);
         togLp.rightMargin = dp(10);
         root.addView(hudToggleBtn, togLp);
+    }
+
+    private static String qualityLabel(String q) {
+        if ("1080u".equals(q)) return "Ultra";
+        if ("1080".equals(q)) return "1080p";
+        return q + "p";
+    }
+
+    private static boolean hasHevcDecoder() {
+        try {
+            MediaCodecList list = new MediaCodecList(MediaCodecList.REGULAR_CODECS);
+            for (MediaCodecInfo info : list.getCodecInfos()) {
+                if (info.isEncoder()) continue;
+                for (String t : info.getSupportedTypes()) {
+                    if ("video/hevc".equalsIgnoreCase(t)) return true;
+                }
+            }
+        } catch (Exception ignored) {}
+        return false;
+    }
+
+    private void openPhoneVault(String tab) {
+        Intent i = new Intent(this, PhoneVaultActivity.class);
+        i.putExtra(PhoneVaultActivity.EXTRA_TAB, tab);
+        startActivity(i);
+    }
+
+    private void triggerCopyFromPc() {
+        if (copyingToPhone) {
+            Toast.makeText(this, "Copy already in progress...", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        copyingToPhone = true;
+        if (copyBtnRef != null) copyBtnRef.setText("Checking...");
+        new Thread(() -> {
+            try {
+                java.util.List<VaultManager.PcItem> items = VaultManager.fetchPcSelection(NativeConsoleActivity.this);
+                if (items.isEmpty()) {
+                    uiHandler.post(() -> {
+                        copyingToPhone = false;
+                        if (copyBtnRef != null) copyBtnRef.setText("Copy→Phone");
+                        Toast.makeText(NativeConsoleActivity.this,
+                            "No folder/file selected in Explorer — opening PC Browser", Toast.LENGTH_SHORT).show();
+                        openPhoneVault("pc");
+                    });
+                    return;
+                }
+                for (int idx = 0; idx < items.size(); idx++) {
+                    VaultManager.PcItem it = items.get(idx);
+                    final int num = idx + 1;
+                    final int tot = items.size();
+                    VaultManager.copyFromPc(NativeConsoleActivity.this, it.path, it.name, (st, done, total) -> {
+                        final String lbl = (total > 0)
+                            ? ("Copy " + num + "/" + tot + " (" + Math.min(100L, (done * 100L) / total) + "%)")
+                            : ("Copying " + num + "/" + tot + "...");
+                        uiHandler.post(() -> {
+                            if (copyBtnRef != null) copyBtnRef.setText(lbl);
+                        });
+                    });
+                }
+                final String firstName = items.get(0).name;
+                final int count = items.size();
+                uiHandler.post(() -> {
+                    copyingToPhone = false;
+                    if (copyBtnRef != null) copyBtnRef.setText("Copy→Phone");
+                    String msg = count == 1
+                        ? ("Saved permanently to Vault: " + firstName)
+                        : ("Saved " + count + " items permanently to Vault!");
+                    Toast.makeText(NativeConsoleActivity.this, msg, Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> {
+                    copyingToPhone = false;
+                    if (copyBtnRef != null) copyBtnRef.setText("Copy→Phone");
+                    Toast.makeText(NativeConsoleActivity.this, "Copy error: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "FarmBot6-HudCopy").start();
     }
 
     private void switchStream(String target, String quality) {
@@ -334,7 +431,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (port <= 0) port = tls ? 443 : 80;
                 String wsPath = "/ws/stream?target=" + URLEncoder.encode(currentTarget, "UTF-8")
                     + "&quality=" + URLEncoder.encode(currentQuality, "UTF-8")
-                    + "&fps=" + currentFps + "&codec=h264";
+                    + "&fps=" + currentFps + "&codec=" + preferredCodec;
 
                 if (tls) {
                     SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
@@ -380,56 +477,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (hdr == null || hdr.isEmpty()) break;
                 }
 
-                // Configure Hardware H.264 MediaCodec directly onto SurfaceView
-                int initW = "720".equals(currentQuality) ? 1280 : 1920;
-                int initH = "720".equals(currentQuality) ? 720 : 1080;
-                MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", initW, initH);
-                if (Build.VERSION.SDK_INT >= 30) {
-                    fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
-                }
-                fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 512 * 1024);
-                codec = MediaCodec.createDecoderByType("video/avc");
-                codec.configure(fmt, activeSurface, null, 0);
-                codec.start();
-
-                final MediaCodec dec = codec;
+                // Lazily configure hardware MediaCodec once stream_info tells us exact active codec (HEVC or H.264)
+                final int initW = "720".equals(currentQuality) ? 1280 : 1920;
+                final int initH = "720".equals(currentQuality) ? 720 : 1080;
                 final boolean[] decoderAlive = new boolean[]{true};
-                drainThread = new Thread(() -> {
-                    MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
-                    int frames = 0;
-                    long stamp = System.currentTimeMillis();
-                    while (decoderAlive[0] && running && myGen == sessionGen) {
-                        try {
-                            int outIdx = dec.dequeueOutputBuffer(info, 20000);
-                            if (outIdx >= 0) {
-                                dec.releaseOutputBuffer(outIdx, true);
-                                frames++;
-                                long now = System.currentTimeMillis();
-                                if (now - stamp >= 1000L) {
-                                    final int fps = Math.round(frames * 1000f / (now - stamp));
-                                    final int cw = videoWidth;
-                                    final int ch = videoHeight;
-                                    uiHandler.post(() -> {
-                                        hudBadge.setText(String.format(Locale.US, "NATIVE · %d FPS · %dx%d", fps, cw, ch));
-                                        hudBadge.setTextColor(Color.parseColor("#6EE7B7"));
-                                    });
-                                    frames = 0;
-                                    stamp = now;
-                                }
-                            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                                MediaFormat outFmt = dec.getOutputFormat();
-                                int rw = outFmt.getInteger(MediaFormat.KEY_WIDTH);
-                                int rh = outFmt.getInteger(MediaFormat.KEY_HEIGHT);
-                                updateSurfaceAspect(rw, rh);
-                            }
-                        } catch (Exception e) {
-                            break;
-                        }
-                    }
-                }, "FarmBot6-MediaCodecOut");
-                drainThread.start();
-
+                String negotiatedCodec = preferredCodec;
                 boolean seenKey = false;
+
                 while (running && myGen == sessionGen) {
                     WsFrame frame = readWsFrame(in);
                     if (frame == null || frame.opcode == 0x8) break;
@@ -440,6 +494,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (frame.opcode == 0x1) {
                         try {
                             JSONObject j = new JSONObject(new String(frame.data, StandardCharsets.UTF_8));
+                            if ("stream_info".equals(j.optString("type"))) {
+                                String cName = j.optString("codec", "h264").toLowerCase(Locale.US);
+                                negotiatedCodec = "hevc".equals(cName) ? "hevc" : "h264";
+                                activeCodec = negotiatedCodec;
+                                continue;
+                            }
                             String err = j.optString("error", "");
                             if (!err.isEmpty()) {
                                 uiHandler.post(() -> {
@@ -456,6 +516,61 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         if (!isKey) continue;
                         seenKey = true;
                     }
+                    if (codec == null) {
+                        String mime = "hevc".equals(negotiatedCodec) ? "video/hevc" : "video/avc";
+                        activeCodec = negotiatedCodec;
+                        MediaFormat fmt = MediaFormat.createVideoFormat(mime, initW, initH);
+                        if (Build.VERSION.SDK_INT >= 30) {
+                            fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                        }
+                        fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 * 1024 * 1024);
+                        codec = MediaCodec.createDecoderByType(mime);
+                        codec.configure(fmt, activeSurface, null, 0);
+                        codec.start();
+
+                        final MediaCodec dec = codec;
+                        final String codecTag = "hevc".equals(negotiatedCodec) ? "HEVC" : "H264";
+                        drainThread = new Thread(() -> {
+                            MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                            int frames = 0;
+                            long stamp = System.currentTimeMillis();
+                            while (decoderAlive[0] && running && myGen == sessionGen) {
+                                try {
+                                    int outIdx = dec.dequeueOutputBuffer(info, 20000);
+                                    if (outIdx >= 0) {
+                                        dec.releaseOutputBuffer(outIdx, true);
+                                        frames++;
+                                        long now = System.currentTimeMillis();
+                                        if (now - stamp >= 1000L) {
+                                            final int fps = Math.round(frames * 1000f / (now - stamp));
+                                            final int cw = videoWidth;
+                                            final int ch = videoHeight;
+                                            uiHandler.post(() -> {
+                                                hudBadge.setText(String.format(Locale.US, "%s · %d FPS · %dx%d", codecTag, fps, cw, ch));
+                                                hudBadge.setTextColor(Color.parseColor("#6EE7B7"));
+                                            });
+                                            frames = 0;
+                                            stamp = now;
+                                        }
+                                    } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                                        MediaFormat outFmt = dec.getOutputFormat();
+                                        int rw = outFmt.getInteger(MediaFormat.KEY_WIDTH);
+                                        int rh = outFmt.getInteger(MediaFormat.KEY_HEIGHT);
+                                        if (outFmt.containsKey("crop-left") && outFmt.containsKey("crop-right")) {
+                                            rw = outFmt.getInteger("crop-right") - outFmt.getInteger("crop-left") + 1;
+                                        }
+                                        if (outFmt.containsKey("crop-top") && outFmt.containsKey("crop-bottom")) {
+                                            rh = outFmt.getInteger("crop-bottom") - outFmt.getInteger("crop-top") + 1;
+                                        }
+                                        updateSurfaceAspect(rw, rh);
+                                    }
+                                } catch (Exception e) {
+                                    break;
+                                }
+                            }
+                        }, "FarmBot6-MediaCodecOut");
+                        drainThread.start();
+                    }
                     long tsMs = ((long) (frame.data[1] & 0xFF) << 24)
                         | ((long) (frame.data[2] & 0xFF) << 16)
                         | ((long) (frame.data[3] & 0xFF) << 8)
@@ -466,9 +581,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         ByteBuffer buf = codec.getInputBuffer(inIdx);
                         if (buf != null) {
                             buf.clear();
-                            buf.put(frame.data, 5, auLen);
-                            int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                            codec.queueInputBuffer(inIdx, 0, auLen, tsMs * 1000L, flags);
+                            if (auLen <= buf.capacity()) {
+                                buf.put(frame.data, 5, auLen);
+                                int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                                codec.queueInputBuffer(inIdx, 0, auLen, tsMs * 1000L, flags);
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, 0, tsMs * 1000L, 0);
+                            }
                         }
                     }
                 }

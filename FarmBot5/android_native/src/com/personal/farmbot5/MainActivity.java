@@ -59,8 +59,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 602;
-    private static final String APP_VERSION_NAME = "6.0.0-alpha3";
+    private static final int APP_VERSION_CODE = 603;
+    private static final String APP_VERSION_NAME = "6.0.0-alpha4";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
@@ -221,6 +221,36 @@ public class MainActivity extends Activity {
         public void wakePc() {
             runOnUiThread(() -> triggerWakePc());
         }
+
+        @JavascriptInterface
+        public void openPhoneVault(String tab) {
+            runOnUiThread(() -> launchPhoneVault(tab));
+        }
+
+        @JavascriptInterface
+        public void copyFromPc(String pcPath, String displayName) {
+            runOnUiThread(() -> startQuickCopyFromPc(pcPath, displayName));
+        }
+    }
+
+    private void launchPhoneVault(String tab) {
+        Intent i = new Intent(this, PhoneVaultActivity.class);
+        if (tab != null && !tab.isEmpty()) i.putExtra(PhoneVaultActivity.EXTRA_TAB, tab);
+        startActivity(i);
+    }
+
+    private void startQuickCopyFromPc(String pcPath, String displayName) {
+        Toast.makeText(this, "Copying " + displayName + " to Phone Vault...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                java.io.File saved = VaultManager.copyFromPc(MainActivity.this, pcPath, displayName, null);
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                    "Saved permanently to Phone Vault: " + saved.getName(), Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this,
+                    "Copy failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }, "FarmBot6-BridgeCopy").start();
     }
 
     private void launchNativeConsole(String target, String quality, int fps) {
@@ -408,23 +438,37 @@ public class MainActivity extends Activity {
         rLp.setMarginEnd(dp(6));
         topBar.addView(reloadBtn, rLp);
 
+        // Direct one-tap Vault button (works offline anytime!)
+        Button vaultBtn = makeCompactButton("Vault", Color.parseColor("#2B1F47"), PANEL_LINE);
+        vaultBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            launchPhoneVault("vault");
+        });
+        LinearLayout.LayoutParams vLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vLp.rightMargin = dp(6);
+        topBar.addView(vaultBtn, vLp);
+
         // Clean native overflow menu so topBar NEVER crowds on Pixel 7a!
         Button menuBtn = makeCompactButton("Menu", PURPLE_DEEP, 0);
         menuBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             PopupMenu pm = new PopupMenu(this, v);
             boolean bioNow = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
-            pm.getMenu().add(0, 5, 0, "Native 60 FPS Console");
-            pm.getMenu().add(0, 6, 1, "Wake PC (WoL)");
-            pm.getMenu().add(0, 7, 2, "Wake-on-LAN Settings");
-            pm.getMenu().add(0, 1, 3, "Check for APK Update (v" + APP_VERSION_NAME + ")");
-            pm.getMenu().add(0, 2, 4, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
-            pm.getMenu().add(0, 3, 5, "Change PC URL");
-            pm.getMenu().add(0, 4, 6, "Open Tailscale VPN");
+            pm.getMenu().add(0, 5, 0, "Native 60 FPS Console (Ultra)");
+            pm.getMenu().add(0, 8, 1, "PC Files & Phone Vault");
+            pm.getMenu().add(0, 6, 2, "Wake PC (WoL)");
+            pm.getMenu().add(0, 7, 3, "Wake-on-LAN Settings");
+            pm.getMenu().add(0, 1, 4, "Check for APK Update (v" + APP_VERSION_NAME + ")");
+            pm.getMenu().add(0, 2, 5, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
+            pm.getMenu().add(0, 3, 6, "Change PC URL");
+            pm.getMenu().add(0, 4, 7, "Open Tailscale VPN");
             pm.setOnMenuItemClickListener(item -> {
                 int id = item.getItemId();
                 if (id == 5) {
-                    launchNativeConsole("emu:emulator-5554", "1080", 60);
+                    launchNativeConsole("monitor:0", "1080u", 60);
+                } else if (id == 8) {
+                    launchPhoneVault("pc");
                 } else if (id == 6) {
                     triggerWakePc();
                 } else if (id == 7) {

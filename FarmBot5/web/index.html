@@ -37,6 +37,7 @@
       <nav id="nav" aria-label="Primary">
         <button data-page="overview" class="active">Overview</button>
         <button data-page="desktop">Live Console</button>
+        <button data-page="pcfiles">PC Files</button>
         <button data-page="previews">All 4 Live</button>
         <button data-page="accounts">Accounts</button>
         <button data-page="strategy">Strategy</button>
@@ -214,7 +215,8 @@
           <div class="actions">
             <label class="inline-label">Quality
               <select id="desktopQuality">
-                <option value="1080" selected>1080p Full HD</option>
+                <option value="1080u" selected>1080p Ultra (Crisp HD)</option>
+                <option value="1080">1080p Full HD</option>
                 <option value="720">720p Fast</option>
               </select>
             </label>
@@ -299,6 +301,27 @@
           </div>
           <p id="desktopHint" class="hint-line">Touch: tap to click, drag to move/swipe, hold 0.45s for right-click.</p>
         </div>
+      </section>
+
+      <!-- PC FILES & PHONE VAULT -->
+      <section id="pcfiles" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>PC FILE BROWSER &amp; PERMANENT PHONE VAULT</small>
+            <h1>PC Files</h1>
+          </div>
+          <div class="actions">
+            <button id="openPhoneVaultBtn" type="button">Open Phone Vault</button>
+            <button id="pcGrabSelBtn" class="secondary" type="button">Copy Explorer Selection</button>
+            <button id="pcFilesRefreshBtn" class="secondary" type="button">Refresh</button>
+          </div>
+        </div>
+        <div class="toolbar">
+          <button id="pcFilesUpBtn" class="secondary small-btn" type="button" hidden>&uarr; Up</button>
+          <span id="pcFilesPath" class="tag">My PC Drives</span>
+          <button id="pcCopyCurDirBtn" class="small-btn" type="button" hidden>Copy This Folder to Phone</button>
+        </div>
+        <div id="pcFilesList" class="panel stack"></div>
       </section>
 
       <!-- LOGS -->

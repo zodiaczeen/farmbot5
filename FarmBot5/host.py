@@ -15,19 +15,21 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 602
-APK_VERSION_NAME = '6.0.0-alpha3'
+APK_VERSION_CODE = 603
+APK_VERSION_NAME = '6.0.0-alpha4'
 _WOL_CACHE = None
 
 
@@ -2540,6 +2542,214 @@ class Controller:
                             pass
         self._update_sleep_guard()
 
+    # ---------- PC File Browser, Active Explorer Selection & Transfer APIs ----------
+
+    def pc_drives(self):
+        """Return available PC drives and user quick-access folders."""
+        home = Path.home()
+        desktop_p = (home / 'OneDrive' / 'Desktop') if (home / 'OneDrive' / 'Desktop').is_dir() else (home / 'Desktop')
+        pictures_p = (home / 'OneDrive' / 'Pictures') if (home / 'OneDrive' / 'Pictures').is_dir() else (home / 'Pictures')
+        documents_p = (home / 'OneDrive' / 'Documents') if (home / 'OneDrive' / 'Documents').is_dir() else (home / 'Documents')
+        shortcuts = []
+        for label, p in (
+            ('Desktop', desktop_p),
+            ('Downloads', home / 'Downloads'),
+            ('Documents', documents_p),
+            ('Pictures', pictures_p),
+            ('Videos', home / 'Videos'),
+            ('Home', home),
+            ('FarmBot Output', HERE / 'Output'),
+        ):
+            if p.is_dir():
+                shortcuts.append({'name': label, 'path': str(p)})
+        drives = []
+        if os.name == 'nt':
+            for letter in 'ABCDEFGHIJKLMNOPQRSTUVWXYZ':
+                root_p = Path(f'{letter}:\\')
+                if root_p.exists():
+                    try:
+                        usage = shutil.disk_usage(str(root_p))
+                        drives.append({
+                            'name': f'{letter}: Drive',
+                            'path': str(root_p),
+                            'total': usage.total,
+                            'free': usage.free,
+                        })
+                    except OSError:
+                        drives.append({'name': f'{letter}: Drive', 'path': str(root_p), 'total': 0, 'free': 0})
+        else:
+            drives.append({'name': 'Root /', 'path': '/', 'total': 0, 'free': 0})
+        return {'drives': drives, 'shortcuts': shortcuts}
+
+    def pc_list_files(self, dir_path=''):
+        """List folders and files inside a PC directory for remote browsing & Copy-to-Phone."""
+        raw = (dir_path or '').strip()
+        if not raw:
+            info = self.pc_drives()
+            return {'path': '', 'parent': '', 'entries': [], **info}
+        target = Path(raw)
+        if not target.exists():
+            raise ValueError(f'Path not found: {raw}')
+        if target.is_file():
+            target = target.parent
+        resolved = target.resolve()
+        parent = '' if resolved.parent == resolved else str(resolved.parent)
+        dirs = []
+        files = []
+        try:
+            with os.scandir(str(resolved)) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                        is_dir = entry.is_dir(follow_symlinks=False)
+                        item = {
+                            'name': entry.name,
+                            'path': entry.path,
+                            'is_dir': is_dir,
+                            'size': 0 if is_dir else int(st.st_size),
+                            'mtime': int(st.st_mtime),
+                            'ext': '' if is_dir else Path(entry.name).suffix.lower().lstrip('.'),
+                        }
+                        if is_dir:
+                            dirs.append(item)
+                        else:
+                            files.append(item)
+                    except OSError:
+                        continue
+        except PermissionError as exc:
+            raise ValueError(f'Access denied: {resolved}') from exc
+        dirs.sort(key=lambda x: x['name'].lower())
+        files.sort(key=lambda x: x['name'].lower())
+        return {
+            'path': str(resolved),
+            'parent': parent,
+            'entries': dirs + files,
+        }
+
+    def pc_active_selection(self):
+        """Detect currently selected file(s)/folder(s) in Windows File Explorer or Clipboard."""
+        if os.name != 'nt':
+            return {'ok': True, 'source': 'none', 'items': []}
+        ps_script = r"""
+$ErrorActionPreference = 'SilentlyContinue'
+Add-Type -Name Win32Sel -Namespace FarmBot -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();'
+$fg = [FarmBot.Win32Sel]::GetForegroundWindow().ToInt64()
+$shell = New-Object -ComObject Shell.Application
+$fgItems = @()
+$anyItems = @()
+$activeFolder = ''
+foreach ($w in $shell.Windows()) {
+    try {
+        $sel = $w.Document.SelectedItems()
+        if ($sel -and $sel.Count -gt 0) {
+            $paths = @()
+            foreach ($it in $sel) { if ($it.Path) { $paths += [string]$it.Path } }
+            if ($paths.Count -gt 0) {
+                if ([int64]$w.HWND -eq $fg) {
+                    $fgItems = $paths
+                    break
+                } elseif ($anyItems.Count -eq 0) {
+                    $anyItems = $paths
+                }
+            }
+        } elseif ([int64]$w.HWND -eq $fg -and $w.Document.Folder -and $w.Document.Folder.Self) {
+            $activeFolder = [string]$w.Document.Folder.Self.Path
+        }
+    } catch {}
+}
+$src = 'none'
+$chosen = @()
+if ($fgItems.Count -gt 0) { $src = 'explorer'; $chosen = $fgItems }
+elseif ($anyItems.Count -gt 0) { $src = 'explorer'; $chosen = $anyItems }
+else {
+    Add-Type -AssemblyName System.Windows.Forms
+    $clip = [System.Windows.Forms.Clipboard]::GetFileDropList()
+    if ($clip -and $clip.Count -gt 0) {
+        $src = 'clipboard'
+        foreach ($p in $clip) { $chosen += [string]$p }
+    } elseif ($activeFolder -and (Test-Path -LiteralPath $activeFolder)) {
+        $src = 'explorer_folder'
+        $chosen = @($activeFolder)
+    }
+}
+@{ source = $src; paths = $chosen } | ConvertTo-Json -Compress
+"""
+        try:
+            raw = subprocess.check_output(
+                ['powershell', '-NoProfile', '-STA', '-Command', ps_script],
+                text=True, encoding='utf-8', errors='replace',
+                timeout=4, creationflags=CREATE_NO_WINDOW,
+            ).strip()
+            data = json.loads(raw) if raw else {}
+        except Exception:
+            data = {}
+        raw_paths = data.get('paths') or []
+        if isinstance(raw_paths, str):
+            raw_paths = [raw_paths]
+        items = []
+        for p_str in raw_paths:
+            try:
+                p = Path(p_str)
+                if not p.exists():
+                    continue
+                is_dir = p.is_dir()
+                items.append({
+                    'name': p.name or str(p),
+                    'path': str(p),
+                    'is_dir': is_dir,
+                    'size': 0 if is_dir else int(p.stat().st_size),
+                })
+            except OSError:
+                continue
+        return {'ok': True, 'source': data.get('source', 'none'), 'items': items}
+
+    def pc_prepare_download(self, raw_path):
+        """Return (local_file_path, display_name, kind, cleanup_path) for file or zipped folder."""
+        p = Path((raw_path or '').strip())
+        if not str(p) or not p.exists():
+            raise ValueError('File or folder not found on PC')
+        if p.is_file():
+            return p, p.name, 'file', None
+        if not p.is_dir():
+            raise ValueError('Unsupported path type')
+        # Zip directory into a temporary archive (capped safely at 5000 files / 1.5 GB)
+        fd, tmp_name = tempfile.mkstemp(prefix='farmbot_dir_', suffix='.zip')
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        max_files = 5000
+        max_bytes = 1500 * 1024 * 1024
+        count = 0
+        total_bytes = 0
+        try:
+            with zipfile.ZipFile(str(tmp_path), 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+                for root_dir, dirnames, filenames in os.walk(str(p)):
+                    dirnames[:] = [d for d in dirnames if not d.startswith('$RECYCLE')]
+                    rel_root = Path(root_dir).relative_to(p)
+                    if not filenames and not dirnames and str(rel_root) != '.':
+                        zf.writestr(rel_root.as_posix() + '/', b'')
+                    for fn in filenames:
+                        fp = Path(root_dir) / fn
+                        try:
+                            st = fp.stat()
+                        except OSError:
+                            continue
+                        count += 1
+                        total_bytes += int(st.st_size)
+                        if count > max_files or total_bytes > max_bytes:
+                            raise ValueError('Folder exceeds transfer safety limit (5,000 files / 1.5 GB)')
+                        arc = (rel_root / fn).as_posix() if str(rel_root) != '.' else fn
+                        try:
+                            zf.write(str(fp), arcname=arc)
+                        except OSError:
+                            continue
+            return tmp_path, (p.name or 'folder'), 'folder', tmp_path
+        except Exception:
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
@@ -2790,6 +3000,47 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/tunnel/status':
                 self.send(200, c.tunnel_status())
+                return
+            if path == '/api/pc/drives':
+                self.send(200, c.pc_drives())
+                return
+            if path == '/api/pc/files':
+                dir_path = q.get('path', [''])[0]
+                self.send(200, c.pc_list_files(dir_path))
+                return
+            if path == '/api/pc/selection':
+                self.send(200, c.pc_active_selection())
+                return
+            if path == '/api/pc/download':
+                req_path = q.get('path', [''])[0]
+                local_file, disp_name, kind, cleanup = c.pc_prepare_download(req_path)
+                try:
+                    fsize = local_file.stat().st_size
+                    dl_name = disp_name if kind == 'file' else (disp_name + '.zip')
+                    safe_ascii = ''.join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else '_' for ch in dl_name) or 'download'
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/zip' if kind == 'folder' else 'application/octet-stream')
+                    self.send_header('Content-Length', str(fsize))
+                    self.send_header('Content-Disposition', f'attachment; filename="{safe_ascii}"; filename*=UTF-8\'\'{quote(dl_name)}')
+                    self.send_header('X-FarmBot-Kind', kind)
+                    self.send_header('X-FarmBot-Name-Utf8', quote(disp_name))
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    with open(local_file, 'rb') as fp:
+                        while True:
+                            chunk = fp.read(262144)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    if cleanup is not None:
+                        try:
+                            cleanup.unlink()
+                        except OSError:
+                            pass
                 return
             if path == '/api/highlights':
                 serial = q.get('serial', [c.serials[0]])[0]
@@ -3089,8 +3340,10 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
 
         req_codec = q.get('codec', ['h264'])[0].lower()
+        if req_codec == 'h265':
+            req_codec = 'hevc'
         req_q = q.get('quality', ['1080'])[0]
-        if req_q not in ('360', '720', '1080'):
+        if req_q not in ('360', '720', '1080', '1080u'):
             req_q = '1080'
         state = {
             'target': q.get('target', ['monitor:0'])[0],
@@ -3147,9 +3400,14 @@ class Handler(BaseHTTPRequestHandler):
                             changed_enc = False
                             if msg.get('target') and str(msg['target']) != state['target']:
                                 state['target'] = str(msg['target'])
-                            if msg.get('quality') in ('360', '720', '1080') and msg['quality'] != state['quality']:
+                            if msg.get('quality') in ('360', '720', '1080', '1080u') and msg['quality'] != state['quality']:
                                 state['quality'] = str(msg['quality'])
                                 changed_enc = True
+                            if msg.get('codec') in ('h264', 'hevc', 'h265'):
+                                nc = 'hevc' if msg['codec'] == 'h265' else str(msg['codec'])
+                                if nc != state['codec']:
+                                    state['codec'] = nc
+                                    changed_enc = True
                             if msg.get('fps'):
                                 new_fps = max(5, min(60, int(msg['fps'])))
                                 if new_fps != state['fps']:
@@ -3184,28 +3442,51 @@ class Handler(BaseHTTPRequestHandler):
             closed.set()
             return
 
-        # Primary OSLink path: zero-latency H.264 Annex-B (~10 KB/frame -> true 30 FPS 1080p over Tailscale!)
-        use_h264 = False
-        if state['codec'] == 'h264':
+        # Primary path: zero-latency GPU HEVC / H.264 High Annex-B streaming
+        use_video_enc = False
+        if state['codec'] in ('h264', 'hevc'):
             try:
                 if _h264().find_ffmpeg():
-                    use_h264 = True
+                    use_video_enc = True
             except Exception:
-                use_h264 = False
+                use_video_enc = False
 
-        if use_h264:
+        if use_video_enc:
             _fc().ensure_1ms_timer()
-            presets = {
-                '1080': (1920, 1080, 2400),
-                '720': (1280, 720, 1200),
-                '360': (640, 360, 350),
+            presets_h264 = {
+                '1080u': (1920, 1080, 14000),
+                '1080': (1920, 1080, 8500),
+                '720': (1280, 720, 3800),
+                '360': (640, 360, 550),
+            }
+            presets_hevc = {
+                '1080u': (1920, 1080, 11000),
+                '1080': (1920, 1080, 6500),
+                '720': (1280, 720, 2800),
+                '360': (640, 360, 450),
             }
             try:
                 while not closed.is_set():
                     my_gen = state['gen']
-                    w, h, kbps = presets.get(state['quality'], (1920, 1080, 2600))
+                    req_c = state['codec']
+                    pmap = presets_hevc if req_c == 'hevc' else presets_h264
+                    w, h, kbps = pmap.get(state['quality'], (1920, 1080, 8500))
                     fps = state['fps']
-                    enc = _h264().H264Encoder(w, h, fps=fps, bitrate_kbps=kbps)
+                    enc = _h264().H264Encoder(w, h, fps=fps, bitrate_kbps=kbps, codec=req_c)
+                    try:
+                        ws_send(json.dumps({
+                            'type': 'stream_info',
+                            'codec': enc.active_codec,
+                            'backend': enc.backend,
+                            'width': w,
+                            'height': h,
+                            'bitrate_kbps': kbps,
+                            'fps': fps,
+                            'quality': state['quality'],
+                        }), opcode=0x1)
+                    except OSError:
+                        enc.close()
+                        break
 
                     # Decoupled Capture Thread -> Shared Latest Slot -> 60Hz Encoder Pacer Thread
                     slot = {'frame': None, 'err': None}

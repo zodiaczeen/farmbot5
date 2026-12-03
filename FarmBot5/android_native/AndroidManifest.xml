@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.personal.farmbot5"
-    android:versionCode="602"
-    android:versionName="6.0.0-alpha3">
+    android:versionCode="603"
+    android:versionName="6.0.0-alpha4">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />
@@ -48,6 +48,18 @@
             android:exported="false"
             android:hardwareAccelerated="true"
             android:screenOrientation="sensorLandscape" />
+
+        <activity
+            android:name=".PhoneVaultActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
+            android:exported="false"
+            android:hardwareAccelerated="true" />
+
+        <provider
+            android:name=".VaultFileProvider"
+            android:authorities="com.personal.farmbot5.vaultprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <service
             android:name=".AlertService"
