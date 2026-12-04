@@ -10,6 +10,7 @@ Features:
 """
 import ctypes
 import ctypes.wintypes as wt
+from datetime import datetime
 import os
 import secrets
 import subprocess
@@ -54,8 +55,55 @@ def _clean_external_game_env(base_env=None):
     return env
 
 
+_DLL_SPAWN_LOCK = threading.Lock()
+
+
+def _get_dll_directory():
+    if os.name != 'nt':
+        return ''
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.GetDllDirectoryW.argtypes = [wt.DWORD, wt.LPWSTR]
+        k32.GetDllDirectoryW.restype = wt.DWORD
+        buf = ctypes.create_unicode_buffer(1024)
+        n = k32.GetDllDirectoryW(len(buf), buf)
+        return buf.value if n > 0 else ''
+    except Exception:
+        return ''
+
+
+def _set_dll_directory(path_or_none):
+    if os.name != 'nt':
+        return False
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.SetDllDirectoryW.argtypes = [wt.LPCWSTR]
+        k32.SetDllDirectoryW.restype = wt.BOOL
+        return bool(k32.SetDllDirectoryW(path_or_none))
+    except Exception:
+        return False
+
+
+def _spawn_external_game_isolated(argv, cwd, env=None):
+    """Spawn an external game with clean PATH/env AND reset Windows SetDllDirectoryW(None)
+    so PyInstaller's _internal VC++ DLLs are NEVER inherited by the child game process!
+    """
+    game_env = _clean_external_game_env(env)
+    cflags = getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0) if os.name == 'nt' else 0
+    if os.name != 'nt':
+        return subprocess.Popen(argv, cwd=cwd, env=game_env, close_fds=True)
+    with _DLL_SPAWN_LOCK:
+        prev_dir = _get_dll_directory()
+        _set_dll_directory(None)
+        try:
+            return subprocess.Popen(argv, cwd=cwd, env=game_env, close_fds=True, creationflags=cflags)
+        finally:
+            if getattr(sys, 'frozen', False) and prev_dir:
+                _set_dll_directory(prev_dir)
+
+
 def verify_child_dlls(pid):
-    """Inspect loaded modules of a launched child game PID and warn if any FarmBot5/_internal DLL was loaded."""
+    """Inspect loaded modules of a launched child game PID and log whether any FarmBot5/_internal DLL was loaded."""
     if os.name != 'nt' or not pid:
         return []
     TH32CS_SNAPMODULE = 0x00000008
@@ -102,8 +150,11 @@ def verify_child_dlls(pid):
                 ok = k32.Module32NextW(snap, ctypes.byref(me))
         finally:
             k32.CloseHandle(snap)
+        ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
         if bad:
-            sys.stderr.write(f'[gaming_room] WARNING: child PID {pid} loaded FarmBot DLLs: {bad[:5]}\n')
+            sys.stderr.write(f'[{ts}] [gaming_room] WARNING: child PID {pid} loaded FarmBot DLLs: {bad[:5]}\n')
+        else:
+            sys.stderr.write(f'[{ts}] [gaming_room] OK: child PID {pid} loaded 0 FarmBot DLLs\n')
     except Exception:
         pass
     return bad
@@ -788,18 +839,17 @@ class GamingRoomManager:
                 resolved_cwd = meta.get('working_dir') or str(p.parent)
                 resolved_args = meta.get('arguments') or ''
                 proc = None
-                game_env = _clean_external_game_env()
                 if ext == '.lnk' and resolved_target and Path(resolved_target).is_file() and Path(resolved_target).suffix.lower() == '.exe':
                     import shlex as _shlex
                     argv = [resolved_target] + (_shlex.split(resolved_args, posix=False) if resolved_args else [])
                     cwd = resolved_cwd if Path(resolved_cwd).is_dir() else str(Path(resolved_target).parent)
-                    proc = subprocess.Popen(argv, cwd=cwd, env=game_env)
+                    proc = _spawn_external_game_isolated(argv, cwd=cwd)
                     proc_pid = proc.pid
                 elif ext in ('.lnk', '.url'):
                     os.startfile(str(p))
                     proc_pid = 0
                 else:
-                    proc = subprocess.Popen([str(p)], cwd=str(p.parent), env=game_env)
+                    proc = _spawn_external_game_isolated([str(p)], cwd=str(p.parent))
                     proc_pid = proc.pid
                 if proc_pid:
                     def _audit_child_dlls(pid_chk=proc_pid):

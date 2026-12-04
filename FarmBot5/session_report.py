@@ -81,16 +81,24 @@ def analyze_verdicts(record):
     if reconn > 0:
         issues.append(f'CONTROL RECONNECTS: {reconn} drop(s) during session')
 
-    host_fps = float(host.get('enc_fps') or 0)
-    host_enc_in = float(host.get('enc_in_fps') or 0)
-    host_fresh_fps = float(host.get('fresh_cap_fps') or 0)
+    host_fps = float(host.get('enc_fps_avg') if host.get('enc_fps_avg') is not None else (host.get('enc_fps') or 0))
+    host_enc_in = float(host.get('enc_in_fps_avg') if host.get('enc_in_fps_avg') is not None else (host.get('enc_in_fps') or 0))
+    host_fresh_fps = float(host.get('fresh_cap_fps_avg') if host.get('fresh_cap_fps_avg') is not None else (host.get('fresh_cap_fps') or 0))
     host_cap_mode = str(host.get('cap_mode') or '').lower()
-    host_gdi_pct = float(host.get('gdi_pct') or 0)
+    host_gdi_pct = float(host.get('gdi_pct_session') if host.get('gdi_pct_session') is not None else (host.get('gdi_pct') or 0))
+    dxgi_fail_cnt = int(host.get('dxgi_fail_count') or 0)
     ws_send_max = float(
-        host.get('ws_send_ms_max') if host.get('ws_send_ms_max') is not None else (host.get('max_send_ms') or 0)
+        host.get('ws_send_ms_max_session')
+        if host.get('ws_send_ms_max_session') is not None
+        else (host.get('ws_send_ms_max') if host.get('ws_send_ms_max') is not None else (host.get('max_send_ms') or 0))
     )
-    if ifps >= 30 and host_fps > 0 and host_fps < ifps * 0.85:
-        if host_cap_mode == 'gdi' or host_gdi_pct >= 20.0:
+    if host_gdi_pct >= 20.0 and ((ifps >= 30 and (host_fps < ifps * 0.85 or (afps > 0 and afps < ifps * 0.85))) or host_cap_mode == 'gdi'):
+        issues.append(
+            f'PC CAPTURE SLOW (GDI FALLBACK): session gdi={host_gdi_pct:.0f}%, '
+            f'host enc_avg={host_fps:.1f} FPS, cap_ms_max={host.get("cap_ms_max_session", host.get("cap_ms_max", 0))}ms'
+        )
+    elif ifps >= 30 and host_fps > 0 and host_fps < ifps * 0.85:
+        if host_cap_mode == 'gdi':
             issues.append(
                 f'PC CAPTURE SLOW (GDI FALLBACK): host enc_fps={host_fps:.1f}, '
                 f'gdi={host_gdi_pct:.0f}%, cap_ms={host.get("cap_ms_avg", 0)}ms'
@@ -105,6 +113,9 @@ def analyze_verdicts(record):
                 f'PC ENCODER SLOW: host enc_fps={host_fps:.1f} '
                 f'(enc_in={host_enc_in if host_enc_in > 0 else "?"}, backend={host.get("backend", "?")})'
             )
+    if dxgi_fail_cnt > 0:
+        err_snip = str(host.get('dxgi_last_error') or host.get('dxgi_err') or '')[:90]
+        issues.append(f'DXGI INIT FAILURES: {dxgi_fail_cnt} failure(s)' + (f' ({err_snip})' if err_snip else ''))
     if ws_send_max >= 80.0:
         issues.append(f'PHONE SOCKET BACKPRESSURE: ws_send_ms_max={ws_send_max:.1f} ms')
 
@@ -114,10 +125,11 @@ def analyze_verdicts(record):
 
     dec_to = int(actual.get('decoder_timeouts') or 0)
     q_ovf = int(actual.get('queue_overflows') or 0)
-    if dec_to > 0 or q_ovf > 0:
+    skipped = int(actual.get('frames_skipped') or 0)
+    if dec_to > 0 or q_ovf > 0 or skipped > 0:
         issues.append(
             f'PHONE DECODER RECOVERY: overflows={q_ovf}, timeouts={dec_to}, '
-            f'max_recovery={actual.get("recovery_max_ms", 0)}ms'
+            f'skipped={skipped}, max_recovery={actual.get("recovery_max_ms", 0)}ms'
         )
 
     anomalies = record.get('anomalies') or []
@@ -187,11 +199,13 @@ def format_report_text(record):
         float(actual.get('render_interval_avg_ms') or 0) > 0.0
         or int(actual.get('queue_overflows') or 0) > 0
         or int(actual.get('decoder_timeouts') or 0) > 0
+        or int(actual.get('frames_skipped') or 0) > 0
         or float(actual.get('recovery_max_ms') or 0) > 0.0
     ):
         lines.append(
             f'Render / Recov  : Render avg {actual.get("render_interval_avg_ms", 0)}ms '
             f'(max {actual.get("render_interval_max_ms", 0)}ms) | '
+            f'Skipped {actual.get("frames_skipped", 0)} | '
             f'QueueOvf {actual.get("queue_overflows", 0)} | '
             f'DecTimeouts {actual.get("decoder_timeouts", 0)} | '
             f'Recovery max {actual.get("recovery_max_ms", 0)}ms'
@@ -205,13 +219,20 @@ def format_report_text(record):
         )
     if host:
         ws_avg = host.get('ws_send_ms_avg', 0)
-        ws_max = host.get('ws_send_ms_max', host.get('max_send_ms', 0))
-        dxgi_err_s = f' | dxgi_err={host["dxgi_err"]}' if host.get('dxgi_err') else ''
+        ws_max = host.get('ws_send_ms_max_session', host.get('ws_send_ms_max', host.get('max_send_ms', 0)))
+        gdi_s = host.get('gdi_pct_session', host.get('gdi_pct', 0))
+        enc_avg = host.get('enc_fps_avg', host.get('enc_fps', 0))
+        enc_min = host.get('enc_fps_min', host.get('enc_fps', 0))
+        cap_max = host.get('cap_ms_max_session', host.get('cap_ms_max', 0))
+        dxgi_f = int(host.get('dxgi_fail_count') or 0)
+        dxgi_err_val = host.get('dxgi_last_error') or host.get('dxgi_err') or ''
+        dxgi_err_s = f' | dxgi_err={dxgi_err_val[:80]}' if dxgi_err_val else ''
         lines.append(
-            f'PC Host Metrics : fresh_cap={host.get("fresh_cap_fps", "?")} | repeat={host.get("repeat_fps", "?")} | '
-            f'enc_in={host.get("enc_in_fps", "?")} | enc_fps={host.get("enc_fps", 0)} | '
-            f'cap={host.get("cap_mode", "?")} (gdi {host.get("gdi_pct", 0)}%) | '
-            f'cap_ms={host.get("cap_ms_avg", 0)}/{host.get("cap_ms_max", 0)} | '
+            f'PC Host Metrics : fresh_avg={host.get("fresh_cap_fps_avg", host.get("fresh_cap_fps", "?"))} | '
+            f'rep_avg={host.get("repeat_fps_avg", host.get("repeat_fps", "?"))} | '
+            f'enc_avg={enc_avg} (min {enc_min}, last {host.get("enc_fps", 0)}) | '
+            f'cap={host.get("cap_mode", "?")} (gdi_session {gdi_s}%) | '
+            f'dxgi_fails={dxgi_f} | cap_ms_max={cap_max} | '
             f'ws_send_ms={ws_avg}/{ws_max} | host_ovf={host.get("host_overflows", 0)} | '
             f'retries={host.get("retries", 0)} | queue_max={host.get("input_max_depth", 0)}{dxgi_err_s}'
         )
@@ -219,6 +240,27 @@ def format_report_text(record):
     lines.append('--- Verdict (What Happened) ---')
     for v in verdicts:
         lines.append(f'- {v}')
+    c_tl = record.get('client_timeline') or []
+    h_tl = record.get('host_timeline') or []
+    if c_tl:
+        worst = [w for w in c_tl if float(w.get('dec_max_ms') or 0) >= 50.0 or int(w.get('frz') or 0) > 0]
+        worst.sort(key=lambda w: float(w.get('dec_max_ms') or 0), reverse=True)
+        if worst:
+            lines.append('')
+            lines.append('--- Freeze Correlation (Worst 1s Windows) ---')
+            for w in worst[:8]:
+                wt_s = float(w.get('t') or 0.0)
+                hs = min(h_tl, key=lambda x: abs(float(x.get('t') or 0.0) - wt_s)) if h_tl else None
+                h_str = (
+                    f'host[+{hs.get("t")}s {hs.get("cap")} gdi={hs.get("gdi_pct")}% '
+                    f'fresh={hs.get("fresh")} enc={hs.get("enc")} cap_max={hs.get("cap_max")}ms '
+                    f'ws_max={hs.get("ws_max")}ms dxgi_fails={hs.get("dxgi_fails", 0)}]'
+                ) if hs else 'host[unavailable]'
+                lines.append(
+                    f'  * [+{wt_s:.1f}s] phone[fps={w.get("fps")} pkt_max={w.get("pkt_max_ms")}ms '
+                    f'dec_max={w.get("dec_max_ms")}ms ren_max={w.get("ren_max_ms")}ms '
+                    f'skip={w.get("skip", 0)} frz={w.get("frz", 0)}] | {h_str}'
+                )
     if anomalies:
         lines.append('')
         lines.append('--- Anomalies / Events ---')
@@ -236,6 +278,8 @@ class SessionReportStore:
         self._lock = threading.Lock()
         self._host_by_target = {}
         self._host_by_session = {}
+        self._timeline_by_target = {}
+        self._timeline_by_session = {}
         self._client_sids = {}
         self._host_files_by_sid = {}
 
@@ -246,17 +290,24 @@ class SessionReportStore:
         with self._lock:
             return sid in self._client_sids
 
-    def record_host_metrics(self, target, metrics, session_id=''):
+    def record_host_metrics(self, target, metrics, session_id='', timeline=None):
         tgt = str(target or '').strip()
         sid = str(session_id or '').strip()
         snap = dict(metrics or {})
+        tl = list(timeline) if timeline is not None else None
         with self._lock:
             if sid and tgt:
                 self._host_by_session[(sid, tgt)] = snap
+                if tl is not None:
+                    self._timeline_by_session[(sid, tgt)] = tl
                 if len(self._host_by_session) > 64:
-                    self._host_by_session.pop(next(iter(self._host_by_session)))
+                    old_k = next(iter(self._host_by_session))
+                    self._host_by_session.pop(old_k, None)
+                    self._timeline_by_session.pop(old_k, None)
             if tgt:
                 self._host_by_target[tgt] = snap
+                if tl is not None:
+                    self._timeline_by_target[tgt] = tl
 
     def save(self, payload, build='6.0.0', force=False):
         record = dict(payload or {})
@@ -311,6 +362,12 @@ class SessionReportStore:
                     hm = self._host_by_target.get(tgt)
                 if hm:
                     record['host_metrics'] = dict(hm)
+            if not record.get('host_timeline') and tgt:
+                htl = self._timeline_by_session.get((raw_sid, tgt)) if raw_sid else None
+                if htl is None and not raw_sid:
+                    htl = self._timeline_by_target.get(tgt)
+                if htl:
+                    record['host_timeline'] = list(htl)
             record['verdicts'] = analyze_verdicts(record)
             text = format_report_text(record)
             self.dir.mkdir(parents=True, exist_ok=True)

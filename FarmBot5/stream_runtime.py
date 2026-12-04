@@ -366,6 +366,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
             last_pkts = 0
             enc_in_count = 0
             last_seq = 0
+            last_dxgi_fails = None
             supports_cap_ts = bool(getattr(enc, 'supports_cap_ts', False))
             while not closed.is_set() and state['gen'] == gen:
                 # Frame-driven wake: pushes each unique captured frame exactly once with zero beat judder!
@@ -387,6 +388,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                     gdi_pct = round(100.0 * cs['gdi'] / tot_mode, 1) if tot_mode > 0 else 0.0
                     cap_mode = cs['mode'] or ''
                     dxgi_err = ''
+                    dxgi_fails_delta = 0
                     if str(target).startswith('monitor:'):
                         try:
                             import fast_capture as _fc
@@ -395,6 +397,12 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                                 cap_mode = _fc.get_capture_mode(midx)
                             if hasattr(_fc, 'get_last_dxgi_error'):
                                 dxgi_err = _fc.get_last_dxgi_error(midx)
+                            if hasattr(_fc, 'get_dxgi_fail_count'):
+                                cur_df = int(_fc.get_dxgi_fail_count(midx))
+                                if last_dxgi_fails is None:
+                                    last_dxgi_fails = cur_df
+                                dxgi_fails_delta = max(0, cur_df - last_dxgi_fails)
+                                last_dxgi_fails = cur_df
                         except Exception:
                             pass
                     status = {'type': 'stream_status', 'target': target,
@@ -407,6 +415,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                               'cap_ms_avg': cs['cap_ms_avg'], 'cap_ms_max': cs['cap_ms_max'],
                               'max_send_ms': max_s_ms, 'hub_send_ms_max': max_s_ms,
                               'cap_mode': cap_mode, 'dxgi_err': dxgi_err,
+                              'dxgi_fails': dxgi_fails_delta,
                               'link': 'lan' if is_lan else 'wan'}
                     if on_status:
                         on_status(status)
@@ -786,6 +795,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
             avg_ms = round(ws_send_sum_ms / ws_send_cnt, 2) if ws_send_cnt > 0 else 0.0
             win_max = round(ws_send_max_ms, 2)
             base['ws_send_ms_avg'] = avg_ms
+            base['ws_send_ms_win_max'] = win_max
             base['ws_send_ms_max'] = round(max(ws_send_session_max, win_max), 2)
             base['max_send_ms'] = round(max(ws_send_session_max, win_max), 2)
             base['host_overflows'] = int(sub.dropped_to_key)
@@ -802,7 +812,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
                 pkt = sub.get_packet(timeout=0.15)
                 if pkt is None:
                     now = time.monotonic()
-                    if now - last_st >= 1.5 and ch.last_status:
+                    if now - last_st >= 1.0 and ch.last_status:
                         st_m = _merged_status()
                         if on_status:
                             on_status(st_m)
@@ -823,7 +833,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
                     if dt_ws > ws_send_session_max:
                         ws_send_session_max = dt_ws
                 now = time.monotonic()
-                if now - last_st >= 1.5 and ch.last_status:
+                if now - last_st >= 1.0 and ch.last_status:
                     st_m = _merged_status()
                     if on_status:
                         on_status(st_m)

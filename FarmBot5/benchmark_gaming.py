@@ -41,7 +41,7 @@ def _sample_nvidia_smi():
     return None
 
 
-def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir=''):
+def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir='', record_timeline=False):
     fc.ensure_1ms_timer()
     interval = 1.0 / max(10, int(target_fps))
     cap_ms_list = []
@@ -52,11 +52,17 @@ def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir=''):
     gdi_frames = 0
     gpu_samples = []
     enc_samples = []
+    timeline = []
 
     t_start = time.perf_counter()
     deadline = t_start + max(3.0, float(seconds))
     next_tick = t_start
-    last_smi = 0.0
+    last_smi = t_start
+    sec_fresh = 0
+    sec_rep = 0
+    sec_cap_max = 0.0
+    sec_yuv_max = 0.0
+    sec_mode = 'dxgi'
 
     while time.perf_counter() < deadline:
         t0 = time.perf_counter()
@@ -64,22 +70,33 @@ def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir=''):
         rel_fn = None
         if frame is not None:
             dxgi_frames += 1
+            sec_mode = 'dxgi'
             if is_fresh:
                 fresh_frames += 1
+                sec_fresh += 1
             else:
                 repeat_frames += 1
+                sec_rep += 1
         else:
             frame, _, rel_fn = fc.capture_monitor_gdi_owned(monitor_idx)
             gdi_frames += 1
             fresh_frames += 1
+            sec_fresh += 1
+            sec_mode = 'gdi'
         t1 = time.perf_counter()
-        cap_ms_list.append((t1 - t0) * 1000.0)
+        cap_ms = (t1 - t0) * 1000.0
+        cap_ms_list.append(cap_ms)
+        if cap_ms > sec_cap_max:
+            sec_cap_max = cap_ms
 
         try:
             tc0 = time.perf_counter()
             _ = cv2.cvtColor(frame, cv2.COLOR_BGRA2YUV_I420)
             tc1 = time.perf_counter()
-            conv_ms_list.append((tc1 - tc0) * 1000.0)
+            yuv_ms = (tc1 - tc0) * 1000.0
+            conv_ms_list.append(yuv_ms)
+            if yuv_ms > sec_yuv_max:
+                sec_yuv_max = yuv_ms
         finally:
             if rel_fn is not None:
                 rel_fn()
@@ -88,9 +105,25 @@ def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir=''):
         if now - last_smi >= 1.0:
             last_smi = now
             smi = _sample_nvidia_smi()
+            gpu_p = None
             if smi:
+                gpu_p = smi[0]
                 gpu_samples.append(smi[0])
                 enc_samples.append(smi[1])
+            if record_timeline and len(timeline) < 600:
+                timeline.append({
+                    't': round(now - t_start, 1),
+                    'cap': sec_mode,
+                    'fresh': sec_fresh,
+                    'rep': sec_rep,
+                    'cap_ms_max': round(sec_cap_max, 2),
+                    'yuv_ms_max': round(sec_yuv_max, 2),
+                    'gpu_pct': gpu_p,
+                })
+            sec_fresh = 0
+            sec_rep = 0
+            sec_cap_max = 0.0
+            sec_yuv_max = 0.0
 
         next_tick += interval
         rem = next_tick - time.perf_counter()
@@ -121,6 +154,8 @@ def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir=''):
         'gpu_util_avg_pct': round(sum(gpu_samples) / len(gpu_samples), 1) if gpu_samples else None,
         'nvenc_util_avg_pct': round(sum(enc_samples) / len(enc_samples), 1) if enc_samples else None,
     }
+    if record_timeline:
+        summary['timeline'] = timeline
 
     if reports_dir:
         rdir = Path(reports_dir)
@@ -140,8 +175,9 @@ def main():
     ap.add_argument('--seconds', type=float, default=30.0, help='Benchmark duration in seconds')
     ap.add_argument('--fps', type=int, default=60, help='Target capture FPS')
     ap.add_argument('--reports-dir', type=str, default='', help='Optional session_reports dir to save JSON summary')
+    ap.add_argument('--timeline', action='store_true', help='Include 1-second aligned local timeline samples')
     args = ap.parse_args()
-    res = run_benchmark(args.monitor, args.seconds, args.fps, args.reports_dir)
+    res = run_benchmark(args.monitor, args.seconds, args.fps, args.reports_dir, record_timeline=args.timeline)
     print(json.dumps(res, indent=2))
 
 

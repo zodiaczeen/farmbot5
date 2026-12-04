@@ -7,6 +7,7 @@ capture and accept touch/mouse coordinates at full physical 1920x1080 resolution
 import atexit
 import ctypes
 import ctypes.wintypes as wt
+from datetime import datetime
 import os
 import re
 import sys
@@ -65,19 +66,55 @@ def capture_error(operation):
     return RuntimeError('{} failed (Win32 {}: {}). Check the host desktop session and permissions; restart the host from Windows if needed.'.format(operation, code, detail))
 
 
+def _log_dxgi(msg):
+    ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+    sys.stderr.write(f'[{ts}] [fast_capture] {msg}\n')
+
+
+def _import_dxcam():
+    import dxcam
+    cam_cls = getattr(dxcam, 'DXCamera', None)
+    if cam_cls is not None and not hasattr(cam_cls, 'is_capturing'):
+        try:
+            cam_cls.is_capturing = False
+        except Exception:
+            pass
+    return dxcam
+
+
+def notify_display_change():
+    """Signal all per-monitor DXGI recovery workers that display topology/mode changed."""
+    global _DXGI_DISPLAY_GEN
+    _DXGI_DISPLAY_GEN += 1
+    with _DXGI_WORKERS_GUARD:
+        for idx, ev in list(_DXGI_WAKES.items()):
+            _DXGI_RETRY_AT.pop(idx, None)
+            _DXGI_UNSUPPORTED_STREAK.pop(idx, None)
+            _DXGI_TRANSIENT_STREAK.pop(idx, None)
+            ev.set()
+
+
 def reset_capture():
-    """Discard stale DXGI & GDI handles and cleanly recreate dxcam's Singleton DXFactory after a Primary switch."""
+    """Discard stale DXGI & GDI handles and cleanly recreate dxcam's Singleton DXFactory after a Primary switch.
+
+    Strict lock hierarchy: NEVER nest _mon_lock and _DXGI_FACTORY_LOCK.
+    """
+    global _DXGI_DISPLAY_GEN
+    # 1. Release per-monitor cameras under each _mon_lock ONLY (never holding _DXGI_FACTORY_LOCK).
+    for midx in list(_DXGI_CAMS.keys()):
+        with _mon_lock(midx):
+            _release_monitor_dxgi_unlocked(midx)
+    _DXGI_LAST.clear()
+    _DXGI_LAST_TS.clear()
+    _DXGI_RETRY_AT.clear()
+    _DXGI_LAST_ERROR.clear()
+    _DXGI_UNSUPPORTED_STREAK.clear()
+    _DXGI_TRANSIENT_STREAK.clear()
+    _DXGI_LAST_TOPO_SIG.clear()
+    # 2. Refresh dxcam's singleton DXFactory under _DXGI_FACTORY_LOCK ONLY.
     with _DXGI_FACTORY_LOCK:
-        for midx in list(_DXGI_CAMS.keys()):
-            with _mon_lock(midx):
-                _release_monitor_dxgi_unlocked(midx)
-        _DXGI_CAMS.clear()
-        _DXGI_CAM_KEYS.clear()
-        _DXGI_LAST.clear()
-        _DXGI_LAST_TS.clear()
-        _DXGI_RETRY_AT.clear()
-        _DXGI_LAST_ERROR.clear()
         _refresh_dxcam_factory_unlocked()
+    # 3. Close pooled GDI resources under _GDI_POOLS_LOCK ONLY.
     with _GDI_POOLS_LOCK:
         for pool in _GDI_POOLS.values():
             try:
@@ -85,6 +122,8 @@ def reset_capture():
             except Exception:
                 pass
         _GDI_POOLS.clear()
+    # 4. Wake any background recovery workers so they re-bind to the new topology.
+    notify_display_change()
 
 
 def set_stream_display_awake(delta):
@@ -116,6 +155,14 @@ _DXGI_LAST_TS = {}
 _DXGI_RETRY_AT = {}
 _DXGI_LAST_MODE = {}
 _DXGI_LAST_ERROR = {}
+_DXGI_FAIL_COUNT = {}
+_DXGI_UNSUPPORTED_STREAK = {}
+_DXGI_TRANSIENT_STREAK = {}
+_DXGI_LAST_TOPO_SIG = {}
+_DXGI_WORKERS_GUARD = threading.Lock()
+_DXGI_WORKERS = {}
+_DXGI_WAKES = {}
+_DXGI_DISPLAY_GEN = 0
 _GDI_POOLS_LOCK = threading.Lock()
 _GDI_POOLS = {}
 
@@ -143,6 +190,11 @@ def _format_dxgi_exc(exc):
     return f'{type(exc).__name__}({hr_str}{exc})'
 
 
+def _is_dxgi_unsupported_err(err_str):
+    s = str(err_str or '').lower()
+    return '0x887a0004' in s or '-2005270524' in s or 'dxgi_error_unsupported' in s
+
+
 def get_capture_mode(mon_idx):
     """Return last active capture path ('dxgi' or 'gdi') for monitor index."""
     return _DXGI_LAST_MODE.get(int(mon_idx), 'unknown')
@@ -153,12 +205,21 @@ def get_last_dxgi_error(mon_idx):
     return _DXGI_LAST_ERROR.get(int(mon_idx), '')
 
 
+def get_dxgi_fail_count(mon_idx):
+    """Return cumulative DXGI init/grab failure count for monitor index."""
+    return int(_DXGI_FAIL_COUNT.get(int(mon_idx), 0))
+
+
+def reset_dxgi_fail_count(mon_idx):
+    _DXGI_FAIL_COUNT[int(mon_idx)] = 0
+
+
 class POINT(ctypes.Structure):
     _fields_ = [('x', wt.LONG), ('y', wt.LONG)]
 
 
 def _release_monitor_dxgi_unlocked(mon_idx):
-    """Release ONLY mon_idx's DXGI camera without disturbing other monitors."""
+    """Release ONLY mon_idx's DXGI camera without disturbing other monitors (caller holds _mon_lock(mon_idx))."""
     idx = int(mon_idx)
     old = _DXGI_CAMS.pop(idx, None)
     cam_key = _DXGI_CAM_KEYS.pop(idx, None)
@@ -170,18 +231,20 @@ def _release_monitor_dxgi_unlocked(mon_idx):
         except Exception:
             pass
     if cam_key is not None:
+        # cam_key may be (luid_hi, luid_lo, dev_idx, out_idx, dname) or (dev_idx, out_idx)
+        inst_key = (cam_key[2], cam_key[3]) if len(cam_key) >= 4 else cam_key
         try:
-            import dxcam
+            dxcam = _import_dxcam()
             factory = getattr(dxcam, '__factory', None)
             if factory is not None and hasattr(factory, '_camera_instances'):
-                factory._camera_instances.pop(cam_key, None)
+                factory._camera_instances.pop(inst_key, None)
         except Exception:
             pass
 
 
 def _refresh_dxcam_factory_unlocked():
     try:
-        import dxcam
+        dxcam = _import_dxcam()
         old_f = getattr(dxcam, '__factory', None)
         if old_f is not None:
             if hasattr(old_f, 'clean_up'):
@@ -202,111 +265,211 @@ def _refresh_dxcam_factory_unlocked():
             dxcam.__factory = dxcam.DXFactory()
             return dxcam.__factory
     except Exception as exc:
-        sys.stderr.write(f'[fast_capture] DXFactory refresh error: {_format_dxgi_exc(exc)}\n')
+        _log_dxgi(f'DXFactory refresh error: {_format_dxgi_exc(exc)}')
     return None
 
 
-def _get_dxcam(mon_idx):
-    """Lazily initialize DXGI Desktop Duplication independently per monitor across all GPUs.
+def _monitor_topo_sig(monitors):
+    return tuple(
+        (m.get('device', ''), int(m.get('x', 0)), int(m.get('y', 0)),
+         int(m.get('width', 0)), int(m.get('height', 0)), bool(m.get('primary', False)))
+        for m in (monitors or [])
+    )
 
-    Logs exact original HRESULT/adapter/output errors before cleanup and never tears down
-    healthy cameras on other monitors while retrying this monitor.
+
+def _attempt_dxgi_create(mon_idx, allow_factory_refresh=False):
+    """Attempt to attach a DXGI duplicator for mon_idx. Runs ONLY on background recovery worker!
+
+    Never nests _mon_lock(mon_idx) and _DXGI_FACTORY_LOCK.
     """
     if os.name != 'nt':
-        return None
-    mon_idx = int(mon_idx)
-    now = time.monotonic()
-    with _mon_lock(mon_idx):
-        cam = _DXGI_CAMS.get(mon_idx)
+        return False
+    idx = int(mon_idx)
+    try:
+        dxcam = _import_dxcam()
+        monitors = list_monitors()
+        if not (0 <= idx < len(monitors)):
+            return False
+        topo_sig = _monitor_topo_sig(monitors)
+        prev_sig = _DXGI_LAST_TOPO_SIG.get(idx)
+        topo_changed = (prev_sig is not None and prev_sig != topo_sig)
+        _DXGI_LAST_TOPO_SIG[idx] = topo_sig
+
+        mon = monitors[idx]
+        wanted_dev = (mon.get('device') or '').lower()
+        wanted_rect = (mon['x'], mon['y'], mon['x'] + mon['width'], mon['y'] + mon['height'])
+
+        cam = None
+        cam_key = None
+        err_msg = ''
+
+        # Acquire ONLY _DXGI_FACTORY_LOCK while probing & creating on dxcam.__factory.
+        with _DXGI_FACTORY_LOCK:
+            def _try_attach():
+                exact_probes = []
+                rect_probes = []
+                factory = getattr(dxcam, '__factory', None)
+                if factory is not None and hasattr(factory, 'outputs'):
+                    devs = getattr(factory, 'devices', []) or []
+                    for di, outs in enumerate(factory.outputs):
+                        luid_hi, luid_lo = 0, 0
+                        if di < len(devs):
+                            try:
+                                luid = devs[di].desc.AdapterLuid
+                                luid_hi, luid_lo = int(luid.HighPart), int(luid.LowPart)
+                            except Exception:
+                                pass
+                        for oi, out in enumerate(outs):
+                            try:
+                                desc = out.desc
+                                dname = str(desc.DeviceName).lower()
+                                r = desc.DesktopCoordinates
+                                rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                                if wanted_dev and dname == wanted_dev:
+                                    exact_probes.append((luid_hi, luid_lo, di, oi, dname))
+                                elif not wanted_dev and rect == wanted_rect:
+                                    rect_probes.append((luid_hi, luid_lo, di, oi, dname))
+                            except Exception:
+                                continue
+                probes = exact_probes or rect_probes
+                last_err = ''
+                for luid_hi, luid_lo, dev_idx, out_idx, dname in probes:
+                    try:
+                        c_obj = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
+                        if c_obj is not None:
+                            return c_obj, (luid_hi, luid_lo, dev_idx, out_idx, dname), ''
+                    except Exception as exc:
+                        last_err = (
+                            f'dev={dev_idx} out={out_idx} luid=({luid_hi},{luid_lo}) '
+                            f'({dname}): {_format_dxgi_exc(exc)}'
+                        )
+                        _log_dxgi(f'DXGI create failed mon={idx} {last_err}')
+                        if factory is not None and hasattr(factory, '_camera_instances'):
+                            factory._camera_instances.pop((dev_idx, out_idx), None)
+                return None, None, last_err or f'no DXGI output matched {wanted_dev} {wanted_rect}'
+
+            if topo_changed:
+                _refresh_dxcam_factory_unlocked()
+            cam, cam_key, err_msg = _try_attach()
+            if cam is None and ('no DXGI output matched' in err_msg or (allow_factory_refresh and not _is_dxgi_unsupported_err(err_msg))):
+                other_live = [k for k in list(_DXGI_CAMS.keys()) if k != idx]
+                if not other_live or 'no DXGI output matched' in err_msg:
+                    _refresh_dxcam_factory_unlocked()
+                    cam, cam_key, err_msg = _try_attach()
+
         if cam is not None:
-            return cam
-        if now < _DXGI_RETRY_AT.get(mon_idx, 0.0):
-            return None
-        try:
-            import dxcam
-            monitors = list_monitors()
-            if not (0 <= mon_idx < len(monitors)):
-                return None
-            mon = monitors[mon_idx]
-            wanted_dev = (mon.get('device') or '').lower()
-            wanted_rect = (mon['x'], mon['y'], mon['x'] + mon['width'], mon['y'] + mon['height'])
+            # Attach under _mon_lock(idx) ONLY (after _DXGI_FACTORY_LOCK is released).
+            with _mon_lock(idx):
+                old = _DXGI_CAMS.get(idx)
+                _DXGI_CAMS[idx] = cam
+                _DXGI_CAM_KEYS[idx] = cam_key
+                _DXGI_RETRY_AT.pop(idx, None)
+                _DXGI_LAST_ERROR.pop(idx, None)
+                _DXGI_UNSUPPORTED_STREAK.pop(idx, None)
+                _DXGI_TRANSIENT_STREAK.pop(idx, None)
+            if old is not None and old is not cam:
+                try:
+                    old.release()
+                except Exception:
+                    pass
+            _log_dxgi(f'DXGI attached mon={idx} key={cam_key}')
+            return True
 
-            with _DXGI_FACTORY_LOCK:
-                def _try_attach():
-                    probes = []
-                    factory = getattr(dxcam, '__factory', None)
-                    if factory is not None and hasattr(factory, 'outputs'):
-                        for di, outs in enumerate(factory.outputs):
-                            for oi, out in enumerate(outs):
-                                try:
-                                    desc = out.desc
-                                    dname = str(desc.DeviceName).lower()
-                                    r = desc.DesktopCoordinates
-                                    rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
-                                    if (wanted_dev and dname == wanted_dev) or rect == wanted_rect:
-                                        probes.append((di, oi, dname))
-                                except Exception:
-                                    continue
-                    last_err = ''
-                    for dev_idx, out_idx, dname in probes:
-                        try:
-                            c_obj = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
-                            if c_obj is not None:
-                                return c_obj, (dev_idx, out_idx), ''
-                        except Exception as exc:
-                            last_err = f'dev={dev_idx} out={out_idx} ({dname}): {_format_dxgi_exc(exc)}'
-                            sys.stderr.write(f'[fast_capture] DXGI create failed mon={mon_idx} {last_err}\n')
-                            # Clean ONLY this failed (dev_idx, out_idx) slot so partial cameras don't poison retries
-                            if factory is not None and hasattr(factory, '_camera_instances'):
-                                factory._camera_instances.pop((dev_idx, out_idx), None)
-                    return None, None, last_err or (f'no DXGI output matched {wanted_dev} {wanted_rect}')
+        _DXGI_FAIL_COUNT[idx] = int(_DXGI_FAIL_COUNT.get(idx, 0)) + 1
+        _DXGI_LAST_ERROR[idx] = err_msg
+        if _is_dxgi_unsupported_err(err_msg):
+            streak = int(_DXGI_UNSUPPORTED_STREAK.get(idx, 0)) + 1
+            _DXGI_UNSUPPORTED_STREAK[idx] = streak
+            delay = min(15.0, 2.0 * (2 ** min(3, streak - 1)))
+        else:
+            streak = int(_DXGI_TRANSIENT_STREAK.get(idx, 0)) + 1
+            _DXGI_TRANSIENT_STREAK[idx] = streak
+            delay = min(5.0, 0.5 * (2 ** min(3, streak - 1)))
+        _DXGI_RETRY_AT[idx] = time.monotonic() + delay
+        return False
+    except Exception as exc:
+        err_msg = _format_dxgi_exc(exc)
+        _DXGI_FAIL_COUNT[idx] = int(_DXGI_FAIL_COUNT.get(idx, 0)) + 1
+        _DXGI_LAST_ERROR[idx] = err_msg
+        _log_dxgi(f'DXGI init error mon={idx}: {err_msg}')
+        streak = int(_DXGI_TRANSIENT_STREAK.get(idx, 0)) + 1
+        _DXGI_TRANSIENT_STREAK[idx] = streak
+        _DXGI_RETRY_AT[idx] = time.monotonic() + min(5.0, 0.5 * (2 ** min(3, streak - 1)))
+        return False
 
-                cam, cam_key, err_msg = _try_attach()
-                if cam is None:
-                    # Only rebuild the singleton DXFactory if no other monitor has a live camera,
-                    # OR if no matching output existed at all (display topology changed).
-                    other_live = [k for k in _DXGI_CAMS.keys() if k != mon_idx]
-                    if not other_live or 'no DXGI output matched' in err_msg:
-                        for k in list(_DXGI_CAMS.keys()):
-                            if k != mon_idx:
-                                _release_monitor_dxgi_unlocked(k)
-                        _refresh_dxcam_factory_unlocked()
-                        cam, cam_key, err_msg = _try_attach()
-                if cam is not None:
-                    _DXGI_CAMS[mon_idx] = cam
-                    _DXGI_CAM_KEYS[mon_idx] = cam_key
-                    _DXGI_RETRY_AT.pop(mon_idx, None)
-                    _DXGI_LAST_ERROR.pop(mon_idx, None)
-                    return cam
-                _DXGI_LAST_ERROR[mon_idx] = err_msg
-                _DXGI_RETRY_AT[mon_idx] = time.monotonic() + 1.5
-                return None
-        except Exception as exc:
-            err_msg = _format_dxgi_exc(exc)
-            _DXGI_LAST_ERROR[mon_idx] = err_msg
-            sys.stderr.write(f'[fast_capture] DXGI init error mon={mon_idx}: {err_msg}\n')
-            _DXGI_RETRY_AT[mon_idx] = time.monotonic() + 1.5
-            return None
+
+def _dxgi_recovery_loop(mon_idx):
+    """Single background DXGI recovery worker per monitor output (never stalls frame delivery!)."""
+    idx = int(mon_idx)
+    ev = _DXGI_WAKES[idx]
+    last_gen = _DXGI_DISPLAY_GEN
+    while True:
+        # Wait until woken or backoff timer expires
+        now = time.monotonic()
+        retry_at = _DXGI_RETRY_AT.get(idx, 0.0)
+        wait_s = max(0.0, retry_at - now)
+        if _DXGI_CAMS.get(idx) is not None:
+            ev.wait(timeout=2.0)
+            ev.clear()
+            continue
+        if wait_s > 0.0:
+            ev.wait(timeout=min(wait_s, 1.0))
+            ev.clear()
+            # Re-check display topology/gen in case display mode changed while sleeping
+            if _DXGI_DISPLAY_GEN != last_gen:
+                last_gen = _DXGI_DISPLAY_GEN
+                _DXGI_RETRY_AT.pop(idx, None)
+            elif time.monotonic() < _DXGI_RETRY_AT.get(idx, 0.0):
+                continue
+        else:
+            ev.clear()
+        if _DXGI_CAMS.get(idx) is not None:
+            continue
+        first_try = (_DXGI_UNSUPPORTED_STREAK.get(idx, 0) == 0 and _DXGI_TRANSIENT_STREAK.get(idx, 0) == 0)
+        _attempt_dxgi_create(idx, allow_factory_refresh=first_try)
+        last_gen = _DXGI_DISPLAY_GEN
+
+
+def _trigger_dxgi_recovery(mon_idx, reset_backoff=False):
+    """Non-blocking nudge to ensure mon_idx's background DXGI recovery worker is running."""
+    if os.name != 'nt':
+        return
+    idx = int(mon_idx)
+    with _DXGI_WORKERS_GUARD:
+        ev = _DXGI_WAKES.get(idx)
+        if ev is None:
+            ev = threading.Event()
+            _DXGI_WAKES[idx] = ev
+        if reset_backoff:
+            _DXGI_RETRY_AT.pop(idx, None)
+            _DXGI_UNSUPPORTED_STREAK.pop(idx, None)
+            _DXGI_TRANSIENT_STREAK.pop(idx, None)
+        t = _DXGI_WORKERS.get(idx)
+        if t is None or not t.is_alive():
+            t = threading.Thread(target=_dxgi_recovery_loop, args=(idx,), daemon=True, name=f'DXGIRecover-M{idx}')
+            _DXGI_WORKERS[idx] = t
+            ev.set()
+            t.start()
+        elif reset_backoff or time.monotonic() >= _DXGI_RETRY_AT.get(idx, 0.0):
+            ev.set()
 
 
 def capture_monitor_dxgi_meta(mon_idx=0):
     """Grab Monitor 0/1 straight from GPU VRAM via DXGI (~1-2ms).
 
-    Returns (frame, is_fresh, captured_at):
-    - is_fresh=True when DXGI delivered a brand-new desktop frame (captured_at = now).
-    - is_fresh=False when DXGI returned None (static desktop) and we return the cached frame
-      with its ORIGINAL captured_at timestamp preserved!
-    - (None, False, 0.0) when DXGI is unavailable (caller falls back to pooled GDI).
+    NEVER performs inline DXGI initialization or DXFactory rebuilds on the capture thread!
+    If DXGI is not yet attached, nudges the per-monitor background recovery worker and returns
+    (None, False, 0.0) immediately so pooled GDI keeps delivering frames smoothly.
     """
     ensure_1ms_timer()
     idx = int(mon_idx)
-    cam = _get_dxcam(idx)
-    if cam is None:
+    if os.name != 'nt':
         return None, False, 0.0
     try:
         with _mon_lock(idx):
             cur_cam = _DXGI_CAMS.get(idx)
             if cur_cam is None:
+                _trigger_dxgi_recovery(idx)
                 return None, False, 0.0
             frame = cur_cam.grab()
         if frame is not None:
@@ -326,12 +489,13 @@ def capture_monitor_dxgi_meta(mon_idx=0):
         return None, False, 0.0
     except Exception as exc:
         err_msg = f'grab: {_format_dxgi_exc(exc)}'
+        _DXGI_FAIL_COUNT[idx] = int(_DXGI_FAIL_COUNT.get(idx, 0)) + 1
         _DXGI_LAST_ERROR[idx] = err_msg
-        sys.stderr.write(f'[fast_capture] DXGI grab failed mon={idx}: {err_msg}\n')
+        _log_dxgi(f'DXGI grab failed mon={idx}: {err_msg}')
         with _mon_lock(idx):
             _release_monitor_dxgi_unlocked(idx)
-            # Short 0.5s cooldown so DXGI auto-heals immediately after DX12 fullscreen flip/access-lost!
             _DXGI_RETRY_AT[idx] = time.monotonic() + 0.5
+        _trigger_dxgi_recovery(idx, reset_backoff=False)
         return None, False, 0.0
 
 
@@ -341,20 +505,26 @@ def capture_monitor_dxgi_bgra(mon_idx=0):
     return frame
 
 
-def wait_for_dxgi_ready(mon_idx, timeout=2.0):
-    """Wait with a bounded deadline for a real DXGI capture on mon_idx after a Primary Display switch."""
+def wait_for_dxgi_ready(mon_idx, timeout=1.5):
+    """Wait with a bounded deadline for background DXGI attach after a Primary Display switch.
+
+    Never clears retry cooldown in a tight loop, and aborts early if DXGI_ERROR_UNSUPPORTED (0x887A0004)
+    is reported so game launch is not stalled.
+    """
     if os.name != 'nt':
         return False
     idx = int(mon_idx)
-    deadline = time.monotonic() + max(0.2, float(timeout))
-    # Allow Windows ~150ms to finish settling the DWM swapchain after ChangeDisplaySettingsExW
-    time.sleep(0.15)
+    deadline = time.monotonic() + max(0.15, float(timeout))
+    _trigger_dxgi_recovery(idx, reset_backoff=True)
+    time.sleep(0.12)
     while time.monotonic() < deadline:
-        _DXGI_RETRY_AT.pop(idx, None)
-        frame, _, _ = capture_monitor_dxgi_meta(idx)
-        if frame is not None:
-            return True
-        time.sleep(0.08)
+        if _DXGI_CAMS.get(idx) is not None:
+            frame, _, _ = capture_monitor_dxgi_meta(idx)
+            if frame is not None:
+                return True
+        if _is_dxgi_unsupported_err(_DXGI_LAST_ERROR.get(idx, '')):
+            return False
+        time.sleep(0.06)
     return False
 
 

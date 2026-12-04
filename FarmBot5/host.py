@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 635
-APK_VERSION_NAME = '6.0.0-alpha36'
+APK_VERSION_CODE = 636
+APK_VERSION_NAME = '6.0.0-alpha37'
 _WOL_CACHE = None
 
 
@@ -5220,28 +5220,101 @@ class Handler(BaseHTTPRequestHandler):
         stream_sid = secrets.token_hex(4)
         state['session_id'] = stream_sid
         host_last_st = {}
+        host_timeline = []
+        host_agg = {
+            'samples': 0, 'gdi_pct_sum': 0.0, 'fresh_sum': 0.0, 'rep_sum': 0.0,
+            'enc_in_sum': 0.0, 'enc_sum': 0.0, 'enc_min': 9999.0,
+            'cap_ms_max': 0.0, 'ws_ms_max': 0.0, 'dxgi_fails': 0,
+            'dxgi_last_err': '', 'host_ovf': 0, 'last_tl_sec': -1,
+        }
         host_errors = []
+
+        def _build_session_host_metrics():
+            snap = dict(host_last_st)
+            n = max(1, host_agg['samples'])
+            if host_agg['samples'] > 0:
+                snap['samples'] = host_agg['samples']
+                snap['gdi_pct_session'] = round(host_agg['gdi_pct_sum'] / n, 1)
+                snap['fresh_cap_fps_avg'] = round(host_agg['fresh_sum'] / n, 1)
+                snap['repeat_fps_avg'] = round(host_agg['rep_sum'] / n, 1)
+                snap['enc_in_fps_avg'] = round(host_agg['enc_in_sum'] / n, 1)
+                snap['enc_fps_avg'] = round(host_agg['enc_sum'] / n, 1)
+                snap['enc_fps_min'] = round(host_agg['enc_min'], 1) if host_agg['enc_min'] < 9999.0 else 0.0
+                snap['cap_ms_max_session'] = round(host_agg['cap_ms_max'], 2)
+                snap['ws_send_ms_max_session'] = round(host_agg['ws_ms_max'], 2)
+                snap['dxgi_fail_count'] = int(host_agg['dxgi_fails'])
+                if host_agg['dxgi_last_err']:
+                    snap['dxgi_last_error'] = host_agg['dxgi_last_err']
+                snap['host_overflows'] = max(int(snap.get('host_overflows') or 0), int(host_agg['host_ovf']))
+            snap['input_coalesced'] = in_queue.coalesced
+            snap['input_max_depth'] = in_queue.max_depth
+            return snap
 
         def _on_ws_status(status):
             c.record_stream_status(status)
             if isinstance(status, dict):
                 host_last_st.update(status)
-                host_last_st['input_coalesced'] = in_queue.coalesced
-                host_last_st['input_max_depth'] = in_queue.max_depth
-                c.session_reports().record_host_metrics(state['target'], host_last_st, session_id=stream_sid)
+                elapsed_s = round(time.monotonic() - ws_started_at, 1)
+                sec_bucket = int(elapsed_s)
+                if sec_bucket != host_agg['last_tl_sec']:
+                    host_agg['last_tl_sec'] = sec_bucket
+                    host_agg['samples'] += 1
+                    g_pct = float(status.get('gdi_pct') or (100.0 if status.get('cap_mode') == 'gdi' else 0.0))
+                    fr = float(status.get('fresh_cap_fps') or 0.0)
+                    rp = float(status.get('repeat_fps') or 0.0)
+                    ein = float(status.get('enc_in_fps') or 0.0)
+                    ef = float(status.get('enc_fps') or 0.0)
+                    cm_max = float(status.get('cap_ms_max') or 0.0)
+                    ws_wmax = float(status.get('ws_send_ms_win_max') if status.get('ws_send_ms_win_max') is not None else (status.get('ws_send_ms_max') or 0.0))
+                    ws_smax = float(status.get('ws_send_ms_max') or ws_wmax)
+                    df_d = int(status.get('dxgi_fails') or 0)
+                    host_agg['gdi_pct_sum'] += g_pct
+                    host_agg['fresh_sum'] += fr
+                    host_agg['rep_sum'] += rp
+                    host_agg['enc_in_sum'] += ein
+                    host_agg['enc_sum'] += ef
+                    if ef > 0.0 and ef < host_agg['enc_min']:
+                        host_agg['enc_min'] = ef
+                    if cm_max > host_agg['cap_ms_max']:
+                        host_agg['cap_ms_max'] = cm_max
+                    if ws_smax > host_agg['ws_ms_max']:
+                        host_agg['ws_ms_max'] = ws_smax
+                    host_agg['dxgi_fails'] += df_d
+                    if status.get('dxgi_err'):
+                        host_agg['dxgi_last_err'] = str(status['dxgi_err'])
+                    host_agg['host_ovf'] = max(host_agg['host_ovf'], int(status.get('host_overflows') or 0))
+                    if len(host_timeline) < 600:
+                        host_timeline.append({
+                            't': elapsed_s,
+                            'cap': status.get('cap_mode', ''),
+                            'gdi_pct': round(g_pct, 1),
+                            'fresh': round(fr, 1),
+                            'rep': round(rp, 1),
+                            'enc_in': round(ein, 1),
+                            'enc': round(ef, 1),
+                            'cap_ms': round(float(status.get('cap_ms_avg') or 0.0), 2),
+                            'cap_max': round(cm_max, 2),
+                            'ws_max': round(ws_wmax, 2),
+                            'ovf': int(status.get('host_overflows') or 0),
+                            'dxgi_fails': df_d,
+                        })
+                c.session_reports().record_host_metrics(
+                    state['target'], _build_session_host_metrics(),
+                    session_id=stream_sid, timeline=host_timeline,
+                )
 
         def _save_host_ws_report():
             dur = time.monotonic() - ws_started_at
-            host_last_st['input_coalesced'] = in_queue.coalesced
-            host_last_st['input_max_depth'] = in_queue.max_depth
-            c.session_reports().record_host_metrics(state['target'], host_last_st, session_id=stream_sid)
-            if dur < 3.0 or float(host_last_st.get('enc_fps') or 0) <= 0.0:
+            snap_st = _build_session_host_metrics()
+            c.session_reports().record_host_metrics(
+                state['target'], snap_st, session_id=stream_sid, timeline=host_timeline,
+            )
+            if dur < 3.0 or float(snap_st.get('enc_fps') or snap_st.get('enc_fps_avg') or 0) <= 0.0:
                 return
             q_dim = {
                 '360': (640, 360), '720': (1280, 720), '900': (1600, 900),
                 '1080': (1920, 1080), '1080u': (1920, 1080),
             }.get(state['quality'], (1920, 1080))
-            snap_st = dict(host_last_st)
             snap_errs = list(host_errors[:15])
             snap_payload = {
                 'session_id': stream_sid,
@@ -5262,13 +5335,14 @@ class Handler(BaseHTTPRequestHandler):
                     'link': snap_st.get('link') or ('lan' if state.get('is_lan') else 'wan'),
                     'width': q_dim[0],
                     'height': q_dim[1],
-                    'fps_avg': snap_st.get('enc_fps', 0),
+                    'fps_avg': snap_st.get('enc_fps_avg', snap_st.get('enc_fps', 0)),
                     'fps_last': snap_st.get('enc_fps', 0),
                     'codec': snap_st.get('codec', state['codec']),
                     'backend': snap_st.get('backend', ''),
                     'coalesced_moves': in_queue.coalesced,
                 },
                 'host_metrics': snap_st,
+                'host_timeline': list(host_timeline),
                 'anomalies': snap_errs,
             }
 
@@ -5351,6 +5425,12 @@ def serve(ctrl, port=8765):
 
 
 if __name__ == '__main__':
+    if os.name == 'nt' and not getattr(sys, 'frozen', False):
+        try:
+            import ctypes as _ct
+            _ct.windll.kernel32.SetDllDirectoryW(None)
+        except Exception:
+            pass
     p = argparse.ArgumentParser()
     p.add_argument('--root', required=True)
     p.add_argument('--python')

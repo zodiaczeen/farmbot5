@@ -154,6 +154,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile int diagCoalescedMoves = 0;
     private volatile int diagQueueOverflows = 0;
     private volatile int diagDecoderTimeouts = 0;
+    private volatile int diagFramesSkipped = 0;
     private volatile long diagRecoveryStartMs = 0L;
     private volatile int diagRecoveryCount = 0;
     private volatile double diagRecoveryMaxMs = 0.0;
@@ -161,6 +162,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile long diagRenderLastVsyncNs = 0L;
     private volatile double diagRenderIntervalSumMs = 0.0;
     private volatile double diagRenderIntervalMaxMs = 0.0;
+    private volatile long diagLastPktArrivalNs = 0L;
+    private volatile double secPktMaxGapMs = 0.0;
+    private volatile double secDecMaxGapMs = 0.0;
+    private volatile double secRenderMaxGapMs = 0.0;
+    private volatile int secSkipped = 0;
+    private volatile int secFreezes = 0;
+    private final java.util.List<JSONObject> diagTimeline =
+        java.util.Collections.synchronizedList(new java.util.ArrayList<>());
     private final java.util.concurrent.atomic.AtomicBoolean diagReleasedSinceVsync =
         new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile Socket controlSocket;
@@ -210,6 +219,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         diagRenderFrames++;
                         diagRenderIntervalSumMs += rdt;
                         if (rdt > diagRenderIntervalMaxMs) diagRenderIntervalMaxMs = rdt;
+                        if (rdt > secRenderMaxGapMs) secRenderMaxGapMs = rdt;
                     }
                 }
                 diagRenderLastVsyncNs = frameTimeNanos;
@@ -1499,6 +1509,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagCoalescedMoves = 0;
         diagQueueOverflows = 0;
         diagDecoderTimeouts = 0;
+        diagFramesSkipped = 0;
         diagRecoveryStartMs = 0L;
         diagRecoveryCount = 0;
         diagRecoveryMaxMs = 0.0;
@@ -1506,6 +1517,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagRenderLastVsyncNs = 0L;
         diagRenderIntervalSumMs = 0.0;
         diagRenderIntervalMaxMs = 0.0;
+        diagLastPktArrivalNs = 0L;
+        secPktMaxGapMs = 0.0;
+        secDecMaxGapMs = 0.0;
+        secRenderMaxGapMs = 0.0;
+        secSkipped = 0;
+        secFreezes = 0;
+        diagTimeline.clear();
         diagReleasedSinceVsync.set(false);
         diagAnomalies.clear();
     }
@@ -1592,12 +1610,19 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             actual.put("render_interval_max_ms", Math.round(diagRenderIntervalMaxMs * 10.0) / 10.0);
             actual.put("queue_overflows", diagQueueOverflows);
             actual.put("decoder_timeouts", diagDecoderTimeouts);
+            actual.put("frames_skipped", diagFramesSkipped);
             actual.put("recovery_count", diagRecoveryCount);
             actual.put("recovery_max_ms", Math.round(diagRecoveryMaxMs * 10.0) / 10.0);
             actual.put("input_ack_avg_ms", Math.round(rttAvg * 10.0) / 10.0);
             actual.put("input_ack_max_ms", Math.round(diagInputRttMaxMs * 10.0) / 10.0);
             actual.put("coalesced_moves", diagCoalescedMoves);
             root.put("actual", actual);
+
+            JSONArray tlArr = new JSONArray();
+            synchronized (diagTimeline) {
+                for (JSONObject item : diagTimeline) tlArr.put(item);
+            }
+            root.put("client_timeline", tlArr);
 
             JSONArray anom = new JSONArray();
             synchronized (diagAnomalies) {
@@ -2315,6 +2340,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         continue;
                     }
                     if (frame.opcode != 0x2 || frame.data.length <= 6) continue;
+                    long pktNowNs = System.nanoTime();
+                    long prevPktNs = diagLastPktArrivalNs;
+                    diagLastPktArrivalNs = pktNowNs;
+                    if (prevPktNs > 0L) {
+                        double pktDtMs = (pktNowNs - prevPktNs) / 1_000_000.0;
+                        if (pktDtMs > secPktMaxGapMs) secPktMaxGapMs = pktDtMs;
+                    }
                     boolean isKey = (frame.data[0] == 1);
                     if (!seenKey) {
                         if (!isKey) continue;
@@ -2479,6 +2511,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                     int nextIdx = dec.dequeueOutputBuffer(info, 0);
                                                     if (nextIdx >= 0) {
                                                         dec.releaseOutputBuffer(latest, false);
+                                                        diagFramesSkipped++;
+                                                        secSkipped++;
                                                         latest = nextIdx;
                                                     } else {
                                                         break;
@@ -2503,6 +2537,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                     int nextIdx = dec.dequeueOutputBuffer(info, 0);
                                                     if (nextIdx >= 0) {
                                                         dec.releaseOutputBuffer(latest, false);
+                                                        diagFramesSkipped++;
+                                                        secSkipped++;
                                                         latest = nextIdx;
                                                     } else {
                                                         break;
@@ -2551,10 +2587,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                 diagFrames++;
                                                 diagIntervalSumMs += dtMs;
                                                 if (dtMs > diagIntervalMaxMs) diagIntervalMaxMs = dtMs;
+                                                if (dtMs > secDecMaxGapMs) secDecMaxGapMs = dtMs;
                                                 double expectedMs = 1000.0 / Math.max(15, currentFps);
                                                 diagJitterSumMs += Math.abs(dtMs - expectedMs);
                                                 if (dtMs >= 50.0) {
                                                     diagFreezes++;
+                                                    secFreezes++;
                                                     if (dtMs >= 120.0) {
                                                         recordDiagAnomaly(String.format(Locale.US, "Frame freeze %.0fms", dtMs));
                                                     }
@@ -2566,6 +2604,25 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         if (now - stamp >= 1000L) {
                                             final int fps = Math.round(frames * 1000f / (now - stamp));
                                             diagLastFps = fps;
+                                            if (diagTimeline.size() < 600) {
+                                                try {
+                                                    JSONObject tlEntry = new JSONObject();
+                                                    double elSec = diagStartMs > 0 ? ((now - diagStartMs) / 1000.0) : 0.0;
+                                                    tlEntry.put("t", Math.round(elSec * 10.0) / 10.0);
+                                                    tlEntry.put("fps", fps);
+                                                    tlEntry.put("pkt_max_ms", Math.round(secPktMaxGapMs * 10.0) / 10.0);
+                                                    tlEntry.put("dec_max_ms", Math.round(secDecMaxGapMs * 10.0) / 10.0);
+                                                    tlEntry.put("ren_max_ms", Math.round(secRenderMaxGapMs * 10.0) / 10.0);
+                                                    tlEntry.put("skip", secSkipped);
+                                                    tlEntry.put("frz", secFreezes);
+                                                    diagTimeline.add(tlEntry);
+                                                } catch (Exception ignored) {}
+                                            }
+                                            secPktMaxGapMs = 0.0;
+                                            secDecMaxGapMs = 0.0;
+                                            secRenderMaxGapMs = 0.0;
+                                            secSkipped = 0;
+                                            secFreezes = 0;
                                             final int cw = videoWidth;
                                             final int ch = videoHeight;
                                             final String seatPrefix = gamingMode

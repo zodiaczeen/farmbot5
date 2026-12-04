@@ -1092,6 +1092,97 @@ class CaptureLifecycleTests(unittest.TestCase):
         finally:
             enc.close()
 
+    def test_fast_capture_off_thread_recovery_and_no_inline_block(self):
+        import fast_capture as fc
+        # Capture call when no DXGI camera is attached must return immediately (never block inline)
+        with patch.object(fc, '_trigger_dxgi_recovery') as trig:
+            fc._DXGI_CAMS.pop(97, None)
+            t0 = time.perf_counter()
+            frame, is_fresh, ts = fc.capture_monitor_dxgi_meta(97)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertIsNone(frame)
+        self.assertFalse(is_fresh)
+        self.assertEqual(ts, 0.0)
+        self.assertLess(elapsed_ms, 50.0)
+        trig.assert_called_once_with(97)
+        # reset_capture must complete cleanly without AB/BA lock nesting
+        fc.reset_capture()
+
+    def test_isolated_game_spawn_clears_dll_directory(self):
+        import os, sys
+        import gaming_room as gr
+        if os.name != 'nt':
+            self.skipTest('Windows-only SetDllDirectoryW test')
+        prev = gr._get_dll_directory()
+        try:
+            test_dir = os.path.dirname(sys.executable)
+            gr._set_dll_directory(test_dir)
+            self.assertTrue(gr._get_dll_directory())
+            proc = gr._spawn_external_game_isolated(
+                [sys.executable, '-c',
+                 'import ctypes, ctypes.wintypes as wt; k=ctypes.windll.kernel32; '
+                 'k.GetDllDirectoryW.argtypes=[wt.DWORD, wt.LPWSTR]; k.GetDllDirectoryW.restype=wt.DWORD; '
+                 'b=ctypes.create_unicode_buffer(512); n=k.GetDllDirectoryW(512, b); '
+                 'print("DLLDIR=" + (b.value if n else ""))'],
+                cwd=test_dir,
+            )
+            out, _ = proc.communicate(timeout=10)
+            self.assertEqual(proc.returncode, 0)
+            # Parent non-frozen process also cleared SetDllDirectoryW(None)
+            self.assertEqual(gr._get_dll_directory(), '')
+        finally:
+            gr._set_dll_directory(prev or None)
+
+    def test_session_report_uses_session_wide_gdi_and_freeze_correlation(self):
+        import session_report as sr
+        rec = {
+            'source': 'android',
+            'device_name': 'Pixel 7a',
+            'duration_sec': 120.0,
+            'intended': {'target': 'monitor:1', 'width': 1920, 'height': 1080, 'fps': 60, 'codec': 'hevc'},
+            'actual': {
+                'width': 1920, 'height': 1080, 'fps_avg': 35.6, 'fps_last': 60,
+                'frames': 4200, 'frame_interval_avg_ms': 27.8, 'frame_interval_max_ms': 1903.0,
+                'jitter_avg_ms': 12.2, 'freezes': 100, 'frames_skipped': 14,
+                'input_ack_avg_ms': 7.7, 'input_ack_max_ms': 34.0,
+            },
+            # Final sample looks healthy (dxgi, 60fps), but session-wide aggregates show 90% GDI & 406 DXGI fails!
+            'host_metrics': {
+                'enc_fps': 60.0, 'enc_fps_avg': 38.0, 'enc_fps_min': 22.0,
+                'cap_mode': 'dxgi', 'gdi_pct': 0.0, 'gdi_pct_session': 90.0,
+                'cap_ms_max_session': 42.5, 'ws_send_ms_max_session': 31.0,
+                'dxgi_fail_count': 406, 'dxgi_last_error': '0x887A0004 DXGI_ERROR_UNSUPPORTED',
+                'backend': 'hevc_nvenc',
+            },
+            'client_timeline': [
+                {'t': 11.1, 'fps': 18, 'pkt_max_ms': 1890.0, 'dec_max_ms': 1903.0, 'ren_max_ms': 1899.9, 'skip': 3, 'frz': 4},
+            ],
+            'host_timeline': [
+                {'t': 11.0, 'cap': 'gdi', 'gdi_pct': 100.0, 'fresh': 24.0, 'enc': 24.0, 'cap_max': 41.2, 'ws_max': 2.5, 'dxgi_fails': 2},
+            ],
+        }
+        txt = sr.format_report_text(rec)
+        self.assertIn('PC CAPTURE SLOW (GDI FALLBACK)', txt)
+        self.assertIn('DXGI INIT FAILURES: 406', txt)
+        self.assertIn('Skipped 14', txt)
+        self.assertIn('Freeze Correlation (Worst 1s Windows)', txt)
+        self.assertIn('[+11.1s]', txt)
+        self.assertIn('gdi=100.0%', txt)
+
+    def test_dxgi_unsupported_backoff_and_wait_aborts_early(self):
+        import fast_capture as fc
+        idx = 96
+        fc._DXGI_CAMS.pop(idx, None)
+        fc._DXGI_LAST_ERROR[idx] = 'dev=0 out=0: COMError(0x887A0004 DXGI_ERROR_UNSUPPORTED)'
+        self.assertTrue(fc._is_dxgi_unsupported_err(fc._DXGI_LAST_ERROR[idx]))
+        with patch.object(fc, '_trigger_dxgi_recovery'):
+            t0 = time.perf_counter()
+            ok = fc.wait_for_dxgi_ready(idx, timeout=2.0)
+            elapsed = time.perf_counter() - t0
+        self.assertFalse(ok)
+        self.assertLess(elapsed, 0.6)
+        fc._DXGI_LAST_ERROR.pop(idx, None)
+
 
 if __name__ == '__main__':
     unittest.main()
