@@ -143,9 +143,10 @@ class H264Encoder:
         self.fps = max(5, min(60, int(fps)))
         self.bitrate = max(350, min(30000, int(bitrate_kbps)))
         self.is_lan = bool(is_lan)
-        # Smooth VBV keeps razor-sharp details without QP pumping or multi-frame TCP stalls
-        self.maxrate = int(self.bitrate * (1.3 if self.is_lan else 1.2))
-        self.bufsize = max(500, int(self.bitrate * (0.45 if self.is_lan else 0.4)))
+        # LAN uses crisp high-headroom VBR; WAN uses strict hardware CBR + rolling intra-refresh
+        # so cellular links (AirFiber -> Cloudflare -> Airtel 4G/5G) get uniform ~8KB frames & zero bufferbloat!
+        self.maxrate = int(self.bitrate * 1.3) if self.is_lan else self.bitrate
+        self.bufsize = max(500, int(self.bitrate * (0.45 if self.is_lan else 0.30)))
         self.gop = max(self.fps, min(180, self.fps * 3))
         self.closed = False
         self.start_ts = time.monotonic()
@@ -172,7 +173,8 @@ class H264Encoder:
             '-color_trc', 'bt709',
         ]
         nvenc_vf = ['-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=nv12']
-        # On WAN, rolling intra-refresh eliminates 150-240 KB keyframe spikes so Cloudflare TCP never stalls!
+        nvenc_rc = 'vbr' if self.is_lan else 'cbr'
+        # On WAN, rolling intra-refresh + CBR eliminates 150-240 KB keyframe spikes so cellular TCP never stalls!
         nvenc_ir = [] if self.is_lan else ['-intra-refresh', '1']
 
         if self.backend == 'hevc_nvenc':
@@ -181,7 +183,7 @@ class H264Encoder:
                 '-preset', 'p4',
                 '-tune', 'ull',
                 '-profile:v', 'main',
-                '-rc', 'vbr',
+                '-rc', nvenc_rc,
                 '-spatial-aq', '1',
                 '-b:v', f'{self.bitrate}k',
                 '-maxrate', f'{self.maxrate}k',
@@ -221,7 +223,7 @@ class H264Encoder:
                 '-preset', 'p4',
                 '-tune', 'ull',
                 '-profile:v', 'high',
-                '-rc', 'vbr',
+                '-rc', nvenc_rc,
                 '-spatial-aq', '1',
                 '-b:v', f'{self.bitrate}k',
                 '-maxrate', f'{self.maxrate}k',

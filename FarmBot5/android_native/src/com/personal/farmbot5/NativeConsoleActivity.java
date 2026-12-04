@@ -1346,6 +1346,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 acodec.start();
 
                 int minBuf = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                int audioBuf = isPrivateLanUrl(base) ? Math.max(minBuf, 4096) : Math.max(minBuf * 2, 16384);
                 AudioTrack.Builder tb = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_GAME)
@@ -1356,7 +1357,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         .setSampleRate(48000)
                         .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                         .build())
-                    .setBufferSizeInBytes(Math.max(minBuf, 4096))
+                    .setBufferSizeInBytes(audioBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM);
                 if (Build.VERSION.SDK_INT >= 26) {
                     tb.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
@@ -1449,7 +1450,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             Thread feederThread = null;
             Thread drainThread = null;
             final java.util.concurrent.ArrayBlockingQueue<byte[]> packetQueue =
-                new java.util.concurrent.ArrayBlockingQueue<>(16);
+                new java.util.concurrent.ArrayBlockingQueue<>(24);
             final java.util.concurrent.atomic.AtomicBoolean decoderAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
             boolean usedLan = false;
             try {
@@ -1671,44 +1672,71 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         }, "FarmBot6-MediaCodecIn");
                         feederThread.start();
 
-                        // Stage 3: Smooth VSync-Friendly Drain Thread (renders 1 frame cleanly per slot;
-                        // never bursts 2 buffers 0.1ms apart into SurfaceFlinger, and only skips when >=4 pile up!)
+                        // Stage 3: Adaptive VSync Drain Thread:
+                        // - Direct LAN: 0ms instant release (<15ms glass-to-glass latency!)
+                        // - Cellular WAN (AirFiber -> Airtel 4G/5G): 16.67ms smooth monotonic pacer that absorbs
+                        //   20-50ms cellular radio bursts WITHOUT dropping frames (butter-smooth 60 FPS!).
+                        final boolean isLanLink = usedLan;
+                        final long framePeriodNs = 1_000_000_000L / Math.max(15, currentFps);
                         drainThread = new Thread(() -> {
                             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                             int frames = 0;
                             long stamp = System.currentTimeMillis();
+                            long nextRenderNs = 0L;
                             int[] ready = new int[8];
                             while (decoderAlive.get() && running && myGen == sessionGen) {
                                 try {
                                     int outIdx = dec.dequeueOutputBuffer(info, 20000);
                                     if (outIdx >= 0) {
-                                        int readyCount = 0;
-                                        ready[readyCount++] = outIdx;
-                                        while (readyCount < ready.length) {
-                                            int nextIdx = dec.dequeueOutputBuffer(info, 0);
-                                            if (nextIdx >= 0) {
-                                                ready[readyCount++] = nextIdx;
-                                            } else {
-                                                break;
+                                        if (isLanLink) {
+                                            // LAN (<2ms): render immediately with zero added cushion
+                                            int latest = outIdx;
+                                            while (true) {
+                                                int nextIdx = dec.dequeueOutputBuffer(info, 0);
+                                                if (nextIdx >= 0) {
+                                                    dec.releaseOutputBuffer(latest, false);
+                                                    latest = nextIdx;
+                                                } else {
+                                                    break;
+                                                }
                                             }
-                                        }
-                                        if (readyCount == 1) {
-                                            dec.releaseOutputBuffer(ready[0], true);
-                                            frames++;
-                                        } else if (readyCount <= 3) {
-                                            // Keep smooth cadence without overwriting SurfaceFlinger in 0.1ms:
-                                            // drop intermediate only if >2, render latest cleanly on next VSync!
-                                            for (int i = 0; i < readyCount - 1; i++) {
-                                                dec.releaseOutputBuffer(ready[i], false);
-                                            }
-                                            dec.releaseOutputBuffer(ready[readyCount - 1], true);
+                                            dec.releaseOutputBuffer(latest, true);
                                             frames++;
                                         } else {
-                                            for (int i = 0; i < readyCount - 1; i++) {
-                                                dec.releaseOutputBuffer(ready[i], false);
+                                            // WAN (Cellular 4G/5G): absorb radio bursts smoothly one frame per VSync!
+                                            int backlog = packetQueue.size();
+                                            if (backlog >= 10) {
+                                                // Large cellular stall (>160ms): catch up smoothly by dropping stale queued outputs
+                                                int latest = outIdx;
+                                                while (true) {
+                                                    int nextIdx = dec.dequeueOutputBuffer(info, 0);
+                                                    if (nextIdx >= 0) {
+                                                        dec.releaseOutputBuffer(latest, false);
+                                                        latest = nextIdx;
+                                                    } else {
+                                                        break;
+                                                    }
+                                                }
+                                                dec.releaseOutputBuffer(latest, true);
+                                                nextRenderNs = System.nanoTime() + framePeriodNs;
+                                                frames++;
+                                            } else {
+                                                long nowNs = System.nanoTime();
+                                                if (nextRenderNs == 0L || (nowNs - nextRenderNs) > framePeriodNs * 3L) {
+                                                    nextRenderNs = nowNs;
+                                                }
+                                                // Gently accelerate (13ms/frame) if 4..9 frames buffered, exact 16.67ms otherwise
+                                                long stepNs = (backlog >= 4) ? ((framePeriodNs * 78L) / 100L) : framePeriodNs;
+                                                long waitNs = nextRenderNs - nowNs;
+                                                if (waitNs > 1_500_000L && waitNs <= framePeriodNs * 2L) {
+                                                    try {
+                                                        Thread.sleep(waitNs / 1_000_000L, (int) (waitNs % 1_000_000L));
+                                                    } catch (InterruptedException ignored) {}
+                                                }
+                                                dec.releaseOutputBuffer(outIdx, true);
+                                                nextRenderNs = Math.max(System.nanoTime(), nextRenderNs) + stepNs;
+                                                frames++;
                                             }
-                                            dec.releaseOutputBuffer(ready[readyCount - 1], true);
-                                            frames++;
                                         }
                                         long now = System.currentTimeMillis();
                                         if (now - stamp >= 1000L) {

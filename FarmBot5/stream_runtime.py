@@ -121,11 +121,11 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         else:
             presets = {
                 '360': (640, 360, 450 if is_hevc else 550),
-                '720': (1280, 720, 2400 if is_hevc else 3400),
-                '1080': (1920, 1080, 4200 if is_hevc else 5800),
-                '1080u': (1920, 1080, 6000 if is_hevc else 8000),
+                '720': (1280, 720, 1800 if is_hevc else 2500),
+                '1080': (1920, 1080, 3200 if is_hevc else 4200),
+                '1080u': (1920, 1080, 4500 if is_hevc else 5500),
             }
-        w, h, kbps = presets.get(quality, (1920, 1080, 4200 if is_hevc else 5800))
+        w, h, kbps = presets.get(quality, (1920, 1080, 3200 if is_hevc else 4200))
         stop = threading.Event()
         enc = None
         threads = []
