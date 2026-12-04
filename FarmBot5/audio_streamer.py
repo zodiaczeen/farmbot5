@@ -310,3 +310,125 @@ class WasapiAudioStreamer:
                 self.proc.stdout.close()
         except Exception:
             pass
+
+
+class _AudioSubscription:
+    """Per-client non-blocking ADTS audio stream backed by the shared AudioBroadcastHub."""
+
+    def __init__(self, hub, device_name):
+        self._hub = hub
+        self.device_name = device_name
+        self._q = queue.Queue(maxsize=32)
+        self._closed = False
+
+    def push(self, frame):
+        if self._closed:
+            return
+        try:
+            self._q.put_nowait(frame)
+        except queue.Full:
+            try:
+                self._q.get_nowait()
+                self._q.put_nowait(frame)
+            except queue.Empty:
+                pass
+
+    def iter_adts_frames(self):
+        while not self._closed:
+            try:
+                frame = self._q.get(timeout=0.5)
+            except queue.Empty:
+                if not self._hub.is_running():
+                    break
+                continue
+            if frame is None:
+                break
+            yield frame
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._q.put_nowait(None)
+        except queue.Full:
+            pass
+        self._hub.unsubscribe(self)
+
+
+class AudioBroadcastHub:
+    """Single shared WASAPI loopback + AAC encoder fanning out to unlimited phones simultaneously.
+
+    Fixes PortAudio/WASAPI multi-instance collision & Pa_Terminate crash when Phone A and Phone B
+    both stream PC audio at the same time (or when one disconnects while the other keeps listening).
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._streamer = None
+        self._subs = set()
+        self._fanout_thread = None
+
+    def is_running(self):
+        with self._lock:
+            return self._streamer is not None and not self._streamer.closed
+
+    def subscribe(self, bitrate_kbps=128):
+        with self._lock:
+            if self._streamer is None or self._streamer.closed:
+                self._streamer = WasapiAudioStreamer(bitrate_kbps=bitrate_kbps)
+                streamer = self._streamer
+                self._fanout_thread = threading.Thread(
+                    target=self._fanout_loop, args=(streamer,), daemon=True,
+                )
+                self._fanout_thread.start()
+            sub = _AudioSubscription(self, self._streamer.device_name)
+            self._subs.add(sub)
+            return sub
+
+    def _fanout_loop(self, streamer):
+        try:
+            for frame in streamer.iter_adts_frames():
+                with self._lock:
+                    if streamer is not self._streamer:
+                        break
+                    targets = list(self._subs)
+                if not targets:
+                    break
+                for sub in targets:
+                    sub.push(frame)
+        finally:
+            with self._lock:
+                if self._streamer is streamer:
+                    self._streamer = None
+                    stale = list(self._subs)
+                    self._subs.clear()
+                else:
+                    stale = []
+            for sub in stale:
+                sub.push(None)
+            try:
+                streamer.close()
+            except Exception:
+                pass
+
+    def unsubscribe(self, sub):
+        to_close = None
+        with self._lock:
+            self._subs.discard(sub)
+            if not self._subs and self._streamer is not None:
+                to_close = self._streamer
+                self._streamer = None
+        if to_close is not None:
+            try:
+                to_close.close()
+            except Exception:
+                pass
+
+
+_AUDIO_HUB = AudioBroadcastHub()
+
+
+def subscribe_audio(bitrate_kbps=128):
+    """Subscribe a client WebSocket to the shared multi-phone WASAPI audio broadcast hub."""
+    return _AUDIO_HUB.subscribe(bitrate_kbps=bitrate_kbps)

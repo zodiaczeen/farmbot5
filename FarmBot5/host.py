@@ -4494,7 +4494,7 @@ class Handler(BaseHTTPRequestHandler):
         streamer = None
         try:
             bitrate = int(q.get('bitrate', ['128'])[0])
-            streamer = _audio().WasapiAudioStreamer(bitrate_kbps=bitrate)
+            streamer = _audio().subscribe_audio(bitrate_kbps=bitrate)
             ws_send(json.dumps({
                 'type': 'audio_info',
                 'codec': 'aac',
