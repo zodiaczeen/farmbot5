@@ -2957,57 +2957,363 @@ function formatFileSize(bytes) {
 }
 
 let pcPreviewCurrent = null;
+let pcPreviewList = []; // Ordered list of previewable files in current directory / search
+let pcPreviewIdx = -1;
+let pcFilesViewMode = localStorage.getItem('fb_pcfiles_view') || (window.innerWidth <= 780 ? 'grid' : 'list');
+let pcFilesLastRows = [];
+
+const PC_IMG_EXTS = ['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'tif', 'tiff'];
+const PC_VID_EXTS = ['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'wmv'];
+const PC_AUD_EXTS = ['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'];
+const PC_TXT_EXTS = [
+  'txt', 'log', 'md', 'json', 'csv', 'tsv', 'xml', 'yaml', 'yml', 'ini', 'cfg', 'conf', 'toml',
+  'py', 'js', 'ts', 'jsx', 'tsx', 'java', 'kt', 'c', 'cpp', 'h', 'html', 'css', 'sql', 'sh', 'bat', 'ps1', 'iss', 'spec', 'zip',
+];
+
+function pcExtOf(name) {
+  return ((name || '').split('.').pop() || '').toLowerCase();
+}
+
+function pcFileIcon(name, isDir) {
+  if (isDir) return '📁';
+  const ext = pcExtOf(name);
+  if (PC_IMG_EXTS.includes(ext)) return '🖼️';
+  if (PC_VID_EXTS.includes(ext)) return '🎬';
+  if (PC_AUD_EXTS.includes(ext)) return '🎵';
+  if (ext === 'pdf') return '📕';
+  if (['zip', 'rar', '7z'].includes(ext)) return '🗜️';
+  if (['apk', 'exe', 'msi'].includes(ext)) return '📦';
+  return '📄';
+}
+
+function syncPcFilesViewBtn() {
+  const b = $('pcFilesViewBtn');
+  if (b) b.textContent = pcFilesViewMode === 'grid' ? '☰ List' : '⊞ Grid';
+}
+
+function highlightActivePcFile(pcPath) {
+  document.querySelectorAll('#pcFilesList [data-pc-path]').forEach((el) => {
+    el.classList.toggle('active', el.dataset.pcPath === pcPath);
+  });
+}
+
+function renderPcPreviewStrip() {
+  const strip = $('pcPreviewStrip');
+  if (!strip) return;
+  if (pcPreviewList.length <= 1) {
+    strip.hidden = true;
+    strip.innerHTML = '';
+    return;
+  }
+  strip.hidden = false;
+  strip.innerHTML = '';
+  const start = Math.max(0, pcPreviewIdx - 12);
+  const end = Math.min(pcPreviewList.length, pcPreviewIdx + 13);
+  for (let i = start; i < end; i++) {
+    const it = pcPreviewList[i];
+    const ext = pcExtOf(it.name);
+    const chip = document.createElement('div');
+    chip.className = 'pcprev-chip' + (i === pcPreviewIdx ? ' active' : '');
+    chip.title = it.name;
+    if (PC_IMG_EXTS.includes(ext) || PC_VID_EXTS.includes(ext)) {
+      const tUrl = `/api/pc/preview?thumb=1&path=${encodeURIComponent(it.path)}`;
+      chip.innerHTML = `<img src="${tUrl}" loading="lazy" alt="">${PC_VID_EXTS.includes(ext) ? '<span class="vid-badge">▶</span>' : ''}`;
+    } else {
+      chip.textContent = pcFileIcon(it.name, false);
+    }
+    chip.addEventListener('click', () => openPcFilePreviewWeb(it.path, it.name));
+    strip.appendChild(chip);
+  }
+  const activeChip = strip.querySelector('.pcprev-chip.active');
+  if (activeChip) activeChip.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
+}
+
+function stepPcPreview(delta) {
+  if (!pcPreviewList.length || pcPreviewIdx < 0) return;
+  const next = pcPreviewIdx + delta;
+  if (next < 0 || next >= pcPreviewList.length) return;
+  const it = pcPreviewList[next];
+  openPcFilePreviewWeb(it.path, it.name);
+}
+
+function attachPreviewImageZoom(imgEl) {
+  let scale = 1;
+  let tx = 0;
+  let ty = 0;
+  let lastTap = 0;
+  let startDist = 0;
+  let startScale = 1;
+  let panStartX = 0;
+  let panStartY = 0;
+  let panning = false;
+
+  const apply = () => {
+    scale = Math.max(1, Math.min(4, scale));
+    if (scale <= 1.02) { scale = 1; tx = 0; ty = 0; }
+    imgEl.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
+    imgEl.style.cursor = scale > 1 ? 'grab' : 'zoom-in';
+  };
+  imgEl.addEventListener('dblclick', () => {
+    scale = scale > 1.2 ? 1 : 2.3;
+    tx = 0; ty = 0;
+    apply();
+  });
+  imgEl.addEventListener('touchstart', (e) => {
+    if (e.touches.length === 2) {
+      startDist = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      startScale = scale;
+      panning = false;
+    } else if (e.touches.length === 1) {
+      const now = Date.now();
+      if (now - lastTap < 280) {
+        scale = scale > 1.2 ? 1 : 2.3;
+        tx = 0; ty = 0;
+        apply();
+        lastTap = 0;
+        return;
+      }
+      lastTap = now;
+      if (scale > 1.05) {
+        panning = true;
+        panStartX = e.touches[0].clientX - tx;
+        panStartY = e.touches[0].clientY - ty;
+      }
+    }
+  }, { passive: true });
+  imgEl.addEventListener('touchmove', (e) => {
+    if (e.touches.length === 2 && startDist > 10) {
+      e.preventDefault();
+      const d = Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+      scale = startScale * (d / startDist);
+      apply();
+    } else if (panning && e.touches.length === 1 && scale > 1.05) {
+      e.preventDefault();
+      tx = e.touches[0].clientX - panStartX;
+      ty = e.touches[0].clientY - panStartY;
+      apply();
+    }
+  }, { passive: false });
+  imgEl.addEventListener('touchend', () => { panning = false; }, { passive: true });
+  imgEl.dataset.zoomScale = () => scale;
+  imgEl._getZoomScale = () => scale;
+}
 
 function openPcFilePreviewWeb(pcPath, dispName) {
   const panel = $('pcPreviewPanel');
   const body = $('pcPreviewBody');
   if (!panel || !body) return;
   pcPreviewCurrent = { path: pcPath, name: dispName || 'file' };
+  pcPreviewIdx = pcPreviewList.findIndex((it) => it.path === pcPath);
   $('pcPreviewTitle').textContent = dispName || pcPath;
+  const curItem = pcPreviewIdx >= 0 ? pcPreviewList[pcPreviewIdx] : null;
+  const idxLabel = pcPreviewIdx >= 0 && pcPreviewList.length > 1 ? `${pcPreviewIdx + 1} / ${pcPreviewList.length}` : 'LIVE PREVIEW';
+  if ($('pcPreviewMeta')) {
+    $('pcPreviewMeta').textContent = curItem && curItem.sub ? `${idxLabel} · ${curItem.sub}` : idxLabel;
+  }
+  if ($('pcPreviewPrevBtn')) $('pcPreviewPrevBtn').disabled = pcPreviewIdx <= 0;
+  if ($('pcPreviewNextBtn')) $('pcPreviewNextBtn').disabled = pcPreviewIdx < 0 || pcPreviewIdx >= pcPreviewList.length - 1;
   panel.hidden = false;
+  highlightActivePcFile(pcPath);
+  renderPcPreviewStrip();
 
-  const ext = ((dispName || pcPath).split('.').pop() || '').toLowerCase();
+  const ext = pcExtOf(dispName || pcPath);
   const pvUrl = `/api/pc/preview?path=${encodeURIComponent(pcPath)}`;
   const rawUrl = `/api/pc/preview?raw=1&path=${encodeURIComponent(pcPath)}`;
   const liveVidUrl = `/api/pc/video-stream?path=${encodeURIComponent(pcPath)}`;
 
-  if (['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif', 'tif', 'tiff'].includes(ext)) {
-    body.innerHTML = `<img src="${pvUrl}" alt="${esc(dispName)}" style="max-width:100%;max-height:72vh;border-radius:10px;display:block;margin:0 auto">`;
+  if (PC_IMG_EXTS.includes(ext)) {
+    body.innerHTML = `<div class="pcprev-img-wrap"><img id="pcPrevImgEl" class="pcprev-img" src="${pvUrl}" alt="${esc(dispName)}"></div><p class="hint-line" style="margin:4px 0 0;">Pinch or double-tap to zoom · Swipe left/right for next</p>`;
+    const imgEl = $('pcPrevImgEl');
+    if (imgEl) attachPreviewImageZoom(imgEl);
     return;
   }
-  if (['mp4', 'm4v', 'webm', 'mov', 'mkv', 'avi', 'wmv'].includes(ext)) {
+  if (PC_VID_EXTS.includes(ext)) {
     const streamSrc = ['mkv', 'avi', 'wmv'].includes(ext) ? liveVidUrl : rawUrl;
-    body.innerHTML = `<video src="${streamSrc}" controls autoplay playsinline style="width:100%;max-height:72vh;border-radius:10px;background:#000"></video><p class="hint-line">Streaming directly from PC (no download required).</p>`;
+    body.innerHTML = `
+      <video id="pcPrevVidEl" class="pcprev-vid" src="${streamSrc}" controls autoplay playsinline preload="metadata"></video>
+      <div class="pcprev-vid-bar">
+        <button id="pcVidBack10" class="secondary small-btn" type="button">-10s</button>
+        <button id="pcVidFwd10" class="secondary small-btn" type="button">+10s</button>
+        <button id="pcVidSpeed" class="secondary small-btn" type="button">1.0×</button>
+        <button id="pcVidFs" class="small-btn" type="button">⛶ Fullscreen</button>
+      </div>
+      <p class="hint-line" style="margin:2px 0 0;">Streaming directly from PC (zero download).</p>`;
+    const vid = $('pcPrevVidEl');
+    if (vid) {
+      const speeds = [1, 1.25, 1.5, 2];
+      let spIdx = 0;
+      $('pcVidBack10').onclick = () => { vid.currentTime = Math.max(0, (vid.currentTime || 0) - 10); };
+      $('pcVidFwd10').onclick = () => { vid.currentTime = Math.min(vid.duration || 1e9, (vid.currentTime || 0) + 10); };
+      $('pcVidSpeed').onclick = () => {
+        spIdx = (spIdx + 1) % speeds.length;
+        vid.playbackRate = speeds[spIdx];
+        $('pcVidSpeed').textContent = `${speeds[spIdx].toFixed(spIdx === 0 ? 1 : 2).replace(/\.00$/, '.0')}×`;
+      };
+      $('pcVidFs').onclick = () => {
+        if (vid.requestFullscreen) vid.requestFullscreen().catch(() => {});
+        else if (vid.webkitEnterFullscreen) vid.webkitEnterFullscreen();
+      };
+      vid.onerror = () => {
+        if (!vid.src.includes('/api/pc/video-stream')) {
+          vid.src = liveVidUrl;
+          vid.play().catch(() => {});
+        }
+      };
+    }
     return;
   }
-  if (['mp3', 'wav', 'm4a', 'ogg', 'flac', 'aac'].includes(ext)) {
-    body.innerHTML = `<audio src="${rawUrl}" controls autoplay style="width:100%"></audio>`;
+  if (PC_AUD_EXTS.includes(ext)) {
+    body.innerHTML = `<div style="width:100%;max-width:460px;padding:18px;text-align:center;"><div style="font-size:48px;margin-bottom:10px;">🎵</div><audio src="${rawUrl}" controls autoplay style="width:100%"></audio></div>`;
     return;
   }
   if (ext === 'pdf') {
-    body.innerHTML = `<iframe src="${rawUrl}" style="width:100%;height:70vh;border:0;border-radius:10px;background:#fff"></iframe>`;
+    const isAndroid = /Android/i.test(navigator.userAgent || '');
+    if (isAndroid) {
+      body.innerHTML = `
+        <div style="text-align:center;padding:24px;">
+          <div style="font-size:54px;margin-bottom:8px;">📕</div>
+          <p style="margin:0 0 12px;font-weight:600;">${esc(dispName)}</p>
+          <p class="hint-line" style="margin:0 0 14px;">Android WebView cannot render inline PDFs directly — open in native PDF viewer or Phone Vault.</p>
+          <div class="actions" style="justify-content:center;">
+            <button id="pcPdfOpenBtn" class="small-btn" type="button">Open PDF</button>
+            <button id="pcPdfVaultBtn" class="secondary small-btn" type="button">Open in Native Vault</button>
+          </div>
+        </div>`;
+      if ($('pcPdfOpenBtn')) $('pcPdfOpenBtn').onclick = () => window.open(rawUrl, '_blank');
+      if ($('pcPdfVaultBtn')) $('pcPdfVaultBtn').onclick = () => {
+        if (window.FarmBotNative && typeof window.FarmBotNative.openPhoneVault === 'function') {
+          window.FarmBotNative.openPhoneVault('pc');
+        } else {
+          triggerCopyPcPathToPhone(pcPath, dispName);
+        }
+      };
+    } else {
+      body.innerHTML = `<iframe src="${rawUrl}" style="width:100%;height:66vh;border:0;border-radius:10px;background:#fff"></iframe>`;
+    }
     return;
   }
-  const textExts = ['txt', 'log', 'md', 'json', 'csv', 'tsv', 'xml', 'yaml', 'yml', 'ini', 'cfg', 'conf', 'toml', 'py', 'js', 'ts', 'java', 'kt', 'c', 'cpp', 'h', 'html', 'css', 'sql', 'sh', 'bat', 'ps1', 'iss', 'spec', 'zip'];
-  if (textExts.includes(ext)) {
+  if (PC_TXT_EXTS.includes(ext)) {
     body.innerHTML = '<p class="hint-line">Loading preview...</p>';
     fetch(pvUrl, { credentials: 'same-origin' })
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error('HTTP ' + r.status))))
       .then((txt) => {
-        body.innerHTML = `<pre class="log-view" style="max-height:65vh;overflow:auto;white-space:pre-wrap">${esc(txt)}</pre>`;
+        body.innerHTML = `<pre class="log-view" style="width:100%;max-height:66vh;overflow:auto;white-space:pre-wrap;margin:0;">${esc(txt)}</pre>`;
       })
       .catch((err) => {
         body.innerHTML = `<p class="hint-line">Preview failed: ${esc(err.message)}</p>`;
       });
     return;
   }
-  body.innerHTML = `<p class="hint-line">Inline browser preview not available for .${esc(ext || 'file')} — tap <strong>Open in New Tab</strong> or <strong>Copy to Phone</strong>.</p>`;
+  body.innerHTML = `<div style="text-align:center;padding:24px;"><div style="font-size:46px;margin-bottom:8px;">${pcFileIcon(dispName, false)}</div><p class="hint-line">Inline preview unavailable for .${esc(ext || 'file')} — tap <strong>Open</strong> or <strong>Copy</strong> above.</p></div>`;
 }
 
+if ($('pcPreviewPrevBtn')) $('pcPreviewPrevBtn').addEventListener('click', () => stepPcPreview(-1));
+if ($('pcPreviewNextBtn')) $('pcPreviewNextBtn').addEventListener('click', () => stepPcPreview(1));
 if ($('pcPreviewCloseBtn')) {
   $('pcPreviewCloseBtn').addEventListener('click', () => {
     if ($('pcPreviewPanel')) $('pcPreviewPanel').hidden = true;
     if ($('pcPreviewBody')) $('pcPreviewBody').innerHTML = '';
+    if ($('pcPreviewStrip')) $('pcPreviewStrip').hidden = true;
+    highlightActivePcFile('');
+  });
+}
+if ($('pcPreviewBody')) {
+  let swX = 0;
+  let swY = 0;
+  $('pcPreviewBody').addEventListener('touchstart', (e) => {
+    if (e.touches.length === 1) { swX = e.touches[0].clientX; swY = e.touches[0].clientY; }
+  }, { passive: true });
+  $('pcPreviewBody').addEventListener('touchend', (e) => {
+    if (!e.changedTouches || e.changedTouches.length !== 1) return;
+    const img = $('pcPrevImgEl');
+    if (img && typeof img._getZoomScale === 'function' && img._getZoomScale() > 1.1) return;
+    const dx = e.changedTouches[0].clientX - swX;
+    const dy = e.changedTouches[0].clientY - swY;
+    if (Math.abs(dx) > 58 && Math.abs(dx) > Math.abs(dy) * 1.4) {
+      stepPcPreview(dx < 0 ? 1 : -1);
+    }
+  }, { passive: true });
+}
+document.addEventListener('keydown', (e) => {
+  const panel = $('pcPreviewPanel');
+  if (!panel || panel.hidden) return;
+  if (e.key === 'ArrowLeft') stepPcPreview(-1);
+  else if (e.key === 'ArrowRight') stepPcPreview(1);
+  else if (e.key === 'Escape') $('pcPreviewCloseBtn')?.click();
+});
+if ($('pcFilesViewBtn')) {
+  syncPcFilesViewBtn();
+  $('pcFilesViewBtn').addEventListener('click', () => {
+    pcFilesViewMode = pcFilesViewMode === 'grid' ? 'list' : 'grid';
+    localStorage.setItem('fb_pcfiles_view', pcFilesViewMode);
+    syncPcFilesViewBtn();
+    renderPcFilesRows(pcFilesLastRows);
+  });
+}
+
+function renderPcFilesRows(rows, onOpenDir) {
+  const box = $('pcFilesList');
+  if (!box) return;
+  pcFilesLastRows = rows || [];
+  pcPreviewList = pcFilesLastRows.filter((r) => !r.is_dir);
+  box.innerHTML = '';
+  const hasFiles = pcPreviewList.length > 0;
+  const useGrid = pcFilesViewMode === 'grid' && hasFiles;
+  box.classList.toggle('grid-mode', useGrid);
+  box.classList.toggle('stack', !useGrid);
+  if (!pcFilesLastRows.length) {
+    box.innerHTML = '<p class="hint-line">Folder is empty.</p>';
+    return;
+  }
+  const openDirFn = onOpenDir || ((p) => loadPcFiles(p));
+  pcFilesLastRows.forEach((r) => {
+    const ext = pcExtOf(r.name);
+    const hasThumb = !r.is_dir && (PC_IMG_EXTS.includes(ext) || PC_VID_EXTS.includes(ext));
+    const isVid = !r.is_dir && PC_VID_EXTS.includes(ext);
+    const thumbHtml = hasThumb
+      ? `<img src="/api/pc/preview?thumb=1&path=${encodeURIComponent(r.path)}" loading="lazy" alt="" onerror="this.remove()">${isVid ? '<span class="vid-badge">▶</span>' : ''}`
+      : (r.icon || pcFileIcon(r.name, r.is_dir));
+
+    if (useGrid) {
+      const card = document.createElement('div');
+      card.className = 'pcfile-card' + (pcPreviewCurrent && pcPreviewCurrent.path === r.path ? ' active' : '');
+      card.dataset.pcPath = r.path;
+      card.innerHTML = `
+        <div class="pcfile-thumb">${thumbHtml}</div>
+        <div class="pcfile-name" title="${esc(r.name)}">${esc(r.name)}</div>
+        <div class="pcfile-card-foot">
+          <span class="pcfile-sub">${esc(r.is_dir ? 'Folder' : (r.shortSub || r.sub))}</span>
+        </div>`;
+      card.addEventListener('click', () => {
+        if (r.is_dir) openDirFn(r.path);
+        else openPcFilePreviewWeb(r.path, r.name);
+      });
+      box.appendChild(card);
+    } else {
+      const row = document.createElement('div');
+      row.className = 'pcfile-row' + (pcPreviewCurrent && pcPreviewCurrent.path === r.path ? ' active' : '');
+      row.dataset.pcPath = r.path;
+      row.innerHTML = `
+        <div class="pcfile-thumb">${thumbHtml}</div>
+        <div class="pcfile-info">
+          <div class="pcfile-name">${esc(r.name)}</div>
+          <div class="pcfile-sub">${esc(r.sub)}</div>
+        </div>`;
+      row.addEventListener('click', () => {
+        if (r.is_dir) openDirFn(r.path);
+        else openPcFilePreviewWeb(r.path, r.name);
+      });
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = 'small-btn';
+      copyBtn.textContent = 'Copy';
+      copyBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        triggerCopyPcPathToPhone(r.path, r.name);
+      });
+      row.appendChild(copyBtn);
+      box.appendChild(row);
+    }
   });
 }
 if ($('pcPreviewOpenRawBtn')) {
@@ -3061,43 +3367,12 @@ async function loadPcFiles(dirPath = '') {
     } else {
       (data.entries || []).forEach((e) => rows.push({
         name: e.name, path: e.path, is_dir: !!e.is_dir,
-        sub: e.is_dir ? 'Folder · Click to open' : formatFileSize(e.size),
-        icon: e.is_dir ? '📁' : '📄',
+        sub: e.is_dir ? 'Folder · Tap to open' : formatFileSize(e.size),
+        shortSub: e.is_dir ? 'Folder' : formatFileSize(e.size),
+        icon: pcFileIcon(e.name, !!e.is_dir),
       }));
     }
-    if (!rows.length) {
-      box.innerHTML = '<p class="hint-line">Folder is empty.</p>';
-      return;
-    }
-    rows.forEach((r) => {
-      const row = document.createElement('div');
-      row.className = 'actions';
-      row.style.justifyContent = 'space-between';
-      row.style.borderBottom = '1px solid var(--line)';
-      row.style.padding = '8px 0';
-      const left = document.createElement('div');
-      left.style.cursor = 'pointer';
-      left.style.flex = '1';
-      left.innerHTML = `<strong>${r.icon} ${esc(r.name)}</strong><br><small style="color:var(--muted)">${esc(r.sub)}</small>`;
-      if (r.is_dir) left.addEventListener('click', () => loadPcFiles(r.path));
-      else left.addEventListener('click', () => openPcFilePreviewWeb(r.path, r.name));
-      row.appendChild(left);
-      if (!r.is_dir) {
-        const pvBtn = document.createElement('button');
-        pvBtn.type = 'button';
-        pvBtn.className = 'secondary small-btn';
-        pvBtn.textContent = 'Preview';
-        pvBtn.addEventListener('click', () => openPcFilePreviewWeb(r.path, r.name));
-        row.appendChild(pvBtn);
-      }
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'small-btn';
-      btn.textContent = 'Copy to Phone';
-      btn.addEventListener('click', () => triggerCopyPcPathToPhone(r.path, r.name));
-      row.appendChild(btn);
-      box.appendChild(row);
-    });
+    renderPcFilesRows(rows, (p) => loadPcFiles(p));
   } catch (err) {
     box.innerHTML = `<p class="hint-line">Failed to browse PC: ${esc(err.message)}</p>`;
   }
@@ -3118,47 +3393,22 @@ async function searchPcFilesWeb() {
   try {
     const data = await api(`/api/pc/search?q=${encodeURIComponent(q)}&path=${encodeURIComponent(pcFilesCurrentPath)}`);
     const entries = data.entries || [];
-    box.innerHTML = '';
     if (!entries.length) {
       box.innerHTML = `<p class="hint-line">No PC folders or files matched "${esc(q)}".</p>`;
       return;
     }
-    entries.forEach((e) => {
-      const row = document.createElement('div');
-      row.className = 'actions';
-      row.style.justifyContent = 'space-between';
-      row.style.borderBottom = '1px solid var(--line)';
-      row.style.padding = '8px 0';
-      const left = document.createElement('div');
-      left.style.cursor = 'pointer';
-      left.style.flex = '1';
-      const sub = `${e.is_dir ? 'Folder' : formatFileSize(e.size)}${e.parent ? ' · ' + e.parent : ''}`;
-      left.innerHTML = `<strong>${e.is_dir ? '📁' : '📄'} ${esc(e.name)}</strong><br><small style="color:var(--muted)">${esc(sub)}</small>`;
-      if (e.is_dir) {
-        left.addEventListener('click', () => {
-          if ($('pcFilesSearchInput')) $('pcFilesSearchInput').value = '';
-          if ($('pcFilesSearchClearBtn')) $('pcFilesSearchClearBtn').hidden = true;
-          loadPcFiles(e.path);
-        });
-      } else {
-        left.addEventListener('click', () => openPcFilePreviewWeb(e.path, e.name));
-      }
-      row.appendChild(left);
-      if (!e.is_dir) {
-        const pvBtn = document.createElement('button');
-        pvBtn.type = 'button';
-        pvBtn.className = 'secondary small-btn';
-        pvBtn.textContent = 'Preview';
-        pvBtn.addEventListener('click', () => openPcFilePreviewWeb(e.path, e.name));
-        row.appendChild(pvBtn);
-      }
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'small-btn';
-      btn.textContent = 'Copy to Phone';
-      btn.addEventListener('click', () => triggerCopyPcPathToPhone(e.path, e.name));
-      row.appendChild(btn);
-      box.appendChild(row);
+    const rows = entries.map((e) => ({
+      name: e.name,
+      path: e.path,
+      is_dir: !!e.is_dir,
+      sub: `${e.is_dir ? 'Folder' : formatFileSize(e.size)}${e.parent ? ' · ' + e.parent : ''}`,
+      shortSub: e.is_dir ? 'Folder' : formatFileSize(e.size),
+      icon: pcFileIcon(e.name, !!e.is_dir),
+    }));
+    renderPcFilesRows(rows, (p) => {
+      if ($('pcFilesSearchInput')) $('pcFilesSearchInput').value = '';
+      if ($('pcFilesSearchClearBtn')) $('pcFilesSearchClearBtn').hidden = true;
+      loadPcFiles(p);
     });
   } catch (err) {
     box.innerHTML = `<p class="hint-line">Search failed: ${esc(err.message)}</p>`;

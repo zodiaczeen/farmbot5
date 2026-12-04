@@ -375,24 +375,28 @@
         </div>
         <div class="toolbar">
           <button id="pcFilesUpBtn" class="secondary small-btn" type="button" hidden>&uarr; Up</button>
-          <span id="pcFilesPath" class="tag">My PC Drives</span>
-          <button id="pcCopyCurDirBtn" class="small-btn" type="button" hidden>Copy This Folder to Phone</button>
+          <span id="pcFilesPath" class="tag" style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">My PC Drives</span>
+          <button id="pcFilesViewBtn" class="secondary small-btn" type="button" title="Toggle Grid / List view">Grid</button>
+          <button id="pcCopyCurDirBtn" class="small-btn" type="button" hidden>Copy Folder</button>
         </div>
         <div class="pcfiles-split">
           <div id="pcFilesList" class="panel stack pcfiles-list"></div>
           <aside id="pcPreviewPanel" class="panel stack pcfiles-preview" hidden>
-            <div class="heading">
-              <div style="min-width:0;flex:1;">
-                <small>LIVE PREVIEW</small>
-                <h2 id="pcPreviewTitle" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">Preview</h2>
+            <div class="pcprev-head">
+              <div class="pcprev-title-wrap">
+                <small id="pcPreviewMeta">LIVE PREVIEW</small>
+                <h2 id="pcPreviewTitle">Preview</h2>
               </div>
-              <div class="actions">
+              <div class="pcprev-actions">
+                <button id="pcPreviewPrevBtn" class="secondary small-btn" type="button" title="Previous file">&lsaquo;</button>
+                <button id="pcPreviewNextBtn" class="secondary small-btn" type="button" title="Next file">&rsaquo;</button>
                 <button id="pcPreviewOpenRawBtn" class="secondary small-btn" type="button">Open</button>
-                <button id="pcPreviewCopyBtn" class="small-btn" type="button">Copy→Phone</button>
+                <button id="pcPreviewCopyBtn" class="small-btn" type="button">Copy</button>
                 <button id="pcPreviewCloseBtn" class="secondary small-btn" type="button">&times;</button>
               </div>
             </div>
-            <div id="pcPreviewBody"></div>
+            <div id="pcPreviewBody" class="pcprev-stage"></div>
+            <div id="pcPreviewStrip" class="pcprev-strip" hidden></div>
           </aside>
         </div>
       </section>

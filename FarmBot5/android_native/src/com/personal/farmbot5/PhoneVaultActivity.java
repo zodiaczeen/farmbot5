@@ -17,8 +17,10 @@ import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.text.InputType;
 import android.text.TextUtils;
+import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
@@ -78,6 +80,9 @@ public class PhoneVaultActivity extends Activity {
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final SimpleDateFormat fmtDate = new SimpleDateFormat("dd MMM, HH:mm", Locale.US);
+    private final java.util.concurrent.ExecutorService thumbExec = java.util.concurrent.Executors.newFixedThreadPool(3);
+    private final LruCache<String, Bitmap> thumbCache = new LruCache<String, Bitmap>(80);
+    private final java.util.List<String[]> currentPcFiles = new java.util.ArrayList<>(); // [name, path]
 
     private String activeTab = "vault";
     private String pcCurrentPath = "";
@@ -324,6 +329,7 @@ public class PhoneVaultActivity extends Activity {
 
     private void renderPcSearchResults(JSONObject j) {
         listContainer.removeAllViews();
+        currentPcFiles.clear();
         JSONArray entries = j.optJSONArray("entries");
         if (entries == null || entries.length() == 0) {
             addInfoBanner("No PC folders or files matched \"" + j.optString("query", "") + "\".");
@@ -536,6 +542,7 @@ public class PhoneVaultActivity extends Activity {
         }
 
         pcParentPath = j.optString("parent", "");
+        currentPcFiles.clear();
         JSONArray entries = j.optJSONArray("entries");
         if (entries == null || entries.length() == 0) {
             addInfoBanner("This PC folder is empty.");
@@ -555,7 +562,35 @@ public class PhoneVaultActivity extends Activity {
     }
 
     private void addPcRow(String title, String subtitle, boolean isDir, String rawName, String pcPath) {
+        if (!isDir) {
+            currentPcFiles.add(new String[]{rawName, pcPath});
+        }
         LinearLayout card = makeCard();
+        String kind = isDir ? "dir" : classifyExt(rawName);
+        if (!isDir && ("image".equals(kind) || "video".equals(kind))) {
+            FrameLayout thumbBox = new FrameLayout(this);
+            thumbBox.setBackground(box(BG_DARK, CARD_LINE, 8));
+            ImageView iv = new ImageView(this);
+            iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            thumbBox.addView(iv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+            if ("video".equals(kind)) {
+                TextView playTag = new TextView(this);
+                playTag.setText("▶");
+                playTag.setTextColor(Color.WHITE);
+                playTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
+                playTag.setBackgroundColor(Color.parseColor("#B0000000"));
+                playTag.setPadding(dp(4), dp(1), dp(4), dp(1));
+                thumbBox.addView(playTag, new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END));
+            }
+            thumbBox.setOnClickListener(v -> showPcFilePreview(rawName, pcPath));
+            LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(dp(46), dp(46));
+            tlp.rightMargin = dp(10);
+            card.addView(thumbBox, tlp);
+            loadPcThumbInto(pcPath, iv);
+        }
+
         LinearLayout info = makeInfoCol(title, subtitle);
         if (isDir) {
             info.setOnClickListener(v -> loadPcFolder(pcPath));
@@ -573,10 +608,92 @@ public class PhoneVaultActivity extends Activity {
             card.addView(viewBtn, vlp);
         }
 
-        Button copyBtn = smallBtn("Copy→Phone", PURPLE, Color.WHITE);
+        Button copyBtn = smallBtn("Copy", PURPLE, Color.WHITE);
         copyBtn.setOnClickListener(v -> startCopyFromPc(pcPath, rawName));
         card.addView(copyBtn);
         listContainer.addView(card);
+    }
+
+    private void loadPcThumbInto(String pcPath, ImageView target) {
+        Bitmap cached = thumbCache.get(pcPath);
+        if (cached != null) {
+            target.setImageBitmap(cached);
+            return;
+        }
+        target.setTag(pcPath);
+        thumbExec.execute(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String base = FarmBotApi.getCleanBaseUrl(PhoneVaultActivity.this);
+                String cookie = FarmBotApi.getCookie(PhoneVaultActivity.this);
+                if (base.isEmpty() || !cookie.contains("fb_session=")) return;
+                String u = base + "/api/pc/preview?thumb=1&path=" + URLEncoder.encode(pcPath, "UTF-8");
+                conn = (HttpURLConnection) new URL(u).openConnection();
+                conn.setConnectTimeout(6000);
+                conn.setReadTimeout(10000);
+                conn.setRequestProperty("Cookie", cookie);
+                if (conn.getResponseCode() != 200) return;
+                Bitmap bmp;
+                try (InputStream is = new BufferedInputStream(conn.getInputStream(), 16384)) {
+                    bmp = BitmapFactory.decodeStream(is);
+                }
+                if (bmp != null) {
+                    thumbCache.put(pcPath, bmp);
+                    ui.post(() -> {
+                        if (pcPath.equals(target.getTag())) target.setImageBitmap(bmp);
+                    });
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        });
+    }
+
+    private void attachPinchDoubleTapZoom(ImageView iv) {
+        final float[] st = new float[]{1f, 0f, 0f, 0f, 0f, 0f, 1f}; // scale, tx, ty, downX, downY, pinchDist, startScale
+        final long[] lastTap = new long[]{0L};
+        iv.setOnTouchListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                long now = System.currentTimeMillis();
+                if (now - lastTap[0] < 280L) {
+                    st[0] = st[0] > 1.2f ? 1f : 2.4f;
+                    st[1] = 0f;
+                    st[2] = 0f;
+                    iv.setScaleX(st[0]);
+                    iv.setScaleY(st[0]);
+                    iv.setTranslationX(0f);
+                    iv.setTranslationY(0f);
+                    lastTap[0] = 0L;
+                    return true;
+                }
+                lastTap[0] = now;
+                st[3] = ev.getRawX() - st[1];
+                st[4] = ev.getRawY() - st[2];
+            } else if (act == MotionEvent.ACTION_POINTER_DOWN && ev.getPointerCount() >= 2) {
+                st[5] = (float) Math.hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1));
+                st[6] = st[0];
+            } else if (act == MotionEvent.ACTION_MOVE) {
+                if (ev.getPointerCount() >= 2 && st[5] > 10f) {
+                    float d = (float) Math.hypot(ev.getX(0) - ev.getX(1), ev.getY(0) - ev.getY(1));
+                    st[0] = Math.max(1f, Math.min(4.5f, st[6] * (d / st[5])));
+                    if (st[0] <= 1.03f) { st[0] = 1f; st[1] = 0f; st[2] = 0f; }
+                    iv.setScaleX(st[0]);
+                    iv.setScaleY(st[0]);
+                    iv.setTranslationX(st[1]);
+                    iv.setTranslationY(st[2]);
+                } else if (ev.getPointerCount() == 1 && st[0] > 1.05f) {
+                    float maxX = v.getWidth() * (st[0] - 1f) * 0.5f;
+                    float maxY = v.getHeight() * (st[0] - 1f) * 0.5f;
+                    st[1] = Math.max(-maxX, Math.min(maxX, ev.getRawX() - st[3]));
+                    st[2] = Math.max(-maxY, Math.min(maxY, ev.getRawY() - st[4]));
+                    iv.setTranslationX(st[1]);
+                    iv.setTranslationY(st[2]);
+                }
+            }
+            return true;
+        });
     }
 
     // ==================== LIVE PC FILE PREVIEW & QUICK OPEN ====================
@@ -673,6 +790,46 @@ public class PhoneVaultActivity extends Activity {
         titleTv.setSingleLine(true);
         titleTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
         top.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        int curIdx = -1;
+        for (int i = 0; i < currentPcFiles.size(); i++) {
+            if (pcPath.equals(currentPcFiles.get(i)[1])) {
+                curIdx = i;
+                break;
+            }
+        }
+        if (curIdx >= 0 && currentPcFiles.size() > 1) {
+            titleTv.setText((curIdx + 1) + "/" + currentPcFiles.size() + " · " + rawName);
+            final int prevIdx = curIdx - 1;
+            final int nextIdx = curIdx + 1;
+            Button prevFBtn = smallBtn("‹", PURPLE_SOFT, prevIdx >= 0 ? TEXT_MAIN : TEXT_MUTED);
+            prevFBtn.setEnabled(prevIdx >= 0);
+            prevFBtn.setOnClickListener(v -> {
+                if (prevIdx >= 0 && prevIdx < currentPcFiles.size()) {
+                    String[] it = currentPcFiles.get(prevIdx);
+                    dlg.dismiss();
+                    showPcFilePreview(it[0], it[1]);
+                }
+            });
+            LinearLayout.LayoutParams pfp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            pfp.leftMargin = dp(4);
+            top.addView(prevFBtn, pfp);
+
+            Button nextFBtn = smallBtn("›", PURPLE_SOFT, nextIdx < currentPcFiles.size() ? TEXT_MAIN : TEXT_MUTED);
+            nextFBtn.setEnabled(nextIdx < currentPcFiles.size());
+            nextFBtn.setOnClickListener(v -> {
+                if (nextIdx >= 0 && nextIdx < currentPcFiles.size()) {
+                    String[] it = currentPcFiles.get(nextIdx);
+                    dlg.dismiss();
+                    showPcFilePreview(it[0], it[1]);
+                }
+            });
+            LinearLayout.LayoutParams nfp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            nfp.leftMargin = dp(4);
+            top.addView(nextFBtn, nfp);
+        }
 
         Button openAppBtn = smallBtn("Open", PURPLE_SOFT, GREEN);
         LinearLayout.LayoutParams olp = new LinearLayout.LayoutParams(
@@ -782,6 +939,7 @@ public class PhoneVaultActivity extends Activity {
                         ImageView iv = new ImageView(PhoneVaultActivity.this);
                         iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
                         iv.setImageBitmap(bmp);
+                        attachPinchDoubleTapZoom(iv);
                         stage.addView(iv, new FrameLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
                     });
@@ -856,6 +1014,7 @@ public class PhoneVaultActivity extends Activity {
                         ImageView pageImg = new ImageView(PhoneVaultActivity.this);
                         pageImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
                         pageImg.setBackgroundColor(Color.WHITE);
+                        attachPinchDoubleTapZoom(pageImg);
                         col.addView(pageImg, new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 

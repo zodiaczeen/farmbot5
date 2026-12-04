@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 610
-APK_VERSION_NAME = '6.0.0-alpha11'
+APK_VERSION_CODE = 611
+APK_VERSION_NAME = '6.0.0-alpha12'
 _WOL_CACHE = None
 
 
@@ -3067,8 +3067,8 @@ else {
                 pass
             raise
 
-    def pc_preview(self, raw_path, raw=False):
-        """Return preview descriptor for a PC file: fast JPEG for images, text snippet, zip listing, or inline raw stream."""
+    def pc_preview(self, raw_path, raw=False, thumb=False):
+        """Return preview descriptor for a PC file: fast JPEG/video thumbs, high-res images, text, zip, or inline raw stream."""
         p = Path((raw_path or '').strip())
         if not str(p) or not p.is_file():
             raise ValueError('File not found on PC')
@@ -3079,21 +3079,79 @@ else {
             'py', 'js', 'ts', 'jsx', 'tsx', 'java', 'kt', 'c', 'cpp', 'h', 'hpp', 'cs', 'go', 'rs',
             'html', 'htm', 'css', 'scss', 'sql', 'sh', 'bat', 'cmd', 'ps1', 'iss', 'spec', 'gitignore',
         }
-        vid_mimes = {'mp4': 'video/mp4', 'm4v': 'video/mp4', 'webm': 'video/webm', 'mov': 'video/quicktime', 'mkv': 'video/x-matroska'}
+        vid_mimes = {
+            'mp4': 'video/mp4', 'm4v': 'video/mp4', 'webm': 'video/webm',
+            'mov': 'video/quicktime', 'mkv': 'video/x-matroska',
+            'avi': 'video/x-msvideo', 'wmv': 'video/x-ms-wmv',
+        }
         aud_mimes = {'mp3': 'audio/mpeg', 'wav': 'audio/wav', 'm4a': 'audio/mp4', 'ogg': 'audio/ogg', 'flac': 'audio/flac', 'aac': 'audio/aac'}
+
+        if thumb and not raw:
+            st = p.stat()
+            cache = getattr(self, '_thumb_cache', None)
+            if cache is None:
+                cache = {}
+                self._thumb_cache = cache
+            ckey = (str(p), st.st_mtime_ns, st.st_size)
+            cached = cache.get(ckey)
+            if cached is not None:
+                return {'mode': 'bytes', 'data': cached, 'mime': 'image/jpeg', 'kind': 'thumb', 'name': p.name, 'cacheable': True}
+            thumb_bytes = None
+            if ext in img_exts:
+                try:
+                    from PIL import Image, ImageOps
+                    with Image.open(str(p)) as im:
+                        im = ImageOps.exif_transpose(im)
+                        if im.mode != 'RGB':
+                            im = im.convert('RGB')
+                        im.thumbnail((280, 280), Image.LANCZOS if hasattr(Image, 'LANCZOS') else Image.BICUBIC)
+                        buf = io.BytesIO()
+                        im.save(buf, format='JPEG', quality=76)
+                        thumb_bytes = buf.getvalue()
+                except Exception:
+                    thumb_bytes = None
+            elif ext in vid_mimes:
+                try:
+                    import cv2
+                    cap = cv2.VideoCapture(str(p))
+                    try:
+                        total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                        if total_f > 30:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, min(total_f - 1, max(10, int(total_f * 0.12))))
+                        ok, frame = cap.read()
+                        if not ok or frame is None:
+                            cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                            ok, frame = cap.read()
+                        if ok and frame is not None:
+                            fh, fw = frame.shape[:2]
+                            scale = min(320.0 / max(1, fw), 240.0 / max(1, fh), 1.0)
+                            if scale < 1.0:
+                                frame = cv2.resize(frame, (max(1, int(fw * scale)), max(1, int(fh * scale))), interpolation=cv2.INTER_AREA)
+                            ok2, enc = cv2.imencode('.jpg', frame, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+                            if ok2:
+                                thumb_bytes = enc.tobytes()
+                    finally:
+                        cap.release()
+                except Exception:
+                    thumb_bytes = None
+            if thumb_bytes:
+                if len(cache) > 260:
+                    for old_k in list(cache.keys())[:60]:
+                        cache.pop(old_k, None)
+                cache[ckey] = thumb_bytes
+                return {'mode': 'bytes', 'data': thumb_bytes, 'mime': 'image/jpeg', 'kind': 'thumb', 'name': p.name, 'cacheable': True}
+            raise ValueError('Thumbnail unavailable')
 
         if not raw and ext in img_exts:
             try:
                 from PIL import Image, ImageOps
                 with Image.open(str(p)) as im:
                     im = ImageOps.exif_transpose(im)
-                    if im.mode not in ('RGB', 'L'):
+                    if im.mode != 'RGB':
                         im = im.convert('RGB')
-                    elif im.mode == 'L':
-                        im = im.convert('RGB')
-                    im.thumbnail((1600, 1600), Image.LANCZOS if hasattr(Image, 'LANCZOS') else Image.BICUBIC)
+                    im.thumbnail((1920, 1920), Image.LANCZOS if hasattr(Image, 'LANCZOS') else Image.BICUBIC)
                     buf = io.BytesIO()
-                    im.save(buf, format='JPEG', quality=84)
+                    im.save(buf, format='JPEG', quality=86)
                     return {'mode': 'bytes', 'data': buf.getvalue(), 'mime': 'image/jpeg', 'kind': 'image', 'name': p.name}
             except Exception:
                 pass
@@ -3650,7 +3708,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/pc/preview':
                 req_path = q.get('path', [''])[0]
                 raw_flag = q.get('raw', ['0'])[0] == '1'
-                pv = c.pc_preview(req_path, raw=raw_flag)
+                thumb_flag = q.get('thumb', ['0'])[0] == '1'
+                pv = c.pc_preview(req_path, raw=raw_flag, thumb=thumb_flag)
                 safe_ascii = ''.join(ch if 32 <= ord(ch) < 127 and ch not in '"\\;' else '_' for ch in pv['name']) or 'preview'
                 if pv['mode'] == 'bytes':
                     data = pv['data']
@@ -3659,7 +3718,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header('Content-Length', str(len(data)))
                     self.send_header('Content-Disposition', f'inline; filename="{safe_ascii}"')
                     self.send_header('X-FarmBot-Preview-Kind', pv['kind'])
-                    self.send_header('Cache-Control', 'no-store')
+                    self.send_header('Cache-Control', 'private, max-age=300' if pv.get('cacheable') else 'no-store')
                     self.end_headers()
                     self.wfile.write(data)
                     self.wfile.flush()
