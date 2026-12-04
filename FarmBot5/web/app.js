@@ -4614,6 +4614,8 @@ function renderGamingRoom(rm, isAdmin) {
   if ($('grStartGameBtn')) $('grStartGameBtn').hidden = !rm.active;
   if ($('grEndRoomBtn')) $('grEndRoomBtn').hidden = !rm.active;
   if ($('grRestorePrimaryBtn')) $('grRestorePrimaryBtn').hidden = !rm.primary_swapped;
+  if ($('grRestoreGpuBtn')) $('grRestoreGpuBtn').hidden = !rm.gpu_profile_active;
+  if ($('grRemoteGpuBoost') && typeof rm.remote_gpu_boost === 'boolean') $('grRemoteGpuBoost').checked = rm.remote_gpu_boost;
   if ($('grOpenRoomBtn')) $('grOpenRoomBtn').textContent = rm.active ? 'Update Room Settings' : '1. Open Room & Plug Controllers';
 
   const cInfo = rm.controllers || {};
@@ -4890,6 +4892,17 @@ $('grMoveMonitorBtn')?.addEventListener('click', async () => {
 $('grRestorePrimaryBtn')?.addEventListener('click', async () => {
   await post('/api/gaming/restore-primary', {}, 'Monitor 1 restored as Windows Primary!');
   loadGamingRoom(true);
+});
+$('grRestoreGpuBtn')?.addEventListener('click', async () => {
+  await post('/api/gaming/restore-gpu-profile', {}, 'Native RTX GPU settings restored!');
+  loadGamingRoom(true);
+});
+$('grRemoteGpuBoost')?.addEventListener('change', async () => {
+  if (gamingRoomState && gamingRoomState.active) {
+    await post('/api/gaming/config', { remote_gpu_boost: !!$('grRemoteGpuBoost').checked },
+      $('grRemoteGpuBoost').checked ? 'Remote-Only RTX Profile ON' : 'Remote-Only RTX Profile OFF');
+    loadGamingRoom(true);
+  }
 });
 $('grScanGamesBtn')?.addEventListener('click', async () => {
   const box = $('grScanResults');

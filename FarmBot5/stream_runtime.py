@@ -124,12 +124,14 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         quality = state['quality']
         is_hevc = (state['codec'] == 'hevc')
         is_lan = bool(state.get('is_lan', False))
+        is_gaming = bool(state.get('gaming', False))
         # Direct Wi-Fi 6 LAN has zero Cloudflare hop -> Blu-ray 14 Mbps HEVC clarity!
         # WAN/Cloudflare uses smooth intra-refresh NVENC bitrate to prevent TCP HoL movie stop-motion!
         if is_lan:
             presets = {
                 '360': (640, 360, 600 if is_hevc else 800),
                 '720': (1280, 720, 4500 if is_hevc else 6000),
+                '900': (1600, 900, 11000 if is_hevc else 14000),
                 '1080': (1920, 1080, 9000 if is_hevc else 12000),
                 '1080u': (1920, 1080, 14000 if is_hevc else 18000),
             }
@@ -138,6 +140,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
             presets = {
                 '360': (640, 360, 450 if is_hevc else 550),
                 '720': (1280, 720, 1800 if is_hevc else 2500),
+                '900': (1600, 900, 2800 if is_hevc else 3600),
                 '1080': (1920, 1080, 3200 if is_hevc else 4200),
                 '1080u': (1920, 1080, 3800 if is_hevc else 4800),
             }
@@ -154,10 +157,15 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         try:
             try:
                 enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
-                                      codec=state['codec'], force_software=failures > 0, is_lan=is_lan)
+                                      codec=state['codec'], force_software=failures > 0,
+                                      is_lan=is_lan, gaming=is_gaming)
             except TypeError:
-                enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
-                                      codec=state['codec'], force_software=failures > 0)
+                try:
+                    enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
+                                          codec=state['codec'], force_software=failures > 0, is_lan=is_lan)
+                except TypeError:
+                    enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
+                                          codec=state['codec'], force_software=failures > 0)
             send(json.dumps({'type': 'stream_info', 'codec': enc.active_codec,
                              'codec_string': 'avc1.64002a' if enc.active_codec == 'h264' else '',
                              'backend': enc.backend, 'width': w, 'height': h,
@@ -461,13 +469,18 @@ class _SharedVideoChannel:
             sub.push_packet(packet, is_key=is_key)
 
     def _run(self):
-        target, quality, fps, codec, is_lan = self.key
+        if len(self.key) >= 6:
+            target, quality, fps, codec, is_lan, is_gaming = self.key[:6]
+        else:
+            target, quality, fps, codec, is_lan = self.key[:5]
+            is_gaming = False
         state = {
             'target': target,
             'quality': quality,
             'fps': fps,
             'codec': codec,
             'is_lan': is_lan,
+            'gaming': is_gaming,
             'gen': 0,
         }
         with self.lock:
@@ -538,8 +551,21 @@ class VideoBroadcastHub:
 _VIDEO_HUB = VideoBroadcastHub()
 
 
+def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, encoder_factory, on_status=None):
+    """Subscribe an external transport (e.g. Direct UDP P2P) to the shared 1-to-N NVENC hub."""
+    key = (
+        str(target),
+        str(quality),
+        int(fps),
+        str(codec),
+        bool(is_lan),
+        bool(gaming),
+    )
+    return _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status)
+
+
 def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None):
-    """Serve a client WebSocket from the 1-to-N VideoBroadcastHub (1 NVENC encode -> N players at 60 FPS!)."""
+    """Serve a client WebSocket from the 1-to-N VideoBroadcastHub (1 NVENC encode -> N players at 60-90 FPS!)."""
     while not closed.is_set():
         if state['codec'] == 'jpeg':
             return False
@@ -550,6 +576,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
             int(state['fps']),
             state['codec'],
             bool(state.get('is_lan', False)),
+            bool(state.get('gaming', False)),
         )
         sub, ch = _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status)
         sent_info = ''
@@ -581,7 +608,8 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
                 if sub.info_payload and sub.info_payload != sent_info:
                     send(_with_sid(sub.info_payload), opcode=1)
                     sent_info = sub.info_payload
-                send(pkt, opcode=2)
+                if not state.get('p2p_video_paused'):
+                    send(pkt, opcode=2)
                 now = time.monotonic()
                 if now - last_st >= 1.5 and ch.last_status:
                     send(json.dumps(ch.last_status), opcode=1)

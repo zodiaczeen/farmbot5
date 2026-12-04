@@ -151,6 +151,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile int diagInputRttCount = 0;
     private volatile double diagInputRttMaxMs = 0.0;
     private volatile int diagCoalescedMoves = 0;
+    private volatile Socket controlSocket;
+    private volatile OutputStream controlOut;
+    private final Object controlSendLock = new Object();
+    private volatile int controlGen = 0;
+    private volatile UdpP2pClient p2pClient;
+    private volatile boolean p2pActive = false;
+    private volatile String p2pPeerDesc = "";
+    private boolean userPickedQuality = false;
+    private Button fpsBtnRef;
     private final java.util.List<String> diagAnomalies = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
     private final Runnable diagPingTask = new Runnable() {
         @Override public void run() {
@@ -275,7 +284,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 // Default 1080 requests to crisp 1080u (Ultra HD) on Native GPU console
                 currentQuality = "1080".equals(q) ? "1080u" : q;
             }
-            if (f >= 15 && f <= 60) currentFps = f;
+            if (f >= 15 && f <= 90) currentFps = f;
             gamingMode = getIntent().getBooleanExtra(EXTRA_GAMING_MODE, false);
             gamingSeat = getIntent().getIntExtra(EXTRA_GAMING_SEAT, 0);
         }
@@ -383,10 +392,20 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         Button bQual = hudBtn(qualityLabel(currentQuality), Color.parseColor("#2D2246"));
         bQual.setOnClickListener(v -> {
-            String nextQ = "1080u".equals(currentQuality) ? "1080" : ("1080".equals(currentQuality) ? "720" : "1080u");
+            userPickedQuality = true;
+            String nextQ = "1080u".equals(currentQuality) ? "1080"
+                : ("1080".equals(currentQuality) ? "900"
+                : ("900".equals(currentQuality) ? "720" : "1080u"));
             bQual.setText(qualityLabel(nextQ));
             switchStream(currentTarget, nextQ);
         });
+        fpsBtnRef = hudBtn(currentFps + "Hz", Color.parseColor("#2D2246"));
+        fpsBtnRef.setOnClickListener(v -> {
+            currentFps = (currentFps >= 90) ? 60 : 90;
+            fpsBtnRef.setText(currentFps + "Hz");
+            switchStream(currentTarget, currentQuality);
+        });
+        hudBar.addView(hudPairRow(bQual, fpsBtnRef));
         fitModeBtnRef = hudBtn("Near", Color.parseColor("#2D2246"));
         fitModeBtnRef.setOnClickListener(v -> {
             displayFitMode = (displayFitMode + 1) % 3;
@@ -398,7 +417,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     : (displayFitMode == 1 ? "Display: Near Full Screen" : "Display: Full Screen Edge-to-Edge"),
                 Toast.LENGTH_SHORT).show();
         });
-        hudBar.addView(hudPairRow(bQual, fitModeBtnRef));
+        hudBar.addView(fitModeBtnRef);
 
         touchModeBtnRef = hudBtn("Scroll", Color.parseColor("#0E7490"));
         touchModeBtnRef.setOnClickListener(v -> {
@@ -1212,6 +1231,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private static String qualityLabel(String q) {
         if ("1080u".equals(q)) return "Ultra";
         if ("1080".equals(q)) return "1080p";
+        if ("900".equals(q)) return "900p";
         return q + "p";
     }
 
@@ -1383,7 +1403,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             try {
                 // Request exact 60.00 Hz display refresh rate so 90Hz/120Hz OLED panels avoid 3:2 pulldown judder!
                 WindowManager.LayoutParams lp = getWindow().getAttributes();
-                float wantedHz = (float) Math.max(30, Math.min(60, currentFps));
+                float wantedHz = (float) Math.max(30, Math.min(90, currentFps));
                 if (lp.preferredRefreshRate != wantedHz) {
                     lp.preferredRefreshRate = wantedHz;
                     getWindow().setAttributes(lp);
@@ -1462,7 +1482,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         double avgInt = fc > 0 ? (diagIntervalSumMs / fc) : 0.0;
         double jit = fc > 0 ? (diagJitterSumMs / fc) : 0.0;
         double rtt = diagInputRttCount > 0 ? (diagInputRttSumMs / diagInputRttCount) : 0.0;
-        String link = activeStreamIsLan ? "LAN" : "WAN";
+        String link = p2pActive ? "⚡ P2P UDP" : (activeStreamIsLan ? "LAN" : "WAN");
         String txt = String.format(Locale.US,
             "%s · %s · %dx%d\n%d/%d FPS · Int %.1fms (max %.0fms)\nJitter %.1fms · Freezes %d · Input %.1fms",
             link, diagBackend.isEmpty() ? activeCodec.toUpperCase(Locale.US) : diagBackend,
@@ -1476,8 +1496,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         try {
             long start = diagStartMs > 0 ? diagStartMs : System.currentTimeMillis();
             double durSec = Math.max(0.1, (System.currentTimeMillis() - start) / 1000.0);
-            int iw = "720".equals(currentQuality) ? 1280 : ("360".equals(currentQuality) ? 640 : 1920);
-            int ih = "720".equals(currentQuality) ? 720 : ("360".equals(currentQuality) ? 360 : 1080);
+            int iw = "720".equals(currentQuality) ? 1280 : ("900".equals(currentQuality) ? 1600 : ("360".equals(currentQuality) ? 640 : 1920));
+            int ih = "720".equals(currentQuality) ? 720 : ("900".equals(currentQuality) ? 900 : ("360".equals(currentQuality) ? 360 : 1080));
             String tMode = (directTouchMode && hostTouchscreen) ? "windows-touch"
                 : (singleFingerScrollMode ? "scroll" : "drag");
             long fc = diagFrames;
@@ -1502,7 +1522,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             root.put("intended", intended);
 
             JSONObject actual = new JSONObject();
-            actual.put("transport", "websocket");
+            actual.put("transport", p2pActive ? "udp-p2p" : "websocket");
             actual.put("link", activeStreamIsLan ? "lan" : "wan");
             actual.put("width", videoWidth);
             actual.put("height", videoHeight);
@@ -1611,6 +1631,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
         running = false;
         sessionGen++;
+        stopP2pClient();
+        stopControlChannel();
         Socket s = activeSocket;
         activeSocket = null;
         activeOut = null;
@@ -1622,6 +1644,146 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
+    private void stopP2pClient() {
+        p2pActive = false;
+        p2pPeerDesc = "";
+        UdpP2pClient c = p2pClient;
+        p2pClient = null;
+        if (c != null) {
+            try { c.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void stopControlChannel() {
+        controlGen++;
+        Socket cs = controlSocket;
+        controlSocket = null;
+        controlOut = null;
+        if (cs != null) {
+            try { cs.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void startControlChannel() {
+        stopControlChannel();
+        final int myCGen = ++controlGen;
+        new Thread(() -> runControlStreamLoop(myCGen), "FarmBot6-ControlWS").start();
+    }
+
+    private void runControlStreamLoop(int myCGen) {
+        String primaryBase = FarmBotApi.getCleanBaseUrl(this);
+        String cookie = FarmBotApi.getCookie(this);
+        if (primaryBase.isEmpty() || !cookie.contains("fb_session=")) return;
+        while (running && myCGen == controlGen) {
+            Socket csock = null;
+            try {
+                String base = resolveFastStreamBase(primaryBase);
+                Uri u = Uri.parse(base);
+                boolean tls = "https".equalsIgnoreCase(u.getScheme());
+                String host = u.getHost();
+                int port = u.getPort();
+                if (port <= 0) port = tls ? 443 : 80;
+                String wsPath = "/ws/stream?mode=control&target=" + URLEncoder.encode(currentTarget, "UTF-8")
+                    + (gamingMode ? "&gaming=1" : "");
+                if (tls) {
+                    SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                    Socket transport = new Socket();
+                    transport.connect(new InetSocketAddress(host, port), 8000);
+                    csock = transport;
+                    SSLSocket ss = (SSLSocket) sf.createSocket(transport, host, port, true);
+                    javax.net.ssl.SSLParameters params = ss.getSSLParameters();
+                    params.setEndpointIdentificationAlgorithm("HTTPS");
+                    ss.setSSLParameters(params);
+                    ss.setTcpNoDelay(true);
+                    ss.setSoTimeout(25000);
+                    ss.startHandshake();
+                    csock = ss;
+                } else {
+                    csock = new Socket();
+                    csock.connect(new InetSocketAddress(host, port), 8000);
+                    csock.setTcpNoDelay(true);
+                    csock.setSoTimeout(25000);
+                }
+                controlSocket = csock;
+                OutputStream cout = csock.getOutputStream();
+                BufferedInputStream cin = new BufferedInputStream(csock.getInputStream(), 16384);
+
+                byte[] keyBytes = new byte[16];
+                rng.nextBytes(keyBytes);
+                String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
+                String hostHeader = (port == 80 || port == 443) ? host : (host + ":" + port);
+                String req = "GET " + wsPath + " HTTP/1.1\r\n"
+                    + "Host: " + hostHeader + "\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: " + wsKey + "\r\n"
+                    + "Sec-WebSocket-Version: 13\r\n"
+                    + "Origin: " + base + "\r\n"
+                    + "Cookie: " + cookie + "\r\n\r\n";
+                cout.write(req.getBytes(StandardCharsets.US_ASCII));
+                cout.flush();
+                String statusLine = readAsciiLine(cin);
+                if (statusLine == null || !statusLine.contains("101")) throw new IOException("Control WS failed");
+                while (true) {
+                    String hdr = readAsciiLine(cin);
+                    if (hdr == null || hdr.isEmpty()) break;
+                }
+                controlOut = cout;
+                while (running && myCGen == controlGen) {
+                    WsFrame frame = readWsFrame(cin);
+                    if (frame == null || frame.opcode == 0x8) break;
+                    if (frame.opcode == 0x9) {
+                        writeWsFrameTo(cout, controlSendLock, 0xA, frame.data != null ? frame.data : new byte[0]);
+                        continue;
+                    }
+                    if (frame.opcode == 0x1 && frame.data != null) {
+                        try {
+                            JSONObject j = new JSONObject(new String(frame.data, StandardCharsets.UTF_8));
+                            handleControlMessageJson(j);
+                        } catch (Exception ignored) {}
+                    }
+                }
+            } catch (Exception ignored) {
+            } finally {
+                if (controlSocket == csock) {
+                    controlSocket = null;
+                    controlOut = null;
+                }
+                if (csock != null) { try { csock.close(); } catch (Exception ignored) {} }
+            }
+            if (running && myCGen == controlGen) {
+                try { Thread.sleep(600); } catch (InterruptedException ignored) {}
+            }
+        }
+    }
+
+    private void handleControlMessageJson(JSONObject j) {
+        if (j == null) return;
+        String t = j.optString("type", "");
+        if ("room_pong".equals(t)) {
+            long sentMs = j.optLong("t", 0L);
+            if (sentMs > 0L) {
+                long rtt = Math.max(0L, (System.nanoTime() / 1_000_000L) - sentMs);
+                if (rtt < 5000L) {
+                    diagInputRttSumMs += rtt;
+                    diagInputRttCount += 1;
+                    if (rtt > diagInputRttMaxMs) diagInputRttMaxMs = rtt;
+                }
+            }
+        } else if ("rumble".equals(t)) {
+            triggerPhoneRumble(j.optInt("large", 0), j.optInt("small", 0));
+        } else if ("open_keyboard".equals(t)) {
+            if (!gamingMode) uiHandler.post(() -> showKeyboardBar());
+        } else if ("gaming_room_update".equals(t) || "gaming_room_start".equals(t)) {
+            if (j.optJSONObject("room") != null) loadSessionPermissions();
+        } else if ("gaming_room_ended".equals(t) && gamingMode && !isAdminUser) {
+            uiHandler.post(() -> {
+                Toast.makeText(NativeConsoleActivity.this, "Host ended the Gaming Room", Toast.LENGTH_LONG).show();
+                finish();
+            });
+        }
+    }
+
     private void restartStream() {
         stopStream();
         if (activeSurface == null) return;
@@ -1630,6 +1792,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         uiHandler.postDelayed(diagPingTask, 1500L);
         final int myGen = ++sessionGen;
         running = true;
+        startControlChannel();
         new Thread(() -> runNativeStreamLoop(myGen), "FarmBot6-NativeH264").start();
         if (audioEnabled && currentTarget.startsWith("monitor:")) {
             restartAudio();
@@ -1914,6 +2077,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 String base = resolveFastStreamBase(primaryBase);
                 usedLan = isPrivateLanUrl(base);
                 activeStreamIsLan = usedLan;
+                if (gamingMode && !usedLan && !userPickedQuality
+                    && ("1080u".equals(currentQuality) || "1080".equals(currentQuality))) {
+                    currentQuality = "900"; // Crisp 1600x900 anti-bufferbloat WAN Gaming preset
+                }
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
                 String host = u.getHost();
@@ -1995,13 +2162,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 }
 
                 // Lazily configure hardware MediaCodec once stream_info tells us exact active codec (HEVC or H.264)
-                int initW = "720".equals(currentQuality) ? 1280 : 1920;
-                int initH = "720".equals(currentQuality) ? 720 : 1080;
+                int initW = "720".equals(currentQuality) ? 1280 : ("900".equals(currentQuality) ? 1600 : 1920);
+                int initH = "720".equals(currentQuality) ? 720 : ("900".equals(currentQuality) ? 900 : 1080);
                 String negotiatedCodec = preferredCodec;
                 String negotiatedBackend = "";
                 final java.util.concurrent.atomic.AtomicBoolean feederSeenKey =
                     new java.util.concurrent.atomic.AtomicBoolean(false);
                 boolean seenKey = false;
+                boolean p2pStarted = false;
 
                 while (running && myGen == sessionGen) {
                     WsFrame frame = readWsFrame(in);
@@ -2172,6 +2340,51 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         }, "FarmBot6-MediaCodecIn");
                         feederThread.start();
 
+                        // Phase 2: Attempt Direct P2P UDP + XOR-FEC bypass in background once hardware decoder is live!
+                        if (!p2pStarted && currentTarget.startsWith("monitor:")) {
+                            p2pStarted = true;
+                            stopP2pClient();
+                            final OutputStream mainWsOut = out;
+                            UdpP2pClient client = new UdpP2pClient(NativeConsoleActivity.this, new UdpP2pClient.Listener() {
+                                @Override
+                                public void onP2pConnected(String peerDesc, String infoJson) {
+                                    if (!running || myGen != sessionGen) return;
+                                    p2pActive = true;
+                                    p2pPeerDesc = peerDesc;
+                                    try {
+                                        byte[] b = "{\"type\":\"p2p_active\",\"active\":true}".getBytes(StandardCharsets.UTF_8);
+                                        writeWsFrameTo(mainWsOut, sendLock, 0x1, b);
+                                    } catch (Exception ignored) {}
+                                    uiHandler.post(() -> updateDiagOverlayUi());
+                                }
+                                @Override
+                                public void onVideoPacket(byte[] framedAu) {
+                                    if (!decoderAlive.get() || framedAu == null || framedAu.length <= 6) return;
+                                    if (!packetQueue.offer(framedAu)) {
+                                        packetQueue.clear();
+                                        feederSeenKey.set(false);
+                                        if (framedAu[0] == 1) packetQueue.offer(framedAu);
+                                    }
+                                }
+                                @Override
+                                public void onControlReply(JSONObject msg) {
+                                    handleControlMessageJson(msg);
+                                }
+                                @Override
+                                public void onFallbackToWs(String reason) {
+                                    p2pActive = false;
+                                    p2pPeerDesc = "";
+                                    try {
+                                        byte[] b = "{\"type\":\"p2p_active\",\"active\":false}".getBytes(StandardCharsets.UTF_8);
+                                        writeWsFrameTo(mainWsOut, sendLock, 0x1, b);
+                                    } catch (Exception ignored) {}
+                                    uiHandler.post(() -> updateDiagOverlayUi());
+                                }
+                            });
+                            p2pClient = client;
+                            client.startAsync(currentTarget, currentQuality, currentFps, negotiatedCodec, gamingMode);
+                        }
+
                         // Stage 3: Hardware SurfaceFlinger VSync Drain Thread:
                         // Anchors every frame to the real OLED Choreographer VSync edge via releaseOutputBuffer(idx, renderTsNs)
                         // for glass-smooth native 60.000 Hz cadence on both Wi-Fi LAN and cellular WAN (zero sleep jitter,
@@ -2334,6 +2547,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     });
                 }
             } finally {
+                stopP2pClient();
                 decoderAlive.set(false);
                 packetQueue.clear();
                 if (feederThread != null) {
@@ -2437,10 +2651,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
-    private void writeWsFrameNow(int opcode, byte[] payload) {
-        final OutputStream out = activeOut;
+    private void writeWsFrameTo(OutputStream out, Object lock, int opcode, byte[] payload) {
         if (out == null || payload == null) return;
-        synchronized (sendLock) {
+        synchronized (lock) {
             try {
                 ByteArrayOutputStream f = new ByteArrayOutputStream(payload.length + 14);
                 f.write(0x80 | (opcode & 0x0F));
@@ -2466,6 +2679,28 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             } catch (Exception ignored) {
             }
         }
+    }
+
+    private void writeWsFrameNow(int opcode, byte[] payload) {
+        if (payload == null) return;
+        if (opcode == 0x1) {
+            String txt = new String(payload, StandardCharsets.UTF_8);
+            boolean isVideoControl = txt.contains("\"type\":\"ack\"")
+                || txt.contains("\"type\":\"p2p_active\"")
+                || txt.contains("\"type\":\"switch\"");
+            if (!isVideoControl) {
+                // 1. Fastest: Direct P2P UDP (0-retransmit unordered gamepad/touch!)
+                UdpP2pClient pc = p2pClient;
+                if (pc != null && pc.sendControlJson(txt)) return;
+                // 2. Fallback: Dedicated /ws/stream?mode=control socket (isolated from video TCP stalls!)
+                OutputStream cout = controlOut;
+                if (cout != null) {
+                    writeWsFrameTo(cout, controlSendLock, 0x1, payload);
+                    return;
+                }
+            }
+        }
+        writeWsFrameTo(activeOut, sendLock, opcode, payload);
     }
 
     private void enqueueOutboundFrame(int opcode, byte[] payload, String moveKey) {

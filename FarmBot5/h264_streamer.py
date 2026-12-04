@@ -18,6 +18,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+HIGH_PRIORITY_CLASS = 0x00000080 if os.name == 'nt' else 0
 AUD_H264 = b'\x00\x00\x00\x01\x09'
 AUD_HEVC = b'\x00\x00\x00\x01\x46'
 _PROBE_CACHE = {}
@@ -225,20 +226,22 @@ class H264Encoder:
     """Persistent zero-latency H.264 High / HEVC Main GPU Annex-B encoder."""
     supports_cap_ts = True
 
-    def __init__(self, width, height, fps=60, bitrate_kbps=7200, codec='h264', force_software=False, is_lan=False):
+    def __init__(self, width, height, fps=60, bitrate_kbps=7200, codec='h264', force_software=False, is_lan=False, gaming=False):
         self.ffmpeg = find_ffmpeg()
         if not self.ffmpeg:
             raise RuntimeError('ffmpeg not available for video streaming')
         self.width = int(width) & ~1
         self.height = int(height) & ~1
-        self.fps = max(5, min(60, int(fps)))
+        self.fps = max(5, min(90, int(fps)))
         self.bitrate = max(350, min(30000, int(bitrate_kbps)))
         self.is_lan = bool(is_lan)
-        # LAN uses crisp high-headroom VBR with tight VBV (0.22x) + 3s GOP so keyframes stay ~110KB
-        # instead of 400KB spikes (eliminates periodic ~50ms decode gaps on Wi-Fi phones!).
-        # WAN uses strict hardware CBR + rolling intra-refresh so cellular links get uniform ~8KB frames!
-        self.maxrate = int(self.bitrate * 1.25) if self.is_lan else self.bitrate
-        self.bufsize = max(500, int(self.bitrate * (0.22 if self.is_lan else 0.30)))
+        self.gaming = bool(gaming)
+        # LAN uses crisp high-headroom VBR with tight VBV (0.18x in Gaming Mode, 0.22x desktop) + 3s GOP
+        # so keyframes stay tiny instead of 400KB spikes!
+        # WAN uses strict hardware CBR + rolling intra-refresh so cellular/college links get uniform frames!
+        self.maxrate = int(self.bitrate * (1.20 if self.gaming else 1.25)) if self.is_lan else self.bitrate
+        lan_vbv = 0.18 if self.gaming else 0.22
+        self.bufsize = max(500, int(self.bitrate * (lan_vbv if self.is_lan else 0.28)))
         self.gop = max(self.fps, min(180 if self.is_lan else 120, self.fps * (3 if self.is_lan else 2)))
         self.closed = False
         self.start_ts = time.monotonic()
@@ -275,13 +278,14 @@ class H264Encoder:
             'pipe:1',
         ]
         nvenc_rc = 'vbr' if self.is_lan else 'cbr'
+        nvenc_preset = 'p1' if self.gaming else 'p4'
         # On WAN, rolling intra-refresh + CBR eliminates 150-240 KB keyframe spikes so cellular TCP never stalls!
         nvenc_ir = [] if self.is_lan else ['-intra-refresh', '1']
 
         if self.backend == 'hevc_nvenc':
             cmd = base + nvenc_in + [
                 '-c:v', 'hevc_nvenc',
-                '-preset', 'p4',
+                '-preset', nvenc_preset,
                 '-tune', 'ull',
                 '-profile:v', 'main',
                 '-rc', nvenc_rc,
@@ -304,7 +308,7 @@ class H264Encoder:
                 '-pix_fmt', 'nv12',
                 '-fps_mode', 'passthrough',
                 '-c:v', 'hevc_qsv',
-                '-preset', 'faster',
+                '-preset', 'veryfast' if self.gaming else 'faster',
                 '-profile:v', 'main',
                 '-async_depth', '1',
                 '-look_ahead', '0',
@@ -322,7 +326,7 @@ class H264Encoder:
         elif self.backend == 'h264_nvenc':
             cmd = base + nvenc_in + [
                 '-c:v', 'h264_nvenc',
-                '-preset', 'p4',
+                '-preset', nvenc_preset,
                 '-tune', 'ull',
                 '-profile:v', 'high',
                 '-rc', nvenc_rc,
@@ -382,14 +386,16 @@ class H264Encoder:
             ]
 
         import tempfile
+        self.cmd = list(cmd)
         self.error_log = tempfile.TemporaryFile()
+        self.creationflags = CREATE_NO_WINDOW | (HIGH_PRIORITY_CLASS if self.gaming else 0)
         self.proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=self.error_log,
             bufsize=0,
-            creationflags=CREATE_NO_WINDOW,
+            creationflags=self.creationflags,
         )
         self._stdin_fd = self.proc.stdin.fileno()
 

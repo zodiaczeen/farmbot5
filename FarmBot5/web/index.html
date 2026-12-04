@@ -132,12 +132,14 @@
               </select>
             </div>
             <label class="checkbox-inline"><input id="grNoTouchLock" type="checkbox" checked>Lock Fullscreen No-Touch (Gamepad Only — prevents accidental clicks)</label>
+            <label class="checkbox-inline"><input id="grRemoteGpuBoost" type="checkbox" checked>⚡ Remote-Only RTX Profile (Low Latency + 60 FPS Cap + 16&times; AF — auto-restores when game closes)</label>
             <div class="actions" style="flex-wrap:wrap;">
               <button id="grOpenRoomBtn" type="button">1. Open Room &amp; Plug Controllers</button>
               <button id="grPrepPadsBtn" class="secondary" type="button">Re-Plug Xbox Controllers</button>
               <button id="grStartGameBtn" class="accent-outline" type="button" hidden>2. Launch Game &amp; Lock Fullscreen</button>
               <button id="grMoveMonitorBtn" class="secondary" type="button">↪ Move Game &rarr; Monitor 2</button>
               <button id="grRestorePrimaryBtn" class="secondary" type="button" hidden>↩ Restore M1 Primary</button>
+              <button id="grRestoreGpuBtn" class="secondary" type="button" hidden>↩ Restore Native RTX</button>
               <button id="grEndRoomBtn" class="danger secondary" type="button" hidden>End Session</button>
             </div>
             <p id="grControllerStatus" class="hint-line">Controllers: click "Open Room &amp; Plug Controllers" first so Mortal Kombat / FIFA detects all players before launch.</p>
@@ -773,7 +775,7 @@
     </div>
   </div>
 
-  <script src="/stream_client.js?v=630"></script>
-  <script src="/app.js?v=630"></script>
+  <script src="/stream_client.js?v=631"></script>
+  <script src="/app.js?v=631"></script>
 </body>
 </html>

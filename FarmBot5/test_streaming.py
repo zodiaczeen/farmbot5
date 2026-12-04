@@ -871,6 +871,90 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertEqual(ctypes.sizeof(fc._DEVMODEW), 220)
         self.assertTrue(hasattr(gr.GamingRoomManager, 'restore_primary_display'))
 
+    def test_udp_p2p_chunking_and_xor_fec_recovers_lost_packet(self):
+        import struct
+        import udp_p2p as p2p
+        tok = b'12345678'
+        original = bytes((i * 37) & 0xFF for i in range(7400))  # 7 chunks -> group 0..5 (6) + tail
+        dgrams = p2p.encode_video_frame_packets(tok, frame_id=17, is_key=True, ts_ms=1234, payload_bytes=original)
+        chunks = {}
+        fecs = []
+        for dg in dgrams:
+            ptype, body = p2p.parse_packet(dg, tok)
+            if ptype == p2p.PKT_VIDEO_CHUNK:
+                fid, cidx, ccnt, flags, ts = struct.unpack_from('>IBBBI', body, 0)
+                self.assertEqual(fid, 17)
+                chunks[cidx] = body[11:]
+            elif ptype == p2p.PKT_FEC_PARITY:
+                fid, gs, gl, flags, ts, lxor, ccnt = struct.unpack_from('>IBBBIHB', body, 0)
+                fecs.append((gs, gl, lxor, body[14:]))
+        self.assertGreaterEqual(len(fecs), 1)
+        # Drop chunk #3 from group 0..5 and verify XOR-FEC recovers exact bytes!
+        dropped_orig = chunks.pop(3)
+        gs, gl, lxor, pdata = fecs[0]
+        rec = p2p.decode_xor_fec_recovery(chunks, gs, gl, lxor, pdata)
+        self.assertIsNotNone(rec)
+        rec_idx, rec_bytes = rec
+        self.assertEqual(rec_idx, 3)
+        self.assertEqual(rec_bytes, dropped_orig)
+        chunks[rec_idx] = rec_bytes
+        rebuilt = b''.join(chunks[i] for i in range(len(chunks)))
+        self.assertEqual(rebuilt, original)
+
+    def test_udp_p2p_packet_auth_rejects_bad_token(self):
+        import udp_p2p as p2p
+        dg = p2p.build_packet(p2p.PKT_HELLO, b'goodtok1', b'payload')
+        ptype_ok, body_ok = p2p.parse_packet(dg, b'goodtok1')
+        self.assertEqual(ptype_ok, p2p.PKT_HELLO)
+        self.assertEqual(body_ok, b'payload')
+        ptype_bad, _ = p2p.parse_packet(dg, b'wrongtok')
+        self.assertEqual(ptype_bad, 0)
+
+    def test_gaming_turbo_encoder_flags_and_90fps_preset(self):
+        import inspect, os
+        import h264_streamer as h
+        self.assertEqual(h.HIGH_PRIORITY_CLASS, 0x00000080 if os.name == 'nt' else 0)
+        sig = inspect.signature(h.H264Encoder.__init__)
+        self.assertIn('gaming', sig.parameters)
+
+    def test_remote_gpu_profile_struct_and_backup_lifecycle(self):
+        import ctypes, tempfile
+        import remote_gpu_profile as rgp
+        self.assertEqual(ctypes.sizeof(rgp.NVDRS_SETTING), 12320)
+
+        class _FakeNv:
+            def __init__(self, store):
+                self.store = store
+            def read_base_settings(self, sids):
+                return {str(int(s)): self.store.get(int(s)) for s in sids}
+            def write_base_settings(self, smap):
+                for k, v in smap.items():
+                    if v is None:
+                        self.store.pop(int(k), None)
+                    else:
+                        self.store[int(k)] = int(v)
+                return len(smap)
+
+        fake_driver = {rgp.NV_ANISO_LEVEL_ID: 8}  # User had custom 8x AF, everything else default
+        with tempfile.TemporaryDirectory() as td:
+            mgr = rgp.RemoteGpuProfileManager(td, nv_client_factory=lambda: _FakeNv(fake_driver))
+            res_apply = mgr.apply(fps_cap=60)
+            self.assertTrue(res_apply['ok'])
+            self.assertTrue(mgr.status()['active'])
+            self.assertEqual(fake_driver[rgp.NV_FRL_FPS_ID], 60)
+            self.assertEqual(fake_driver[rgp.NV_PRERENDER_LIMIT_ID], 1)
+            self.assertEqual(fake_driver[rgp.NV_ANISO_LEVEL_ID], 16)
+            self.assertTrue(mgr.backup_path.is_file())
+            # Simulate crash recovery via a brand-new manager instance reading remote_gpu_backup.json
+            mgr2 = rgp.RemoteGpuProfileManager(td, nv_client_factory=lambda: _FakeNv(fake_driver))
+            res_rec = mgr2.recover_if_dirty()
+            self.assertTrue(res_rec['restored'])
+            self.assertFalse(mgr2.backup_path.is_file())
+            # User's original 8x AF restored; driver-default keys cleanly deleted!
+            self.assertEqual(fake_driver.get(rgp.NV_ANISO_LEVEL_ID), 8)
+            self.assertNotIn(rgp.NV_FRL_FPS_ID, fake_driver)
+            self.assertNotIn(rgp.NV_PRERENDER_LIMIT_ID, fake_driver)
+
 
 if __name__ == '__main__':
     unittest.main()

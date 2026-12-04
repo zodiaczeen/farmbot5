@@ -474,11 +474,19 @@ def set_primary_monitor(mon_idx):
 
 
 def restore_primary_monitor():
-    """Restore original Windows Primary monitor (Monitor 1) after Gaming Room ends or host exits."""
+    """Restore original Windows Primary monitor (Monitor 1) after game closes, room ends, or host exits."""
     global _SAVED_PRIMARY_DEVICE
     with _WIN32_LOCK:
         orig = _SAVED_PRIMARY_DEVICE
         _SAVED_PRIMARY_DEVICE = ''
+    if not orig and os.name == 'nt':
+        # Even if host restarted while Monitor 2 was left Primary, fall back to Monitor 1 (index 0)!
+        try:
+            mons = list_monitors()
+            if len(mons) >= 2 and not mons[0].get('primary'):
+                orig = mons[0].get('device') or ''
+        except Exception:
+            orig = ''
     if not orig:
         return {'ok': True, 'changed': False}
     return _apply_primary_device(orig)
@@ -487,7 +495,16 @@ def restore_primary_monitor():
 def get_primary_swap_state():
     """Return whether Gaming Room has temporarily promoted a secondary monitor to Primary."""
     with _WIN32_LOCK:
-        return {'swapped': bool(_SAVED_PRIMARY_DEVICE), 'saved_primary': _SAVED_PRIMARY_DEVICE}
+        saved = _SAVED_PRIMARY_DEVICE
+    swapped = bool(saved)
+    if not swapped and os.name == 'nt':
+        try:
+            mons = list_monitors()
+            if len(mons) >= 2 and not mons[0].get('primary'):
+                swapped = True
+        except Exception:
+            pass
+    return {'swapped': swapped, 'saved_primary': saved}
 
 
 def _encode_bgr(bgr, quality='1080', jpeg_q=76):

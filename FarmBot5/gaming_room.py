@@ -243,6 +243,9 @@ class GamingRoomManager:
         self.game_pid = 0
         self.created_at = 0.0
         self.controllers_ready = False
+        self.remote_gpu_boost = True
+        self._gpu_prof = None
+        self._watch_gen = 0
 
         # Players: device_id -> dict
         self.players = {}
@@ -255,8 +258,21 @@ class GamingRoomManager:
         raw_lib = self._read(self.lib_path, [])
         self.library = raw_lib if isinstance(raw_lib, list) else []
 
+        # Crash-recovery: if PC crashed while Remote RTX Profile was applied, restore native defaults now!
+        if (self.root / 'remote_gpu_backup.json').is_file():
+            try:
+                self._gpu_profile().recover_if_dirty()
+            except Exception:
+                pass
+
         # Hook ViGEmBus force-feedback rumble -> route straight to whichever player owns `slot`!
         self.pool.set_rumble_callback(self._on_slot_rumble)
+
+    def _gpu_profile(self):
+        if self._gpu_prof is None:
+            import remote_gpu_profile as rgp
+            self._gpu_prof = rgp.RemoteGpuProfileManager(self.root)
+        return self._gpu_prof
 
     def _pick_default_monitor(self):
         try:
@@ -424,7 +440,7 @@ class GamingRoomManager:
     # -------------------- Room Lifecycle --------------------
 
     def open_room(self, admin_device_id, admin_name='Host (Admin)', mode='multiplayer',
-                  monitor='', max_slots=2, game_path='', game_name=''):
+                  monitor='', max_slots=2, game_path='', game_name='', remote_gpu_boost=None):
         with self.lock:
             self.room_id = secrets.token_hex(4).upper()
             self.active = True
@@ -435,6 +451,8 @@ class GamingRoomManager:
             if not self.monitor.startswith('monitor:'):
                 self.monitor = self._pick_default_monitor()
             self.locked_no_touch = True
+            if remote_gpu_boost is not None:
+                self.remote_gpu_boost = bool(remote_gpu_boost)
             self.game_path = str(game_path or '').strip()
             self.game_name = str(game_name or (Path(self.game_path).stem if self.game_path else '')).strip()
             self.game_pid = 0
@@ -577,7 +595,7 @@ class GamingRoomManager:
         return evicted_slots
 
     def set_room_config(self, monitor=None, max_slots=None, mode=None, locked_no_touch=None,
-                        game_path=None, game_name=None):
+                        game_path=None, game_name=None, remote_gpu_boost=None):
         evicted_slots = []
         with self.lock:
             if not self.active:
@@ -593,6 +611,8 @@ class GamingRoomManager:
             evicted_slots = self._evict_seats_above_limit_unlocked()
             if locked_no_touch is not None:
                 self.locked_no_touch = bool(locked_no_touch)
+            if remote_gpu_boost is not None:
+                self.remote_gpu_boost = bool(remote_gpu_boost)
             if game_path is not None:
                 self.game_path = str(game_path).strip()
                 if not game_name and self.game_path:
@@ -640,7 +660,14 @@ class GamingRoomManager:
             self.controllers_ready = bool(prep.get('xinput_ready'))
             self.state = 'playing'
 
-        # 2. If targeting a secondary monitor (e.g. Monitor 2), temporarily promote it to Windows Primary
+        # 2. Apply Remote-Only NVIDIA RTX & Windows High-Performance Profile (auto-restores on game exit/end!)
+        if os.name == 'nt' and gp and self.remote_gpu_boost:
+            try:
+                self._gpu_profile().apply(fps_cap=60)
+            except Exception:
+                pass
+
+        # 3. If targeting a secondary monitor (e.g. Monitor 2), temporarily promote it to Windows Primary
         #    BEFORE launching so DX11/DX12 games (Elden Ring, Wukong, etc.) natively bind to Monitor 2!
         if os.name == 'nt' and target_mon_idx > 0:
             try:
@@ -653,7 +680,7 @@ class GamingRoomManager:
             except Exception:
                 pass
 
-        # 3. Launch the game executable/shortcut (resolving .lnk/.url cleanly!) and keep it on target monitor!
+        # 4. Launch the game executable/shortcut (resolving .lnk/.url cleanly!) and watch for exit!
         launched = False
         if gp:
             p = Path(gp)
@@ -666,6 +693,7 @@ class GamingRoomManager:
                 resolved_target = meta.get('target') or ''
                 resolved_cwd = meta.get('working_dir') or str(p.parent)
                 resolved_args = meta.get('arguments') or ''
+                proc = None
                 if ext == '.lnk' and resolved_target and Path(resolved_target).is_file() and Path(resolved_target).suffix.lower() == '.exe':
                     import shlex as _shlex
                     argv = [resolved_target] + (_shlex.split(resolved_args, posix=False) if resolved_args else [])
@@ -681,14 +709,18 @@ class GamingRoomManager:
                 launched = True
                 with self.lock:
                     self.game_pid = proc_pid
-                # Persistent 45s background relocator: handles launcher->child PID handoffs,
-                # splash screens closing into main DirectX windows, and engines that save old coordinates!
+                    self._watch_gen += 1
+                    my_watch_gen = self._watch_gen
+                tracked = {'pids': set(), 'hwnds': set(), 'seen_game': False}
+                if proc_pid:
+                    tracked['pids'].add(proc_pid)
                 game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
+
                 def _relocate():
                     deadline = time.monotonic() + 45.0
                     moved_hwnds = {}
                     last_move_at = 0.0
-                    while time.monotonic() < deadline:
+                    while time.monotonic() < deadline and self._watch_gen == my_watch_gen:
                         time.sleep(0.45)
                         mons_now = self._list_monitors() or []
                         target_mon = mons_now[target_mon_idx] if 0 <= target_mon_idx < len(mons_now) else (mons_now[0] if mons_now else None)
@@ -705,6 +737,10 @@ class GamingRoomManager:
                             pid_hit = bool(proc_pid and wpid == proc_pid)
                             if not (is_new or pid_hit or title_hit):
                                 continue
+                            tracked['hwnds'].add(hwnd)
+                            if wpid:
+                                tracked['pids'].add(wpid)
+                            tracked['seen_game'] = True
                             if _is_on_monitor(wrect, target_mon):
                                 moved_hwnds[hwnd] = time.monotonic()
                                 continue
@@ -719,7 +755,95 @@ class GamingRoomManager:
                                 last_move_at = time.monotonic()
                         if last_move_at and (time.monotonic() - last_move_at) >= 10.0:
                             return
+
+                def _pid_alive(pid):
+                    if not pid:
+                        return False
+                    try:
+                        k32 = ctypes.windll.kernel32
+                        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+                        k32.OpenProcess.restype = wt.HANDLE
+                        k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+                        k32.GetExitCodeProcess.restype = wt.BOOL
+                        k32.CloseHandle.argtypes = [wt.HANDLE]
+                        k32.CloseHandle.restype = wt.BOOL
+                        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+                        if not h:
+                            return False
+                        try:
+                            code = wt.DWORD(0)
+                            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259)
+                        finally:
+                            k32.CloseHandle(h)
+                    except Exception:
+                        return False
+
+                def _watch_game_exit():
+                    """Auto-restore Monitor 1 as Main Screen + Native RTX Profile as soon as the game closes!"""
+                    u32 = ctypes.windll.user32
+                    u32.IsWindow.argtypes = [wt.HWND]
+                    u32.IsWindow.restype = wt.BOOL
+                    started_at = time.monotonic()
+                    gone_streak = 0
+                    while self._watch_gen == my_watch_gen:
+                        time.sleep(1.5)
+                        if self._watch_gen != my_watch_gen:
+                            return
+                        alive = False
+                        if proc is not None and proc.poll() is None:
+                            alive = True
+                            tracked['seen_game'] = True
+                        if not alive:
+                            for pid in list(tracked['pids']):
+                                if _pid_alive(pid):
+                                    alive = True
+                                    tracked['seen_game'] = True
+                                    break
+                        if not alive:
+                            for hw in list(tracked['hwnds']):
+                                if u32.IsWindow(hw):
+                                    alive = True
+                                    tracked['seen_game'] = True
+                                    break
+                        if not alive and game_tokens:
+                            cur_w = _enum_visible_top_windows()
+                            for hw, (wpid, wtitle, wrect) in cur_w.items():
+                                if _is_candidate_game_window(wtitle, wrect, gn) and any(tok in wtitle.lower() for tok in game_tokens):
+                                    tracked['hwnds'].add(hw)
+                                    if wpid:
+                                        tracked['pids'].add(wpid)
+                                    tracked['seen_game'] = True
+                                    alive = True
+                                    break
+                        if alive:
+                            gone_streak = 0
+                            continue
+                        # Wait up to 25s for slow launcher -> DX12 child game handoff before declaring exited
+                        if not tracked['seen_game'] and (time.monotonic() - started_at) < 25.0:
+                            continue
+                        gone_streak += 1
+                        if gone_streak >= 2:
+                            try:
+                                import fast_capture as _fc
+                                _fc.restore_primary_monitor()
+                            except Exception:
+                                pass
+                            try:
+                                self._gpu_profile().restore()
+                            except Exception:
+                                pass
+                            with self.lock:
+                                if self._watch_gen != my_watch_gen:
+                                    return
+                                self.game_pid = 0
+                                if self.active and self.state == 'playing':
+                                    self.state = 'lobby'
+                                snap_after = self.snapshot()
+                            self._broadcast_event({'type': 'gaming_room_update', 'room': snap_after})
+                            return
+
                 threading.Thread(target=_relocate, daemon=True).start()
+                threading.Thread(target=_watch_game_exit, daemon=True).start()
 
         snap = self.snapshot()
         self._broadcast_event({'type': 'gaming_room_start', 'room': snap})
@@ -787,6 +911,18 @@ class GamingRoomManager:
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return {'ok': bool(res.get('ok', True)), 'changed': bool(res.get('changed', False)), 'room': snap}
 
+    def restore_gpu_profile(self):
+        """Manually restore native NVIDIA RTX + Windows Power Plan settings."""
+        res = {'ok': True, 'restored': False}
+        if os.name == 'nt':
+            try:
+                res = self._gpu_profile().restore()
+            except Exception as exc:
+                res = {'ok': False, 'error': str(exc)}
+        snap = self.snapshot()
+        self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
+        return {'ok': bool(res.get('ok', True)), 'restored': bool(res.get('restored', False)), 'room': snap}
+
     def end_room(self):
         with self.lock:
             self.active = False
@@ -795,11 +931,16 @@ class GamingRoomManager:
             self.players.clear()
             self._rumble_sinks.clear()
             self.game_pid = 0
+            self._watch_gen += 1
         self.pool.unplug_all()
         if os.name == 'nt':
             try:
                 import fast_capture as _fc
                 _fc.restore_primary_monitor()
+            except Exception:
+                pass
+            try:
+                self._gpu_profile().restore()
             except Exception:
                 pass
         snap = self.snapshot()
@@ -872,6 +1013,12 @@ class GamingRoomManager:
                     primary_swapped = bool(_fc.get_primary_swap_state().get('swapped'))
                 except Exception:
                     pass
+            gpu_profile_active = False
+            if self._gpu_prof is not None:
+                try:
+                    gpu_profile_active = bool(self._gpu_prof.status().get('active'))
+                except Exception:
+                    pass
             return {
                 'active': self.active,
                 'room_id': self.room_id,
@@ -880,6 +1027,8 @@ class GamingRoomManager:
                 'monitor': self.monitor,
                 'max_slots': self.max_slots,
                 'locked_no_touch': self.locked_no_touch,
+                'remote_gpu_boost': self.remote_gpu_boost,
+                'gpu_profile_active': gpu_profile_active,
                 'game_name': self.game_name,
                 'game_path': self.game_path,
                 'controllers_ready': self.controllers_ready,

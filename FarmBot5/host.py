@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 630
-APK_VERSION_NAME = '6.0.0-alpha31'
+APK_VERSION_CODE = 631
+APK_VERSION_NAME = '6.0.0-alpha32'
 _WOL_CACHE = None
 
 
@@ -140,6 +140,13 @@ def _audio():
         sys.path.insert(0, str(HERE))
     import audio_streamer
     return audio_streamer
+
+
+def _p2p():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import udp_p2p
+    return udp_p2p
 
 
 def _fc():
@@ -600,6 +607,11 @@ class Controller:
                 self.root, self.load, self.write, _gp().pool, lambda: _fc().list_monitors(),
             )
         return self._gaming_room
+
+    def p2p(self):
+        if getattr(self, '_p2p_mgr', None) is None:
+            self._p2p_mgr = _p2p().UdpP2pManager()
+        return self._p2p_mgr
 
     def profile(self, s):
         return self.load(self.profile_path(s), self.default(self.cfg, self.limits, s))
@@ -3793,7 +3805,7 @@ class Handler(BaseHTTPRequestHandler):
                         if hasattr(c, 'stream_meta'):
                             c.stream_meta.pop(self.connection, None)
                         still_fullscreen = any(
-                            (m or {}).get('quality') in ('720', '1080', '1080u')
+                            (m or {}).get('quality') in ('720', '900', '1080', '1080u')
                             for m in getattr(c, 'stream_meta', {}).values()
                         )
                     if not still_fullscreen:
@@ -4335,6 +4347,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.has_perm('admin'):
                 if path in ('/api/webrtc/offer', '/api/session-report'):
                     pass  # Viewing screens and uploading session diagnostics allowed for any authenticated guest
+                elif path in ('/api/p2p/offer', '/api/p2p/close'):
+                    if not (self.has_perm('pc_control') or self.has_perm('gaming_buddy')):
+                        self.send(403, {'error': 'Restricted access: PC Control or Gaming Buddy required'})
+                        return
                 elif path in ('/api/gaming/join', '/api/gaming/ready', '/api/gaming/test-rumble'):
                     if not self.has_perm('gaming_buddy') and not self.has_perm('pc_control'):
                         self.send(403, {'error': 'Restricted access: Gaming Buddy permission required'})
@@ -4352,6 +4368,26 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send(403, {'error': 'Restricted access: Main Admin permission required'})
                     return
+            if path == '/api/p2p/offer':
+                dev_key = self.device_id or ('admin' if self.has_perm('admin') else 'guest')
+                perms = {
+                    'admin': self.has_perm('admin'),
+                    'pc_control': self.has_perm('pc_control'),
+                    'gaming_buddy': self.has_perm('gaming_buddy'),
+                }
+                if perms['gaming_buddy'] and not perms['admin'] and not perms['pc_control']:
+                    rm = c.gaming()
+                    if not rm.active:
+                        self.send(403, {'error': 'Waiting for Host to start Gaming Room'})
+                        return
+                    b = dict(b)
+                    b['target'] = rm.monitor
+                    b['gaming'] = True
+                self.send(200, c.p2p().create_offer(c, dev_key, perms, b))
+                return
+            if path == '/api/p2p/close':
+                self.send(200, c.p2p().close_session(b.get('session_id', '')))
+                return
             if path.startswith('/api/gaming/'):
                 rm = c.gaming()
                 dev_key = self.device_id or ('admin' if self.has_perm('admin') else 'guest')
@@ -4401,6 +4437,7 @@ class Handler(BaseHTTPRequestHandler):
                         max_slots=b.get('max_slots', 2),
                         game_path=b.get('game_path', ''),
                         game_name=b.get('game_name', ''),
+                        remote_gpu_boost=b.get('remote_gpu_boost'),
                     ))
                     return
                 if path == '/api/gaming/config':
@@ -4411,6 +4448,7 @@ class Handler(BaseHTTPRequestHandler):
                         locked_no_touch=b.get('locked_no_touch'),
                         game_path=b.get('game_path'),
                         game_name=b.get('game_name'),
+                        remote_gpu_boost=b.get('remote_gpu_boost'),
                     ))
                     return
                 if path == '/api/gaming/prepare-controllers':
@@ -4427,6 +4465,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if path == '/api/gaming/restore-primary':
                     self.send(200, rm.restore_primary_display())
+                    return
+                if path == '/api/gaming/restore-gpu-profile':
+                    self.send(200, rm.restore_gpu_profile())
                     return
                 if path == '/api/gaming/assign-seat':
                     self.send(200, rm.assign_seat(b.get('device_id', ''), b.get('seat', 0)))
@@ -4809,16 +4850,16 @@ class Handler(BaseHTTPRequestHandler):
         if req_codec == 'h265':
             req_codec = 'hevc'
         req_q = q.get('quality', ['1080'])[0]
-        if req_q not in ('360', '720', '1080', '1080u'):
+        if req_q not in ('360', '720', '900', '1080', '1080u'):
             req_q = '1080'
-        req_fps = max(5, min(60, int(q.get('fps', ['30'])[0])))
+        req_fps = max(5, min(90, int(q.get('fps', ['30'])[0])))
         # When a high-FPS fullscreen console connects, stop background 360p WebView thumbnail encoders
         # so 100% of GPU QSV & CPU stays dedicated to smooth 60 FPS video (zero 4-encoder traffic jam!).
         if not hasattr(c, 'stream_meta'):
             c.stream_meta = {}
         with c.lock:
             c.stream_meta[self.connection] = {'quality': req_q, 'fps': req_fps}
-            if req_q in ('720', '1080', '1080u') and req_fps >= 30:
+            if req_q in ('720', '900', '1080', '1080u') and req_fps >= 30:
                 for other_conn, other_closed in list(c.stream_sessions.items()):
                     if other_conn is self.connection:
                         continue
@@ -4856,6 +4897,8 @@ class Handler(BaseHTTPRequestHandler):
             'fps': req_fps,
             'codec': req_codec,
             'is_lan': is_lan,
+            'gaming': is_gaming_ws,
+            'p2p_video_paused': False,
             'gen': 0,
         }
         dev_key = self.device_id or ('admin' if self.has_perm('admin') else 'guest')
@@ -5000,14 +5043,30 @@ class Handler(BaseHTTPRequestHandler):
                     except OSError:
                         pass
 
+        is_control_only = (q.get('mode', [''])[0].lower() == 'control')
+
         def reader():
+            last_ka = time.monotonic()
             try:
                 while not closed.is_set():
-                    opcode, data = _ws_read_frame(self.connection)
+                    try:
+                        opcode, data = _ws_read_frame(self.connection)
+                    except socket.timeout:
+                        # Dedicated control-only WS or idle video reader: send keepalive ping instead of dropping!
+                        now_r = time.monotonic()
+                        if now_r - last_ka >= 15.0:
+                            last_ka = now_r
+                            try:
+                                ws_send(b'ka', opcode=0x9)
+                            except OSError:
+                                break
+                        continue
                     if opcode is None or opcode == 0x8:
                         break
                     if opcode == 0x9:  # Ping -> Pong
                         ws_send(data, opcode=0xA)
+                        continue
+                    if opcode == 0xA:  # Pong
                         continue
                     if opcode == 0x1:
                         try:
@@ -5017,6 +5076,8 @@ class Handler(BaseHTTPRequestHandler):
                         mtype = msg.get('type')
                         if mtype == 'ack':
                             ack.set()
+                        elif mtype == 'p2p_active':
+                            state['p2p_video_paused'] = bool(msg.get('active', False))
                         elif mtype == 'gamepad':
                             # ZERO-DELAY DIRECT XINPUT FAST-PATH (<0.2ms — bypasses in_queue completely!)
                             if self.has_perm('gaming_buddy') or self.has_perm('pc_control') or self.has_perm('admin'):
@@ -5036,7 +5097,7 @@ class Handler(BaseHTTPRequestHandler):
                                 c.release_stream_input(self.connection)
                                 state['target'] = str(msg['target'])
                                 changed_enc = True
-                            if msg.get('quality') in ('360', '720', '1080', '1080u') and msg['quality'] != state['quality']:
+                            if msg.get('quality') in ('360', '720', '900', '1080', '1080u') and msg['quality'] != state['quality']:
                                 state['quality'] = str(msg['quality'])
                                 changed_enc = True
                             if msg.get('codec') in ('h264', 'hevc', 'h265', 'jpeg'):
@@ -5045,11 +5106,11 @@ class Handler(BaseHTTPRequestHandler):
                                     state['codec'] = nc
                                     changed_enc = True
                             if msg.get('fps'):
-                                new_fps = max(5, min(60, int(msg['fps'])))
+                                new_fps = max(5, min(90, int(msg['fps'])))
                                 if new_fps != state['fps']:
                                     state['fps'] = new_fps
                                     changed_enc = True
-                            if changed_enc:
+                            if changed_enc and not is_control_only:
                                 state['gen'] += 1
                             ack.set()
                         else:
