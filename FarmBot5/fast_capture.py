@@ -736,6 +736,10 @@ PEN_MASK_PRESSURE = 0x00000001
 PEN_MASK_TILT_X = 0x00000004
 PEN_MASK_TILT_Y = 0x00000008
 
+TOUCH_MASK_CONTACTAREA = 0x00000001
+TOUCH_MASK_ORIENTATION = 0x00000002
+TOUCH_MASK_PRESSURE = 0x00000004
+
 
 class _POINTER_INFO(ctypes.Structure):
     _fields_ = [
@@ -756,6 +760,97 @@ class _POINTER_INFO(ctypes.Structure):
         ('PerformanceCount', ctypes.c_uint64),
         ('ButtonChangeType', ctypes.c_int),
     ]
+
+
+class _POINTER_TOUCH_INFO(ctypes.Structure):
+    _fields_ = [
+        ('pointerInfo', _POINTER_INFO), ('touchFlags', wt.UINT), ('touchMask', wt.UINT),
+        ('rcContact', wt.RECT), ('rcContactRaw', wt.RECT),
+        ('orientation', wt.UINT), ('pressure', wt.UINT),
+    ]
+
+
+class DesktopTouch:
+    """One Windows touch frame contains every finger, including fingers lifting."""
+
+    def __init__(self, monitor):
+        _, _, self.bounds = monitor_to_abs(monitor, 0, 0)
+        self.points = {}
+        self.just_pressed = set()
+
+    def update(self, contacts, cancel=False):
+        if not isinstance(contacts, list) or len(contacts) > 10:
+            raise ValueError('Expected up to ten touch contacts')
+        m = self.bounds
+        points = {}
+        for contact in contacts:
+            finger = int(contact['id']) + 1
+            x, y = float(contact['x']), float(contact['y'])
+            if finger in points or not 0 < finger <= 0xffffffff or not (0 <= x <= 1 and 0 <= y <= 1):
+                raise ValueError('Invalid touch contact')
+            points[finger] = (m['x'] + round(x * (m['width'] - 1)),
+                              m['y'] + round(y * (m['height'] - 1)))
+        self._frame(points, cancel)
+
+    def _frame(self, points, cancel=False):
+        fingers = sorted(self.points.keys() | points.keys())
+        if not fingers:
+            return
+        if len(fingers) > 10:
+            raise ValueError('Too many simultaneous touch contacts')
+        if self.just_pressed - points.keys():
+            self.hold()  # UP must follow an update at the last known position.
+        frame = (_POINTER_TOUCH_INFO * len(fingers))()
+        for finger, record in zip(fingers, frame):
+            if finger in points:
+                x, y = points[finger]
+                phase = POINTER_FLAG_UPDATE if finger in self.points else POINTER_FLAG_DOWN
+                flags = phase | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT
+                record.touchMask = TOUCH_MASK_CONTACTAREA | TOUCH_MASK_ORIENTATION | TOUCH_MASK_PRESSURE
+                record.rcContact = wt.RECT(x - 2, y - 2, x + 2, y + 2)
+                record.orientation = 90
+                record.pressure = 512
+            else:
+                # Win32 requires UP at exactly the last injected pixel.
+                x, y = self.points[finger]
+                flags = POINTER_FLAG_UP | (POINTER_FLAG_CANCELED if cancel else 0)
+            info = record.pointerInfo
+            info.pointerType, info.pointerId, info.pointerFlags = 2, finger, flags
+            info.ptPixelLocation = wt.POINT(x, y)
+        _inject_touch_frame(frame)
+        self.just_pressed = points.keys() - self.points.keys()
+        self.points = points
+
+    def hold(self):
+        self._frame(self.points)
+
+    def cancel(self):
+        self._frame({}, cancel=True)
+
+
+_touch_api = None
+
+
+def _inject_touch_frame(frame):
+    global _touch_api
+    if _touch_api is None:
+        if os.name != 'nt':
+            raise ValueError('Touchscreen control requires a Windows host')
+        api = ctypes.WinDLL('user32', use_last_error=True)
+        api.InitializeTouchInjection.argtypes = [wt.UINT, wt.DWORD]
+        api.InitializeTouchInjection.restype = wt.BOOL
+        api.InjectTouchInput.argtypes = [wt.UINT, ctypes.POINTER(_POINTER_TOUCH_INFO)]
+        api.InjectTouchInput.restype = wt.BOOL
+        if not api.InitializeTouchInjection(10, 1):
+            raise ctypes.WinError(ctypes.get_last_error())
+        _touch_api = api
+    for attempt in range(3):
+        if _touch_api.InjectTouchInput(len(frame), frame):
+            return
+        error = ctypes.get_last_error()
+        if error != 21 or attempt == 2:  # ERROR_NOT_READY: Win32 needs a distinct frame timestamp.
+            raise ctypes.WinError(error)
+        time.sleep(0.001)
 
 
 class _POINTER_PEN_INFO(ctypes.Structure):

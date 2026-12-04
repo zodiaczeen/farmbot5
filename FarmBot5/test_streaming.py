@@ -117,6 +117,38 @@ class StreamingControllerTests(unittest.TestCase):
         fake_fc.mouse_down_monitor.assert_called_once()
         fake_fc.release_mouse.assert_called_once_with('left')
 
+    def test_monitor_touchscreen_keeps_both_contacts_and_cancels_on_disconnect(self):
+        import fast_capture as fc
+        self.ctrl.remote = True
+        viewer = object()
+        frames = []
+        def capture(frame):
+            frames.append([(r.pointerInfo.pointerId, r.pointerInfo.pointerFlags,
+                            r.pointerInfo.ptPixelLocation.x, r.pointerInfo.ptPixelLocation.y) for r in frame])
+
+        def touch(phase, *points):
+            self.ctrl.session_stream_input(viewer, 'monitor:1', {
+                'type': 'touch', 'phase': phase,
+                'contacts': [dict(id=i, x=x, y=y) for i, x, y in points],
+            })
+
+        with patch.object(fc, 'list_monitors', return_value=[{}, dict(x=-100, y=50, width=101, height=51)]), \
+                patch.object(fc, '_inject_touch_frame', side_effect=capture):
+            touch('start', (7, 0, 0))
+            touch('change', (7, 0.5, 0.5), (3, 1, 1))
+            touch('change', (3, 1, 1))
+            with self.assertRaisesRegex(ValueError, 'Another viewer'):
+                self.ctrl.session_stream_input(object(), 'monitor:1', {'type': 'touch', 'phase': 'start'})
+            self.ctrl.release_stream_input(viewer)
+            touch('move', (3, 1, 1))  # An old move cannot resurrect a disconnected gesture.
+        self.assertEqual(frames[0][0], (8, fc.POINTER_FLAG_DOWN | 6, -100, 50))
+        self.assertEqual(frames[1], [(4, fc.POINTER_FLAG_DOWN | 6, 0, 100),
+                                     (8, fc.POINTER_FLAG_UPDATE | 6, -50, 75)])
+        self.assertEqual(frames[2][1], (8, fc.POINTER_FLAG_UP, -50, 75))
+        self.assertEqual(frames[3], [(4, fc.POINTER_FLAG_CANCELED | fc.POINTER_FLAG_UP, 0, 100)])
+        self.assertEqual(len(frames), 4)
+        self.assertFalse(self.ctrl.input_owners)
+
     def test_smooth_scroll_dispatches_to_fast_capture(self):
         self.ctrl.remote = True
         fake_fc = Mock()

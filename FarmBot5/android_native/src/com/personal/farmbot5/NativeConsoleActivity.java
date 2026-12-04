@@ -47,6 +47,7 @@ import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -115,7 +116,37 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private Button kbModeBtnRef, kbSendBtnRef;
     private int displayFitMode = 1; // 0=Fit (16:9), 1=Near-Full, 2=Full Screen
     private String audioRouteMode = "both"; // "both", "phone", "pc", "mute"
-    private boolean singleFingerScrollMode = true; // Mobile touchscreen: 1-finger swipe scrolls YouTube/Chrome/WhatsApp!
+    private boolean singleFingerScrollMode = true;
+    private boolean directTouchMode = true;
+    private volatile boolean hostTouchscreen;
+    private JSONArray directContacts;
+    private long lastDirectTouchMoveMs = 0L;
+    private volatile long lastVsyncNs = 0L;
+    private volatile long vsyncPeriodNs = 16_666_667L;
+    private volatile boolean vsyncTrackerActive = false;
+    private final android.view.Choreographer.FrameCallback vsyncFrameCb = new android.view.Choreographer.FrameCallback() {
+        @Override
+        public void doFrame(long frameTimeNanos) {
+            long prev = lastVsyncNs;
+            lastVsyncNs = frameTimeNanos;
+            if (prev > 0L) {
+                long dt = frameTimeNanos - prev;
+                if (dt >= 6_000_000L && dt <= 35_000_000L) {
+                    vsyncPeriodNs = (vsyncPeriodNs * 7L + dt) / 8L;
+                }
+            }
+            if (vsyncTrackerActive) {
+                android.view.Choreographer.getInstance().postFrameCallback(this);
+            }
+        }
+    };
+    private final Runnable touchHeartbeat = new Runnable() {
+        @Override public void run() {
+            if (directContacts == null) return;
+            sendTouchFrame("move", directContacts);
+            uiHandler.postDelayed(this, 3000);
+        }
+    };
     private float singleScrollAccumY = 0f;
     private float singleScrollAccumX = 0f;
     private float singlePrevY = 0f;
@@ -327,13 +358,23 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         touchModeBtnRef = hudBtn("Scroll", Color.parseColor("#0E7490"));
         touchModeBtnRef.setOnClickListener(v -> {
-            singleFingerScrollMode = !singleFingerScrollMode;
-            touchModeBtnRef.setText(singleFingerScrollMode ? "Scroll" : "Drag");
+            cancelDirectTouch();
+            if (hostTouchscreen && directTouchMode) {
+                directTouchMode = false;
+                singleFingerScrollMode = true;
+            } else if (singleFingerScrollMode) {
+                singleFingerScrollMode = false;
+            } else {
+                directTouchMode = hostTouchscreen;
+                singleFingerScrollMode = true;
+            }
+            boolean direct = directTouchMode && hostTouchscreen;
+            touchModeBtnRef.setText(direct ? "Touch" : (singleFingerScrollMode ? "Scroll" : "Drag"));
             touchModeBtnRef.setBackground(pillBg(
-                Color.parseColor(singleFingerScrollMode ? "#0E7490" : "#6D28D9"),
+                Color.parseColor(direct ? "#059669" : (singleFingerScrollMode ? "#0E7490" : "#6D28D9")),
                 Color.parseColor("#4C3B6E"), 8));
             Toast.makeText(this,
-                singleFingerScrollMode
+                direct ? "Windows Touchscreen (tap, scroll, hold, pinch-zoom)" : singleFingerScrollMode
                     ? "1-Finger Scroll Mode (YouTube / Chrome)"
                     : "1-Finger Drag Mode (move windows / select text)",
                 Toast.LENGTH_SHORT).show();
@@ -379,6 +420,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#251D38"));
         penModeBtnRef.setOnClickListener(v -> {
+            cancelDirectTouch();
             penOnlyMode = !penOnlyMode;
             penModeBtnRef.setText(penOnlyMode ? "Pen:ONLY" : "Pen:Auto");
             penModeBtnRef.setBackground(pillBg(
@@ -579,6 +621,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 float dx = ev.getRawX() - leftEdgeStartX;
                 float dy = Math.abs(ev.getRawY() - leftEdgeStartY);
                 if (dx > dp(22) && dx > dy * 1.1f) {
+                    cancelDirectTouch();
                     leftEdgePullActive = false;
                     showHudBar(true);
                     return true;
@@ -999,6 +1042,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         new Thread(() -> {
             try {
                 JSONObject j = FarmBotApi.getJson(NativeConsoleActivity.this, "/api/session");
+                boolean supportsTouch = j.optBoolean("desktop_touchscreen", false);
+                uiHandler.post(() -> {
+                    hostTouchscreen = supportsTouch;
+                    if (touchModeBtnRef != null && directTouchMode && supportsTouch) {
+                        touchModeBtnRef.setText("Touch");
+                        touchModeBtnRef.setBackground(pillBg(
+                            Color.parseColor("#059669"), Color.parseColor("#4C3B6E"), 8));
+                    }
+                });
                 String role = j.optString("role", "control");
                 JSONObject p = j.optJSONObject("perms");
                 boolean isAdmin = "control".equals(role) || (p != null && p.optBoolean("admin", false));
@@ -1136,6 +1188,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void switchStream(String target, String quality) {
+        cancelDirectTouch();
         currentTarget = target;
         currentQuality = quality;
         hudBadge.setText("Switching to " + target + "...");
@@ -1218,7 +1271,51 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         stopStream();
     }
 
+    private void startVsyncTracker() {
+        vsyncTrackerActive = true;
+        uiHandler.post(() -> {
+            if (!vsyncTrackerActive) return;
+            try {
+                android.view.Choreographer ch = android.view.Choreographer.getInstance();
+                ch.removeFrameCallback(vsyncFrameCb);
+                ch.postFrameCallback(vsyncFrameCb);
+            } catch (Exception ignored) {}
+            try {
+                // Request exact 60.00 Hz display refresh rate so 90Hz/120Hz OLED panels avoid 3:2 pulldown judder!
+                WindowManager.LayoutParams lp = getWindow().getAttributes();
+                float wantedHz = (float) Math.max(30, Math.min(60, currentFps));
+                if (lp.preferredRefreshRate != wantedHz) {
+                    lp.preferredRefreshRate = wantedHz;
+                    getWindow().setAttributes(lp);
+                }
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void stopVsyncTracker() {
+        vsyncTrackerActive = false;
+        uiHandler.post(() -> {
+            try {
+                android.view.Choreographer.getInstance().removeFrameCallback(vsyncFrameCb);
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private long snapToNextVsync(long desiredNs, long nowNs) {
+        long base = lastVsyncNs;
+        long period = vsyncPeriodNs;
+        if (base <= 0L || period < 6_000_000L || period > 35_000_000L) {
+            return Math.max(desiredNs, nowNs + 1_500_000L);
+        }
+        long floor = Math.max(desiredNs, nowNs + 1_500_000L);
+        if (floor <= base) return base;
+        long steps = (floor - base + period - 1L) / period;
+        return base + steps * period;
+    }
+
     private void stopStream() {
+        cancelDirectTouch();
+        stopVsyncTracker();
         running = false;
         sessionGen++;
         Socket s = activeSocket;
@@ -1232,6 +1329,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private void restartStream() {
         stopStream();
         if (activeSurface == null) return;
+        startVsyncTracker();
         final int myGen = ++sessionGen;
         running = true;
         new Thread(() -> runNativeStreamLoop(myGen), "FarmBot6-NativeH264").start();
@@ -1660,13 +1758,21 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         if (Build.VERSION.SDK_INT >= 23) {
                             try {
                                 fmt.setFloat(MediaFormat.KEY_OPERATING_RATE, 120f);
+                                fmt.setInteger(MediaFormat.KEY_PRIORITY, 0); // Realtime hardware decoder priority
                             } catch (Exception ignored) {}
                         }
                         fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
-                        if (Build.VERSION.SDK_INT >= 30 && activeSurface != null) {
+                        if (activeSurface != null) {
                             try {
-                                // Lock 90Hz/120Hz OLED display panel to exact 60.00 Hz for zero 3:2 pulldown micro-jitter!
-                                activeSurface.setFrameRate((float) currentFps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                                if (Build.VERSION.SDK_INT >= 31) {
+                                    // Android 12+: force exact 60.000 Hz OLED switch (CHANGE_FRAME_RATE_ALWAYS eliminates 90Hz/60Hz pulldown!)
+                                    activeSurface.setFrameRate((float) currentFps,
+                                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                                        Surface.CHANGE_FRAME_RATE_ALWAYS);
+                                } else if (Build.VERSION.SDK_INT >= 30) {
+                                    activeSurface.setFrameRate((float) currentFps,
+                                        Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                                }
                             } catch (Exception ignored) {}
                         }
                         codec = MediaCodec.createDecoderByType(mime);
@@ -1723,44 +1829,27 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         }, "FarmBot6-MediaCodecIn");
                         feederThread.start();
 
-                        // Stage 3: Adaptive VSync Drain Thread:
-                        // - Direct LAN: 0ms instant release (<15ms glass-to-glass latency!)
-                        // - Cellular WAN (AirFiber -> Airtel 4G/5G): 16.67ms smooth monotonic pacer that absorbs
-                        //   20-50ms cellular radio bursts WITHOUT dropping frames (butter-smooth 60 FPS!).
+                        // Stage 3: Hardware SurfaceFlinger VSync Drain Thread:
+                        // Anchors every frame to the real OLED Choreographer VSync edge via releaseOutputBuffer(idx, renderTsNs)
+                        // for glass-smooth native 60.000 Hz cadence on both Wi-Fi LAN and cellular WAN (zero sleep jitter,
+                        // zero Wi-Fi AMPDU double-frame drops, and capped ahead-runway so KEY_LOW_LATENCY never starves!).
                         final boolean isLanLink = usedLan;
                         final long framePeriodNs = 1_000_000_000L / Math.max(15, currentFps);
                         drainThread = new Thread(() -> {
                             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                             int frames = 0;
                             long stamp = System.currentTimeMillis();
-                            long nextRenderNs = 0L;
-                            int[] ready = new int[8];
+                            long lastPresentedNs = 0L;
                             while (decoderAlive.get() && running && myGen == sessionGen) {
                                 try {
                                     int outIdx = dec.dequeueOutputBuffer(info, 20000);
                                     if (outIdx >= 0) {
+                                        long nowNs = System.nanoTime();
+                                        int backlog = packetQueue.size();
                                         if (isLanLink) {
-                                            // LAN (<2ms): render immediately with zero added cushion
-                                            int latest = outIdx;
-                                            while (true) {
-                                                int nextIdx = dec.dequeueOutputBuffer(info, 0);
-                                                if (nextIdx >= 0) {
-                                                    dec.releaseOutputBuffer(latest, false);
-                                                    latest = nextIdx;
-                                                } else {
-                                                    break;
-                                                }
-                                            }
-                                            dec.releaseOutputBuffer(latest, true);
-                                            frames++;
-                                        } else {
-                                            // WAN (Cellular 4G/5G): absorb radio bursts smoothly one frame per VSync!
-                                            // In Gaming Mode, use ultra-tight catch-up thresholds for minimum input-to-pixel delay!
-                                            int backlog = packetQueue.size();
-                                            int dropThresh = gamingMode ? 6 : 10;
-                                            int accelThresh = gamingMode ? 2 : 4;
-                                            if (backlog >= dropThresh) {
-                                                // Large cellular stall: catch up cleanly by dropping stale queued outputs
+                                            // LAN: keep ultra-low latency while locking each frame to its own OLED VSync!
+                                            // Only skip stale frames if a real backlog builds (>= 3 queued packets); never drop 2-packet Wi-Fi bursts.
+                                            if (backlog >= 3) {
                                                 int latest = outIdx;
                                                 while (true) {
                                                     int nextIdx = dec.dequeueOutputBuffer(info, 0);
@@ -1771,23 +1860,68 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                         break;
                                                     }
                                                 }
-                                                dec.releaseOutputBuffer(latest, true);
-                                                nextRenderNs = System.nanoTime() + framePeriodNs;
+                                                long ts = snapToNextVsync(nowNs + 1_500_000L, nowNs);
+                                                ts = Math.min(ts, nowNs + framePeriodNs + 4_000_000L);
+                                                dec.releaseOutputBuffer(latest, ts);
+                                                lastPresentedNs = ts;
                                                 frames++;
                                             } else {
-                                                long nowNs = System.nanoTime();
-                                                if (nextRenderNs == 0L || (nowNs - nextRenderNs) > framePeriodNs * 3L) {
-                                                    nextRenderNs = nowNs;
+                                                long minNextNs = (lastPresentedNs == 0L || (nowNs - lastPresentedNs) > framePeriodNs * 2L)
+                                                    ? (nowNs + 1_500_000L)
+                                                    : (lastPresentedNs + (framePeriodNs * 82L) / 100L);
+                                                long renderTsNs = snapToNextVsync(minNextNs, nowNs);
+                                                // Never queue > 1.25 frames ahead in SurfaceFlinger so low-latency codec pool never starves.
+                                                long maxAheadNs = nowNs + framePeriodNs + 4_000_000L;
+                                                if (renderTsNs > maxAheadNs) {
+                                                    renderTsNs = maxAheadNs;
                                                 }
-                                                long stepNs = (backlog >= accelThresh) ? ((framePeriodNs * 75L) / 100L) : framePeriodNs;
-                                                long waitNs = nextRenderNs - nowNs;
-                                                if (waitNs > 1_500_000L && waitNs <= framePeriodNs * 2L) {
-                                                    try {
-                                                        Thread.sleep(waitNs / 1_000_000L, (int) (waitNs % 1_000_000L));
-                                                    } catch (InterruptedException ignored) {}
+                                                dec.releaseOutputBuffer(outIdx, renderTsNs);
+                                                lastPresentedNs = renderTsNs;
+                                                frames++;
+                                            }
+                                        } else {
+                                            // WAN (Cellular 4G/5G): hardware VSync-timed presentation absorbs 20-50ms radio bursts
+                                            // smoothly with zero Thread.sleep() wake jitter!
+                                            int dropThresh = gamingMode ? 6 : 10;
+                                            int accelThresh = gamingMode ? 2 : 4;
+                                            if (backlog >= dropThresh) {
+                                                int latest = outIdx;
+                                                while (true) {
+                                                    int nextIdx = dec.dequeueOutputBuffer(info, 0);
+                                                    if (nextIdx >= 0) {
+                                                        dec.releaseOutputBuffer(latest, false);
+                                                        latest = nextIdx;
+                                                    } else {
+                                                        break;
+                                                    }
                                                 }
-                                                dec.releaseOutputBuffer(outIdx, true);
-                                                nextRenderNs = Math.max(System.nanoTime(), nextRenderNs) + stepNs;
+                                                long ts = snapToNextVsync(nowNs + 1_500_000L, nowNs);
+                                                ts = Math.min(ts, nowNs + framePeriodNs + 4_000_000L);
+                                                dec.releaseOutputBuffer(latest, ts);
+                                                lastPresentedNs = ts;
+                                                frames++;
+                                            } else {
+                                                long stepNs = (backlog >= accelThresh)
+                                                    ? ((framePeriodNs * 75L) / 100L)
+                                                    : ((framePeriodNs * 92L) / 100L);
+                                                long desiredNs = (lastPresentedNs == 0L || (nowNs - lastPresentedNs) > framePeriodNs * 3L)
+                                                    ? (nowNs + 2_000_000L)
+                                                    : (lastPresentedNs + stepNs);
+                                                long renderTsNs = snapToNextVsync(desiredNs, nowNs);
+                                                // Keep <= 1.85 frames ahead in SurfaceFlinger; if slightly early, wait briefly before submit
+                                                long maxAheadNs = nowNs + (framePeriodNs * 185L) / 100L;
+                                                if (renderTsNs > maxAheadNs) {
+                                                    long trimNs = Math.min(renderTsNs - maxAheadNs, framePeriodNs);
+                                                    if (trimNs > 1_000_000L) {
+                                                        try {
+                                                            Thread.sleep(trimNs / 1_000_000L, (int) (trimNs % 1_000_000L));
+                                                        } catch (InterruptedException ignored) {}
+                                                    }
+                                                    nowNs = System.nanoTime();
+                                                    renderTsNs = Math.min(renderTsNs, nowNs + (framePeriodNs * 185L) / 100L);
+                                                }
+                                                dec.releaseOutputBuffer(outIdx, renderTsNs);
+                                                lastPresentedNs = renderTsNs;
                                                 frames++;
                                             }
                                         }
@@ -2073,6 +2207,68 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         return true;
     }
 
+    private void sendTouchFrame(String phase, JSONArray contacts) {
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "touch");
+            msg.put("phase", phase);
+            msg.put("contacts", contacts);
+            sendJson(msg);
+        } catch (org.json.JSONException ignored) {}
+    }
+
+    private void cancelDirectTouch() {
+        if (directContacts == null) return;
+        directContacts = null;
+        uiHandler.removeCallbacks(touchHeartbeat);
+        sendTouchFrame("cancel", new JSONArray());
+    }
+
+    private void forwardTouchContacts(MotionEvent ev, int width, int height) {
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_CANCEL) {
+            cancelDirectTouch();
+            return;
+        }
+        boolean start = action == MotionEvent.ACTION_DOWN;
+        if (!start && directContacts == null) return;
+        boolean lift = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP;
+        // Coalesce high-frequency 120-240 Hz digitizer ACTION_MOVE events so swipes stay silky without flooding WS!
+        long nowMs = android.os.SystemClock.uptimeMillis();
+        if (action == MotionEvent.ACTION_MOVE) {
+            long minIntervalMs = activeStreamIsLan ? 12L : 16L;
+            if ((nowMs - lastDirectTouchMoveMs) < minIntervalMs) return;
+            lastDirectTouchMoveMs = nowMs;
+        } else {
+            lastDirectTouchMoveMs = nowMs;
+        }
+        JSONArray points = new JSONArray();
+        try {
+            for (int i = 0; i < ev.getPointerCount() && i < 10; i++) {
+                if (ev.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) continue;
+                JSONObject point = new JSONObject();
+                point.put("id", ev.getPointerId(i));
+                point.put("x", Math.max(0f, Math.min(1f, ev.getX(i) / width)));
+                point.put("y", Math.max(0f, Math.min(1f, ev.getY(i) / height)));
+                points.put(point);
+            }
+            if (lift) {
+                sendTouchFrame("move", points);
+                int lifted = ev.getPointerId(ev.getActionIndex());
+                for (int i = 0; i < points.length(); i++) {
+                    if (points.getJSONObject(i).getInt("id") == lifted) {
+                        points.remove(i);
+                        break;
+                    }
+                }
+            }
+        } catch (org.json.JSONException ignored) { return; }
+        sendTouchFrame(start ? "start" : (action == MotionEvent.ACTION_MOVE ? "move" : "change"), points);
+        directContacts = points.length() == 0 ? null : points;
+        if (start || directContacts == null) uiHandler.removeCallbacks(touchHeartbeat);
+        if (start && directContacts != null) uiHandler.postDelayed(touchHeartbeat, 3000);
+    }
+
     private boolean handleSurfaceTouch(View v, MotionEvent ev) {
         // Gaming Mode / Gaming Buddy: locked Fullscreen No-Touch (gamepad only — zero accidental clicks!)
         if (gamingMode) {
@@ -2098,6 +2294,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         // 1. Native S Pen / Stylus Path (120 Hz Windows Ink Pressure + Tilt + Barrel + Eraser!)
         if (isStylusEvent(ev) && currentTarget.startsWith("monitor:")) {
+            cancelDirectTouch();
             lastStylusEventMs = System.currentTimeMillis();
             int act = ev.getActionMasked();
             if (act == MotionEvent.ACTION_DOWN) {
@@ -2112,6 +2309,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 sendPenEvent("up", nx, ny, ev);
             } else if (act == MotionEvent.ACTION_CANCEL) {
                 sendPenEvent("cancel", nx, ny, ev);
+            }
+            return true;
+        }
+
+        if (hostTouchscreen && directTouchMode && currentTarget.startsWith("monitor:")
+                && ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+            if (!penOnlyMode && System.currentTimeMillis() - lastStylusEventMs >= 700L) {
+                forwardTouchContacts(ev, w, h);
+            } else {
+                cancelDirectTouch();
             }
             return true;
         }

@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 623
-APK_VERSION_NAME = '6.0.0-alpha24'
+APK_VERSION_CODE = 624
+APK_VERSION_NAME = '6.0.0-alpha25'
 _WOL_CACHE = None
 
 
@@ -457,6 +457,7 @@ class Controller:
         self.stream_sessions = {}
         self.input_lock = threading.RLock()
         self.input_owners = {}
+        self.desktop_touch = None
         self.stream_health = {}
         self.procs = {}
         self.run_meta = {}
@@ -2149,10 +2150,20 @@ class Controller:
         with self.input_lock:
             for key, item in list(self.input_owners.items()):
                 owner, target, button, touched = item
-                if owner is not connection or (expired_only and time.monotonic() - touched < 15):
+                if owner is not connection:
+                    continue
+                if expired_only and time.monotonic() - touched < 15:
+                    if button is self.desktop_touch and self.desktop_touch is not None:
+                        try:
+                            self.desktop_touch.hold()
+                        except OSError:
+                            pass
                     continue
                 try:
-                    if target.startswith('emu:'):
+                    if self.desktop_touch is not None and button is self.desktop_touch:
+                        touch, self.desktop_touch = self.desktop_touch, None
+                        touch.cancel()
+                    elif target.startswith('emu:'):
                         drv = self._touch_drivers.get(target[4:])
                         if drv:
                             drv.up()
@@ -2174,6 +2185,37 @@ class Controller:
             if item and item[0] is not connection:
                 raise ValueError('Another viewer is holding this screen; release their touch first')
             kind = msg.get('type')
+            if kind == 'touch':
+                if not self.remote or not target.startswith('monitor:'):
+                    raise ValueError('Desktop touchscreen control unavailable')
+                if self.desktop_touch is not None:
+                    for _k, _it in self.input_owners.items():
+                        if _it[0] is not connection and _it[2] is self.desktop_touch:
+                            raise ValueError('Another viewer is holding this screen; release their touch first')
+                phase = msg.get('phase')
+                if phase not in ('start', 'change', 'move', 'cancel'):
+                    raise ValueError('Unknown touchscreen phase')
+                if phase == 'start':
+                    if item or self.desktop_touch is not None:
+                        self.release_stream_input(connection)
+                    self.desktop_touch = _fc().DesktopTouch(int(target.split(':')[1]))
+                elif not item or item[2] is not self.desktop_touch or item[1] != target:
+                    return
+                if phase == 'cancel':
+                    self.release_stream_input(connection)
+                    return
+                self.input_owners[key] = (connection, target, self.desktop_touch, time.monotonic())
+                try:
+                    self.desktop_touch.update(msg['contacts'])
+                    if not self.desktop_touch.points:
+                        self.input_owners.pop(key)
+                        self.desktop_touch = None
+                except Exception:
+                    self.release_stream_input(connection)
+                    raise
+                return
+            if item and self.desktop_touch is not None and item[2] is self.desktop_touch and kind in ('pdown', 'pmove', 'pen'):
+                self.release_stream_input(connection)
             if kind == 'pup':
                 self.release_stream_input(connection)
                 return
@@ -3779,6 +3821,7 @@ class Handler(BaseHTTPRequestHandler):
                     'pc_name': c.pc_name,
                     'lan_url': lan_urls[0] if lan_urls else '',
                     'lan_urls': lan_urls,
+                    'desktop_touchscreen': os.name == 'nt',
                     'gaming_room': c.gaming().snapshot(for_device_id=dev_key),
                 })
                 return
@@ -4760,7 +4803,7 @@ class Handler(BaseHTTPRequestHandler):
         def input_worker():
             while not closed.is_set():
                 try:
-                    tgt, payload = in_queue.get(timeout=0.3)
+                    tgt, payload = in_queue.get(timeout=0.05 if c.desktop_touch is not None else 0.3)
                 except queue.Empty:
                     c.release_stream_input(self.connection, expired_only=True)
                     continue
@@ -4778,7 +4821,10 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('Restricted access: PC Control disabled by Admin')
                     if tgt.startswith('emu:') and not self.has_perm('bot_control'):
                         raise ValueError('Restricted access: CoC Control disabled by Admin')
-                    res = c.session_stream_input(self.connection, tgt, payload)
+                    with c.input_lock:
+                        if closed.is_set() or tgt != state['target']:
+                            continue
+                        res = c.session_stream_input(self.connection, tgt, payload)
                     if isinstance(res, dict) and res.get('open_keyboard'):
                         try:
                             ws_send(json.dumps({
@@ -4847,6 +4893,15 @@ class Handler(BaseHTTPRequestHandler):
                             ack.set()
                         else:
                             if is_buddy_only:
+                                continue
+                            if mtype == 'touch' and msg.get('phase') != 'move':
+                                # Never discard a finger landing or lifting behind motion.
+                                while not closed.is_set():
+                                    try:
+                                        in_queue.put((state['target'], msg), timeout=0.05)
+                                        break
+                                    except queue.Full:
+                                        continue
                                 continue
                             try:
                                 in_queue.put_nowait((state['target'], msg))

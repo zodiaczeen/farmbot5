@@ -2544,6 +2544,7 @@ let mainForceWs = false;
 let mainForceJpeg = false;
 
 function stopDesktopStream() {
+  cancelScreenTouch();
   if (mainCanvasStream) { mainCanvasStream.close(); mainCanvasStream = null; }
   clearTimeout(mainWsReconnectTimer);
   if (mainRtc) {
@@ -2817,11 +2818,13 @@ document.addEventListener('fullscreenchange', () => {
 });
 
 $('inputToggle').addEventListener('click', () => {
+  cancelScreenTouch();
   desktopManual = !desktopManual;
   updateFsButtons();
 });
 
 $('fsInputToggle').addEventListener('click', () => {
+  cancelScreenTouch();
   desktopManual = !desktopManual;
   updateFsButtons();
 });
@@ -2891,12 +2894,47 @@ function canvasNormRect(el, clientX, clientY) {
 let lastMoveSent = 0;
 let livePointerDown = false;
 
+const screenFingers = new Map();
+let touchSocket = null, touchMoveFrame = 0, touchHeartbeat = 0;
+
+function sendScreenTouch(phase) {
+  cancelAnimationFrame(touchMoveFrame);
+  touchMoveFrame = 0;
+  if (touchSocket?.readyState === WebSocket.OPEN) {
+    touchSocket.send(JSON.stringify({type: 'touch', phase, contacts: [...screenFingers.values()]}));
+  }
+  if (!screenFingers.size) {
+    clearInterval(touchHeartbeat);
+    touchSocket = null;
+  }
+}
+
+function cancelScreenTouch() {
+  if (!screenFingers.size) return;
+  screenFingers.clear();
+  sendScreenTouch('cancel');
+}
+
+window.addEventListener('blur', cancelScreenTouch);
+$('clickMode').addEventListener('change', cancelScreenTouch);
+
 function bindSurfaceGestures(surfaceEl) {
   if (!surfaceEl) return;
   surfaceEl.addEventListener('pointerdown', (e) => {
     if (!desktopViewing) return;
     e.preventDefault();
     try { surfaceEl.setPointerCapture(e.pointerId); } catch (_) {}
+    if (e.pointerType === 'touch' && $('clickMode').value === 'touch' && desktopManual && activeScreenId.startsWith('monitor:')) {
+      if (touchSocket !== mainWs) cancelScreenTouch();
+      if (mainWs?.readyState !== WebSocket.OPEN || screenFingers.size >= 10) return;
+      const first = !screenFingers.size;
+      touchSocket = mainWs;
+      const [x, y] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+      screenFingers.set(e.pointerId, {id: e.pointerId, x, y});
+      sendScreenTouch(first ? 'start' : 'change');
+      if (first) touchHeartbeat = setInterval(() => sendScreenTouch('move'), 3000);
+      return;
+    }
     activePointers.set(e.pointerId, { cx: e.clientX, cy: e.clientY });
 
     if (activePointers.size >= 2) {
@@ -2917,7 +2955,7 @@ function bindSurfaceGestures(surfaceEl) {
     if (!desktopManual) return;
     const [x, y] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
     showTouchRipple(e.clientX, e.clientY);
-    const cm = $('clickMode').value;
+    const cm = $('clickMode').value === 'touch' ? 'left' : $('clickMode').value;
     touchStartInfo = { x, y, cx: e.clientX, cy: e.clientY, t: performance.now(), rightTriggered: false, moved: false, mode: cm };
     clearTimeout(longPressTimer);
 
@@ -2943,6 +2981,12 @@ function bindSurfaceGestures(surfaceEl) {
   });
 
   surfaceEl.addEventListener('pointermove', (e) => {
+    if (screenFingers.has(e.pointerId)) {
+      const [x, y] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+      screenFingers.set(e.pointerId, {id: e.pointerId, x, y});
+      if (!touchMoveFrame) touchMoveFrame = requestAnimationFrame(() => sendScreenTouch('move'));
+      return;
+    }
     if (activePointers.has(e.pointerId)) {
       activePointers.set(e.pointerId, { cx: e.clientX, cy: e.clientY });
     }
@@ -2973,6 +3017,21 @@ function bindSurfaceGestures(surfaceEl) {
   });
 
   const handlePointerEnd = (e) => {
+    if (screenFingers.has(e.pointerId)) {
+      if (e.type !== 'pointerup') {
+        cancelScreenTouch();
+      } else {
+        const [x, y] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+        const previous = screenFingers.get(e.pointerId);
+        if (touchMoveFrame || previous.x !== x || previous.y !== y) {
+          screenFingers.set(e.pointerId, {id: e.pointerId, x, y});
+          sendScreenTouch('move');
+        }
+        screenFingers.delete(e.pointerId);
+        sendScreenTouch('change');
+      }
+      return;
+    }
     activePointers.delete(e.pointerId);
     clearTimeout(longPressTimer);
     if (pinchState) {
@@ -3018,6 +3077,9 @@ function bindSurfaceGestures(surfaceEl) {
 
   surfaceEl.addEventListener('pointerup', handlePointerEnd);
   surfaceEl.addEventListener('pointercancel', handlePointerEnd);
+  surfaceEl.addEventListener('lostpointercapture', (e) => {
+    if (screenFingers.has(e.pointerId)) cancelScreenTouch();
+  });
 
   surfaceEl.addEventListener('wheel', (e) => {
     if (!desktopManual || !desktopViewing || !activeScreenId.startsWith('monitor:')) return;

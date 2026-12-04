@@ -38,7 +38,7 @@ class CaptureSlot:
 
     def run(self):
         _enable_1ms_timer()
-        next_tick = time.monotonic()
+        next_tick = time.perf_counter()
         while not self.stop.is_set():
             try:
                 frame = self.capture()
@@ -64,16 +64,22 @@ class CaptureSlot:
                     # Back off longer for offline emulators so we don't hammer adb.exe + ffmpeg
                     backoff = 3.0 if ('not found' in str(exc).lower() or 'offline' in str(exc).lower()) else 0.8
                     self.stop.wait(backoff)
-                    next_tick = time.monotonic()
+                    next_tick = time.perf_counter()
                     continue
-            # Drift-free precision 60 Hz pacing via 1ms Windows timer wait (ZERO GIL busy-spin!)
+            # Sub-millisecond drift-free 60.000 Hz pacing: coarse OS wait until 1.8ms before tick,
+            # then cooperative yield for exact 16.667ms cadence (eliminates Windows sleep wake jitter!).
             next_tick += self.interval
-            now = time.monotonic()
+            now = time.perf_counter()
             rem = next_tick - now
             if rem < -self.interval * 2.0:
                 next_tick = now
-            elif rem > 0.0005:
-                self.stop.wait(rem)
+            elif rem > 0.0:
+                if rem > 0.0022:
+                    self.stop.wait(rem - 0.0018)
+                while not self.stop.is_set():
+                    if time.perf_counter() >= next_tick:
+                        break
+                    time.sleep(0)
 
     def wake(self):
         with self.cond:
