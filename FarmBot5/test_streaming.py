@@ -226,6 +226,120 @@ class StreamingControllerTests(unittest.TestCase):
         data = json.loads(body)
         self.assertIn('lan_url', data)
         self.assertIn('lan_urls', data)
+        self.assertEqual(data.get('host_id'), self.ctrl.host_id)
+        self.assertEqual(data.get('pc_id'), self.ctrl.pc_id)
+
+    def test_restricted_viewer_status_never_leaks_sync_secret(self):
+        self.ctrl.cf_sync_url = 'https://sync.example'
+        self.ctrl.cf_sync_secret = 'TOP_SECRET_WRITE_CREDENTIAL'
+        invite = self.ctrl.access.create_invite(
+            label='Guest',
+            perms={'pc_control': False, 'bot_control': False, 'files': False},
+        )
+        guest_hdr = self.pair(invite['token'])
+        st, body, _ = dispatch(self.ctrl, 'GET', '/api/status', headers=guest_hdr)
+        self.assertEqual(st, 200)
+        self.assertNotIn('TOP_SECRET_WRITE_CREDENTIAL', body.decode('utf-8'))
+        guest_data = json.loads(body)
+        self.assertNotIn('secret', guest_data.get('cf_sync') or {})
+        # Admin still receives it cleanly
+        st2, body2, _ = dispatch(self.ctrl, 'GET', '/api/status', headers=self.auth)
+        self.assertEqual(st2, 200)
+        admin_data = json.loads(body2)
+        self.assertEqual((admin_data.get('cf_sync') or {}).get('secret'), 'TOP_SECRET_WRITE_CREDENTIAL')
+
+    def test_cleanup_ignores_unrelated_cloudflared_and_ffmpeg_processes(self):
+        import cloudflare_tunnel
+        fake_cf = [
+            (1001, r'C:\OtherApp\cloudflared.exe', r'cloudflared.exe tunnel run --token unrelated'),
+            (1002, r'C:\Users\ayush\AppData\Local\FarmBot5\bin\cloudflared.exe', r'cloudflared.exe tunnel --url http://127.0.0.1:8765'),
+            (1003, r'C:\Users\ayush\AppData\Local\FarmBot5\bin\cloudflared.exe', r'cloudflared.exe tunnel --url http://127.0.0.1:8765'),
+        ]
+        killed_pids = []
+        def fake_run(cmd, **kwargs):
+            if cmd and cmd[0] == 'taskkill':
+                killed_pids.append(int(cmd[2]))
+            return Mock(returncode=0)
+        with patch.object(cloudflare_tunnel, '_list_windows_processes', return_value=fake_cf), \
+                patch.object(cloudflare_tunnel.subprocess, 'run', side_effect=fake_run):
+            n = cloudflare_tunnel.cleanup_orphan_cloudflared(keep_pid=1002, port=8765)
+        self.assertEqual(n, 1)
+        self.assertEqual(killed_pids, [1003])
+
+        fake_ff = [
+            (2001, r'C:\Tools\ffmpeg.exe', r'ffmpeg.exe -i movie.mkv output.mp4'),
+            (2002, r'C:\Users\ayush\AppData\Local\FarmBot5\bin\ffmpeg.exe', r'ffmpeg.exe -i pipe:0 -f hevc pipe:1'),
+        ]
+        killed_ff_pids = []
+        def fake_host_run(cmd, **kwargs):
+            if cmd and cmd[0] == 'taskkill':
+                killed_ff_pids.append(int(cmd[2]))
+            return Mock(returncode=0)
+        with patch.object(cloudflare_tunnel, 'cleanup_orphan_cloudflared', return_value=0), \
+                patch.object(cloudflare_tunnel, '_list_windows_processes', return_value=fake_ff), \
+                patch.object(host.subprocess, 'run', side_effect=fake_host_run):
+            res = self.ctrl.cleanup_stale_processes()
+        self.assertEqual(res['killed_ffmpeg'], 1)
+        self.assertEqual(killed_ff_pids, [2002])
+
+    def test_remap_closes_cached_adb_shell_and_updates_window_title(self):
+        fake_sh = Mock()
+        fake_sh.poll.return_value = None
+        self.ctrl._adb_shells[self.s0] = fake_sh
+        with patch.object(self.ctrl, 'discover_devices', return_value={'devices': [
+                {'serial': 'emulator-5558', 'state': 'device'}]}), \
+                patch.object(self.ctrl, 'ldplayer_list', return_value={'instances': [
+                    {'serial': 'emulator-5558', 'name': 'LDPlayer-2'}]}), \
+                patch.object(self.ctrl, '_refresh_ld_titles'):
+            self.ctrl.map_device(self.s0, 'emulator-5558')
+        self.assertNotIn(self.s0, self.ctrl._adb_shells)
+        fake_sh.terminate.assert_called_once()
+        inst = next(i for i in self.ctrl.cfg['instances'] if i['serial'] == self.s0)
+        self.assertEqual(inst['device_serial'], 'emulator-5558')
+        self.assertEqual(inst['window'], 'LDPlayer-2')
+        self.assertEqual(inst['device_window'], 'LDPlayer-2')
+
+    def test_healthy_emulator_probe_succeeds_without_status_path_crash(self):
+        ok_state = Mock(returncode=0, stdout='device\n')
+        ok_win = Mock(returncode=0, stdout='Window #1\n')
+        with patch.object(host.subprocess, 'run', side_effect=[ok_state, ok_win]):
+            self.assertTrue(self.ctrl._probe_emulator_health(self.s0, 'adb'))
+        # Verify stale active status file is detected cleanly
+        st_path = self.ctrl.status_path(self.s0)
+        st_path.parent.mkdir(parents=True, exist_ok=True)
+        st_path.write_text(json.dumps({'state': 'deploy'}), encoding='utf-8')
+        old_t = time.time() - 300
+        import os
+        os.utime(st_path, (old_t, old_t))
+        with patch.object(host.subprocess, 'run', side_effect=[ok_state, ok_win]):
+            self.assertFalse(self.ctrl._probe_emulator_health(self.s0, 'adb'))
+
+    def test_updater_follows_tracking_branch_not_hardcoded_main(self):
+        calls = []
+        def fake_check_output(cmd, **kwargs):
+            calls.append(cmd)
+            if '@{u}' in cmd:
+                return 'origin/v6-native\n'
+            if 'HEAD' in cmd and '--short' in cmd:
+                return 'abc1234\n'
+            if 'origin/v6-native' in cmd and '--short' in cmd:
+                return 'def5678\n'
+            if 'rev-list' in cmd:
+                return '2\n'
+            return ''
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd)
+            return Mock(returncode=0, stdout='', stderr='')
+        with patch.object(self.ctrl, '_repo_dir', return_value=self.root), \
+                patch.object(host.shutil, 'which', return_value='git'), \
+                patch.object(host.subprocess, 'check_output', side_effect=fake_check_output), \
+                patch.object(host.subprocess, 'run', side_effect=fake_run):
+            info = self.ctrl.check_for_updates()
+        self.assertTrue(info['ok'])
+        self.assertEqual(info['branch'], 'origin/v6-native')
+        self.assertEqual(info['behind'], 2)
+        self.assertTrue(any(c[-3:] == ['fetch', 'origin', 'v6-native'] for c in calls))
+        self.assertFalse(any('main' in c for c in calls))
 
 
 class CaptureLifecycleTests(unittest.TestCase):

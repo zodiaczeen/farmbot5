@@ -94,37 +94,73 @@ def publish_sync_url(sync_url, sync_secret, tunnel_url, pc_id='', pc_name='', ow
         return False, str(exc)
 
 
-def cleanup_orphan_cloudflared(keep_pid=None):
-    """Terminate stale/orphaned cloudflared.exe processes on Windows (keeps active keep_pid if provided)."""
+def _list_windows_processes(image_name):
+    """Return list of (pid, exe_path, cmdline) for image_name via CIM; returns None on failure (fail-safe)."""
     if os.name != 'nt':
-        return 0
-    killed = 0
+        return []
+    ps_cmd = (
+        f"Get-CimInstance Win32_Process -Filter \"Name='{image_name}'\" "
+        "| ForEach-Object { '{0}\t{1}\t{2}' -f $_.ProcessId, $_.ExecutablePath, $_.CommandLine }"
+    )
     try:
         out = subprocess.check_output(
-            ['tasklist', '/FI', 'IMAGENAME eq cloudflared.exe', '/FO', 'CSV', '/NH'],
+            ['powershell', '-NoProfile', '-NonInteractive', '-Command', ps_cmd],
             text=True,
             errors='replace',
-            timeout=5,
+            timeout=6,
             creationflags=CREATE_NO_WINDOW,
         )
-        for line in out.splitlines():
-            parts = [p.strip().strip('"') for p in line.split(',')]
-            if len(parts) >= 2 and parts[0].lower() == 'cloudflared.exe' and parts[1].isdigit():
-                pid = int(parts[1])
-                if keep_pid and pid == int(keep_pid):
-                    continue
-                try:
-                    subprocess.run(
-                        ['taskkill', '/PID', str(pid), '/F'],
-                        capture_output=True,
-                        timeout=4,
-                        creationflags=CREATE_NO_WINDOW,
-                    )
-                    killed += 1
-                except Exception:
-                    pass
     except Exception:
-        pass
+        return None
+    procs = []
+    for line in out.splitlines():
+        parts = line.split('\t', 2)
+        if len(parts) >= 1 and parts[0].strip().isdigit():
+            pid = int(parts[0].strip())
+            exe = parts[1].strip() if len(parts) >= 2 else ''
+            cmdline = parts[2].strip() if len(parts) >= 3 else ''
+            procs.append((pid, exe, cmdline))
+    return procs
+
+
+def _is_farmbot_cloudflared(exe_path, cmdline, port=8765):
+    """Only match cloudflared.exe instances owned by FarmBot (never unrelated user tunnels)."""
+    exe_low = (exe_path or '').replace('/', '\\').lower()
+    cmd_low = (cmdline or '').replace('/', '\\').lower()
+    bundled_low = str((HERE / 'bin' / 'cloudflared.exe').resolve()).replace('/', '\\').lower()
+    if exe_low and exe_low == bundled_low:
+        return True
+    if '\\farmbot5\\bin\\cloudflared.exe' in exe_low or '\\farmbot5\\bin\\cloudflared.exe' in cmd_low:
+        return True
+    target_url = f'http://127.0.0.1:{int(port)}'
+    if target_url in cmd_low and 'tunnel' in cmd_low:
+        return True
+    return False
+
+
+def cleanup_orphan_cloudflared(keep_pid=None, port=8765):
+    """Terminate ONLY FarmBot-owned stale cloudflared.exe processes (never unrelated tunnels)."""
+    if os.name != 'nt':
+        return 0
+    procs = _list_windows_processes('cloudflared.exe')
+    if not procs:
+        return 0
+    killed = 0
+    for pid, exe, cmdline in procs:
+        if keep_pid and pid == int(keep_pid):
+            continue
+        if not _is_farmbot_cloudflared(exe, cmdline, port=port):
+            continue
+        try:
+            subprocess.run(
+                ['taskkill', '/PID', str(pid), '/F'],
+                capture_output=True,
+                timeout=4,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            killed += 1
+        except Exception:
+            pass
     return killed
 
 
@@ -172,8 +208,8 @@ class CloudflareTunnelManager:
 
         with self._lock:
             self._stop_unlocked()
-            # Clean any leftover orphan cloudflared.exe instances from earlier runs before spawning a fresh tunnel
-            cleanup_orphan_cloudflared(keep_pid=None)
+            # Clean only leftover FarmBot-owned orphan cloudflared.exe instances before spawning a fresh tunnel
+            cleanup_orphan_cloudflared(keep_pid=None, port=self.port)
             self._stop_ev.clear()
             self._token = token
             self._hostname = hostname

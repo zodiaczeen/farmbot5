@@ -37,26 +37,23 @@ public class FarmBotApi {
     public static final String KEY_WOL_WEBHOOK = "wol_webhook";
     public static final String KEY_SYNC_URL = "cf_sync_url";
     public static final String KEY_SYNC_SECRET = "cf_sync_secret";
+    public static final String KEY_PC_ID = "pc_registry_id";
+    public static final String KEY_HOST_ID = "pc_host_id";
 
     /**
-     * Queries the user's permanent free Cloudflare Worker (/resolve) to discover a refreshed
-     * trycloudflare.com URL after a PC reboot, updating KEY_URL while preserving the same-PC session cookie.
+     * Unauthenticated identity probe against GET <baseUrl>/api/health (sends ZERO cookies).
      */
-    public static String resolveLatestUrl(Context ctx) {
-        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
-        String su = prefs.getString(KEY_SYNC_URL, "");
-        String sk = prefs.getString(KEY_SYNC_SECRET, "");
-        if (su == null || su.trim().isEmpty() || sk == null || sk.trim().isEmpty()) return null;
-        String cleanSu = su.trim();
-        while (cleanSu.endsWith("/")) cleanSu = cleanSu.substring(0, cleanSu.length() - 1);
+    public static JSONObject fetchHealthIdentity(String baseUrl) {
+        if (baseUrl == null || !baseUrl.startsWith("http")) return null;
+        String clean = baseUrl.trim();
+        while (clean.endsWith("/")) clean = clean.substring(0, clean.length() - 1);
         HttpURLConnection conn = null;
         try {
-            URL u = new URL(cleanSu + "/resolve");
-            conn = (HttpURLConnection) u.openConnection();
-            conn.setConnectTimeout(6000);
-            conn.setReadTimeout(6000);
+            conn = (HttpURLConnection) new URL(clean + "/api/health").openConnection();
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(5000);
             conn.setRequestMethod("GET");
-            conn.setRequestProperty("Authorization", "Bearer " + sk.trim());
+            conn.setRequestProperty("Accept", "application/json");
             conn.setRequestProperty("User-Agent", "FarmBot6/6.0");
             if (conn.getResponseCode() != 200) return null;
             StringBuilder sb = new StringBuilder();
@@ -64,21 +61,86 @@ public class FarmBotApi {
                 String line;
                 while ((line = br.readLine()) != null) sb.append(line);
             }
-            JSONObject obj = new JSONObject(sb.toString());
-            String fresh = obj.optString("url", "").trim();
-            while (fresh.endsWith("/")) fresh = fresh.substring(0, fresh.length() - 1);
-            if (!fresh.startsWith("https://")) return null;
-            String current = getCleanBaseUrl(ctx);
-            if (!fresh.equalsIgnoreCase(current)) {
-                prefs.edit().putString(KEY_URL, fresh).apply();
-                return fresh;
-            }
-            return fresh;
+            JSONObject j = new JSONObject(sb.toString());
+            return j.optBoolean("ok", false) ? j : null;
         } catch (Exception ignored) {
             return null;
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /**
+     * Strictly verify that candidateUrl belongs to the SAME paired PC before copying session cookies.
+     */
+    public static boolean verifySamePcHost(Context ctx, String candidateUrl) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String expectedHostId = prefs.getString(KEY_HOST_ID, "").trim();
+        String expectedPcId = prefs.getString(KEY_PC_ID, "").trim();
+        if (expectedHostId.isEmpty() && expectedPcId.isEmpty()) {
+            return false;
+        }
+        JSONObject health = fetchHealthIdentity(candidateUrl);
+        if (health == null) return false;
+        String gotHostId = health.optString("host_id", "").trim();
+        String gotPcId = health.optString("pc_id", "").trim();
+        if (!expectedHostId.isEmpty()) {
+            return !gotHostId.isEmpty() && expectedHostId.equals(gotHostId);
+        }
+        return !gotPcId.isEmpty() && expectedPcId.equalsIgnoreCase(gotPcId);
+    }
+
+    /**
+     * Queries the multi-PC Cloudflare Worker registry (/pcs) for the SAME paired PC's refreshed
+     * trycloudflare.com URL and verifies its /api/health identity (host_id/pc_id) before updating KEY_URL.
+     * Never selects another PC when multiple PCs are registered.
+     */
+    public static String resolveLatestUrl(Context ctx) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String expectedHostId = prefs.getString(KEY_HOST_ID, "").trim();
+        String expectedPcId = prefs.getString(KEY_PC_ID, "").trim();
+        if (expectedHostId.isEmpty() && expectedPcId.isEmpty()) {
+            return null;
+        }
+        java.util.List<SystemPc> pcs = fetchSystemPcs(ctx);
+        if (pcs == null || pcs.isEmpty()) return null;
+        String candidate = null;
+        if (!expectedPcId.isEmpty()) {
+            for (SystemPc pc : pcs) {
+                if (pc != null && pc.id != null && expectedPcId.equalsIgnoreCase(pc.id.trim())) {
+                    candidate = pc.url;
+                    break;
+                }
+            }
+        }
+        // If we know the cryptographic host_id (e.g. PC was renamed), probe candidates unauthenticated
+        // to find the exact matching host_id — NEVER send cookies during discovery!
+        if (candidate == null && !expectedHostId.isEmpty()) {
+            for (SystemPc pc : pcs) {
+                if (pc == null || pc.url == null || !pc.url.startsWith("https://")) continue;
+                JSONObject h = fetchHealthIdentity(pc.url);
+                if (h != null && expectedHostId.equals(h.optString("host_id", "").trim())) {
+                    candidate = pc.url;
+                    String newPcId = h.optString("pc_id", "").trim();
+                    if (!newPcId.isEmpty()) {
+                        prefs.edit().putString(KEY_PC_ID, newPcId).apply();
+                    }
+                    break;
+                }
+            }
+        }
+        if (candidate == null) return null;
+        String fresh = candidate.trim();
+        while (fresh.endsWith("/")) fresh = fresh.substring(0, fresh.length() - 1);
+        if (!fresh.startsWith("https://")) return null;
+        if (!verifySamePcHost(ctx, fresh)) {
+            return null;
+        }
+        String current = getCleanBaseUrl(ctx);
+        if (!fresh.equalsIgnoreCase(current)) {
+            prefs.edit().putString(KEY_URL, fresh).apply();
+        }
+        return fresh;
     }
 
     public static class StatusSnapshot {
@@ -253,16 +315,22 @@ public class FarmBotApi {
                 }
             }
             JSONObject syncObj = root.optJSONObject("cf_sync");
+            String rHostId = root.optString("host_id", "").trim();
+            String rPcId = root.optString("pc_id", "").trim();
+            SharedPreferences.Editor idEd = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit();
+            boolean idDirty = false;
+            if (!rHostId.isEmpty()) { idEd.putString(KEY_HOST_ID, rHostId); idDirty = true; }
+            if (!rPcId.isEmpty()) { idEd.putString(KEY_PC_ID, rPcId); idDirty = true; }
             if (syncObj != null) {
                 String sUrl = syncObj.optString("url", "");
                 String sSec = syncObj.optString("secret", "");
                 if (!sUrl.isEmpty() && !sSec.isEmpty()) {
-                    ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
-                        .putString(KEY_SYNC_URL, sUrl)
-                        .putString(KEY_SYNC_SECRET, sSec)
-                        .apply();
+                    idEd.putString(KEY_SYNC_URL, sUrl);
+                    idEd.putString(KEY_SYNC_SECRET, sSec);
+                    idDirty = true;
                 }
             }
+            if (idDirty) idEd.apply();
             JSONArray accounts = root.optJSONArray("accounts");
             snap.online = true;
             int running = 0;

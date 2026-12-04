@@ -185,12 +185,16 @@ class Bot:
                 handle.close()
                 return None
 
-        lock_name = device_file_id(self.instance['serial']) + '.lock'
+        # Lock on the mapped physical device OS-wide (so two remapped accounts cannot race on one emulator)
+        # AND lock on the logical account ID locally so one account cannot run twice.
+        physical_serial = self.instance.get('device_serial') or self.instance['serial']
+        global_lock_name = device_file_id(physical_serial) + '.lock'
+        local_lock_name = device_file_id(self.instance['serial']) + '.lock'
         global_dir = Path(tempfile.gettempdir()) / 'farmbot_device_locks'
-        global_handle = acquire(global_dir / lock_name)
+        global_handle = acquire(global_dir / global_lock_name)
         if global_handle is None:
             raise GuardFailure('Another FarmBot/Astra worker already owns this device')
-        local_handle = acquire(ROOT / 'logs' / lock_name)
+        local_handle = acquire(ROOT / 'logs' / local_lock_name)
         if local_handle is None:
             global_handle.close()
             raise GuardFailure('Another Astra worker already owns this device')
@@ -873,21 +877,44 @@ class Bot:
         return False
 
     def zoom_out(self):
-        # Preserve the original background Ctrl+wheel approach, but only on the
-        # exact window name assigned to this worker. No global cursor movement.
+        # Preserve the original background Ctrl+wheel approach, targeting the exact
+        # window assigned to the mapped physical emulator (even after remapping).
         import win32api
         import win32con
         import win32gui
-        hwnd = win32gui.FindWindow(None, self.instance['window'])
+        candidates = []
+        mapped_dev = self.instance.get('device_serial') or self.instance['serial']
+        mapped_title = self.instance.get('device_window') or ''
+        if mapped_title:
+            candidates.append(str(mapped_title))
+        if mapped_dev != self.instance['serial'] and str(mapped_dev).startswith('emulator-'):
+            try:
+                port = int(str(mapped_dev).split('-')[-1])
+                idx = max(0, (port - 5554) // 2)
+                derived = 'LDPlayer' if idx == 0 else f'LDPlayer-{idx}'
+                if derived not in candidates:
+                    candidates.append(derived)
+            except ValueError:
+                pass
+        cfg_win = str(self.instance.get('window') or '')
+        if cfg_win and cfg_win not in candidates:
+            candidates.append(cfg_win)
+        hwnd = 0
+        matched_title = cfg_win
+        for title in candidates:
+            hwnd = win32gui.FindWindow(None, title)
+            if hwnd:
+                matched_title = title
+                break
         if not hwnd:
-            raise GuardFailure('Configured emulator window not found: ' + str(self.instance['window']))
+            raise GuardFailure('Configured emulator window not found: ' + str(matched_title))
         if win32gui.IsIconic(hwnd):
             win32gui.ShowWindow(hwnd, win32con.SW_SHOWNOACTIVATE)
             time.sleep(0.35)
         child = win32gui.FindWindowEx(hwnd, 0, None, None) or hwnd
         left, top, right, bottom = win32gui.GetClientRect(child)
         if right <= left or bottom <= top:
-            raise GuardFailure('Emulator window has empty client area; unminimize ' + str(self.instance['window']))
+            raise GuardFailure('Emulator window has empty client area; unminimize ' + str(matched_title))
         x, y = win32gui.ClientToScreen(child, ((right-left)//2, (bottom-top)//2))
         position = win32api.MAKELONG(x & 0xffff, y & 0xffff)
         parameter = ((-120 & 0xffff) << 16) | win32con.MK_CONTROL

@@ -281,6 +281,8 @@ public class MainActivity extends Activity {
                 p.put("sync_secret", prefs.getString(FarmBotApi.KEY_SYNC_SECRET, ""));
                 p.put("wol_mac", prefs.getString(FarmBotApi.KEY_WOL_MAC, ""));
                 p.put("wol_broadcast", prefs.getString(FarmBotApi.KEY_WOL_BROADCAST, ""));
+                p.put("pc_id", prefs.getString(FarmBotApi.KEY_PC_ID, ""));
+                p.put("host_id", prefs.getString(FarmBotApi.KEY_HOST_ID, ""));
                 arr.put(p);
                 prefs.edit().putString(KEY_PROFILES_JSON, arr.toString()).putString(KEY_ACTIVE_PROFILE_ID, "pc_default").apply();
             } catch (Exception ignored) {}
@@ -342,6 +344,8 @@ public class MainActivity extends Activity {
             target.put("sync_secret", prefs.getString(FarmBotApi.KEY_SYNC_SECRET, ""));
             target.put("wol_mac", prefs.getString(FarmBotApi.KEY_WOL_MAC, ""));
             target.put("wol_broadcast", prefs.getString(FarmBotApi.KEY_WOL_BROADCAST, ""));
+            target.put("pc_id", prefs.getString(FarmBotApi.KEY_PC_ID, target.optString("pc_id", "")));
+            target.put("host_id", prefs.getString(FarmBotApi.KEY_HOST_ID, target.optString("host_id", "")));
             savePcProfiles(arr);
             if (pcSwitcherBtn != null) pcSwitcherBtn.setText(target.optString("name", "My PC") + " ▾");
         } catch (Exception ignored) {}
@@ -363,6 +367,8 @@ public class MainActivity extends Activity {
             .putString(FarmBotApi.KEY_SYNC_SECRET, target.optString("sync_secret", ""))
             .putString(FarmBotApi.KEY_WOL_MAC, target.optString("wol_mac", ""))
             .putString(FarmBotApi.KEY_WOL_BROADCAST, target.optString("wol_broadcast", ""))
+            .putString(FarmBotApi.KEY_PC_ID, target.optString("pc_id", ""))
+            .putString(FarmBotApi.KEY_HOST_ID, target.optString("host_id", ""))
             .remove(AlertService.KEY_LAST_ALERT_ID)
             .apply();
 
@@ -535,10 +541,13 @@ public class MainActivity extends Activity {
 
     private void tryResolveAndReconnect(WebView view) {
         new Thread(() -> {
+            // resolveLatestUrl matches ONLY the active paired PC and verifies /api/health host_id/pc_id with ZERO cookies
             String fresh = FarmBotApi.resolveLatestUrl(MainActivity.this);
+            boolean verified = (fresh != null && !fresh.isEmpty() && !fresh.equalsIgnoreCase(currentUrl))
+                && FarmBotApi.verifySamePcHost(MainActivity.this, fresh);
             runOnUiThread(() -> {
-                if (fresh != null && !fresh.isEmpty() && !fresh.equalsIgnoreCase(currentUrl)) {
-                    // PC rebooted & got a fresh Cloudflare Quick Tunnel URL -> carry session cookie seamlessly!
+                if (verified) {
+                    // Verified same-PC reboot with fresh Cloudflare Quick Tunnel URL -> carry session cookie safely!
                     String savedCookie = FarmBotApi.getCookie(MainActivity.this);
                     if (!savedCookie.isEmpty()) {
                         CookieManager cm = CookieManager.getInstance();
@@ -550,6 +559,7 @@ public class MainActivity extends Activity {
                     }
                     currentUrl = fresh;
                     urlInput.setText(fresh);
+                    persistCurrentIntoActiveProfile();
                     pageHadError = false;
                     offlineOverlay.setVisibility(View.GONE);
                     statusLabel.setText("  •  Auto-reconnected");
@@ -1347,9 +1357,12 @@ public class MainActivity extends Activity {
         org.json.JSONObject matched = null;
         for (int i = 0; i < arr.length(); i++) {
             org.json.JSONObject o = arr.optJSONObject(i);
-            if (o != null && (pcId.equals(o.optString("id")) || pcName.equalsIgnoreCase(o.optString("name")))) {
+            if (o != null && (pcId.equals(o.optString("id")) || pcId.equalsIgnoreCase(o.optString("pc_id")) || pcName.equalsIgnoreCase(o.optString("name")))) {
                 matched = o;
-                try { o.put("url", pcUrl); } catch (Exception ignored) {}
+                try {
+                    o.put("url", pcUrl);
+                    o.put("pc_id", pcId);
+                } catch (Exception ignored) {}
                 break;
             }
         }
@@ -1357,6 +1370,8 @@ public class MainActivity extends Activity {
             matched = new org.json.JSONObject();
             try {
                 matched.put("id", pcId);
+                matched.put("pc_id", pcId);
+                matched.put("host_id", "");
                 matched.put("name", pcName);
                 matched.put("url", pcUrl);
                 matched.put("cookie", "");
@@ -1385,6 +1400,21 @@ public class MainActivity extends Activity {
                     .edit()
                     .putString(AlertService.KEY_COOKIE, cookie)
                     .apply();
+                final String pairedUrl = target;
+                new Thread(() -> {
+                    org.json.JSONObject h = FarmBotApi.fetchHealthIdentity(pairedUrl);
+                    if (h != null) {
+                        String hid = h.optString("host_id", "").trim();
+                        String pid = h.optString("pc_id", "").trim();
+                        if (!hid.isEmpty() || !pid.isEmpty()) {
+                            SharedPreferences.Editor ed = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit();
+                            if (!hid.isEmpty()) ed.putString(FarmBotApi.KEY_HOST_ID, hid);
+                            if (!pid.isEmpty()) ed.putString(FarmBotApi.KEY_PC_ID, pid);
+                            ed.apply();
+                            runOnUiThread(this::persistCurrentIntoActiveProfile);
+                        }
+                    }
+                }, "FarmBot6-PinHostId").start();
                 AlertPollJobService.schedule(this);
                 Intent svc = new Intent(this, AlertService.class);
                 try {

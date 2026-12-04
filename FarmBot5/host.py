@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 617
-APK_VERSION_NAME = '6.0.0-alpha18'
+APK_VERSION_CODE = 618
+APK_VERSION_NAME = '6.0.0-alpha19'
 _WOL_CACHE = None
 
 
@@ -478,6 +478,11 @@ class Controller:
         self.access = AccessSessions(self.root / 'farmbot5_devices.json', self.load, self.write)
         settings = load_json(self.settings_path, {})
         self.token = settings.get('token') or secrets.token_urlsafe(32)
+        self.host_id = str(settings.get('host_id', '') or '').strip() or secrets.token_hex(16)
+        raw_pc_name = str(settings.get('pc_name', '') or socket.gethostname() or 'FarmBot PC').strip()[:60] or 'FarmBot PC'
+        self.pc_name = raw_pc_name
+        import re as _re
+        self.pc_id = _re.sub(r'[^a-z0-9_-]+', '-', raw_pc_name.lower()).strip('-')[:48] or 'pc'
         self.remote = bool(settings.get('remote_desktop', False))
         self.webhook_url = str(settings.get('webhook_url', '') or '').strip()
         self.watchdog_enabled = bool(settings.get('watchdog_enabled', False))
@@ -572,6 +577,9 @@ class Controller:
 
     def refs_dir(self, s):
         return self.profile_path(s).parent / 'refs'
+
+    def status_path(self, s):
+        return self.root / 'logs' / (self.check(s).replace(':', '_') + '_status.json')
 
     def profile(self, s):
         return self.load(self.profile_path(s), self.default(self.cfg, self.limits, s))
@@ -943,7 +951,10 @@ class Controller:
                 'ldplayer_available': bool(self.ldconsole),
                 'sleep_guard_active': any(self.running(s) for s in self.serials),
                 'wol': detect_host_wol_info(),
-                'cf_sync': {'url': self.cf_sync_url, 'secret': self.cf_sync_secret} if self.cf_sync_url else None,
+                'pc_id': self.pc_id,
+                'host_id': self.host_id,
+                'pc_name': self.pc_name,
+                'cf_sync': {'url': self.cf_sync_url} if self.cf_sync_url else None,
             }
 
     def chart_data(self, scope=None):
@@ -1150,6 +1161,8 @@ class Controller:
             self.settings_path,
             {
                 'token': self.token,
+                'host_id': self.host_id,
+                'pc_name': self.pc_name,
                 'remote_desktop': self.remote,
                 'webhook_url': self.webhook_url,
                 'watchdog_enabled': self.watchdog_enabled,
@@ -1168,7 +1181,10 @@ class Controller:
             sys.path.insert(0, str(HERE))
         import cloudflare_tunnel
         for attempt in range(3):
-            ok, err = cloudflare_tunnel.publish_sync_url(self.cf_sync_url, self.cf_sync_secret, new_url)
+            ok, err = cloudflare_tunnel.publish_sync_url(
+                self.cf_sync_url, self.cf_sync_secret, new_url,
+                pc_id=self.pc_id, pc_name=self.pc_name,
+            )
             if ok:
                 self._cf_sync_status = f'Synced {new_url}'
                 return
@@ -1250,7 +1266,7 @@ class Controller:
                     except OSError:
                         pass
                     closed_streams += 1
-        # 2. Kill every orphaned cloudflared.exe except our currently running tunnel PID
+        # 2. Kill ONLY FarmBot-owned orphaned cloudflared.exe instances (never unrelated user tunnels)
         active_cf_pid = None
         mgr = self._cf_tunnel
         if mgr is not None:
@@ -1259,24 +1275,26 @@ class Controller:
                 active_cf_pid = proc.pid
         try:
             import cloudflare_tunnel
-            killed_cf = cloudflare_tunnel.cleanup_orphan_cloudflared(keep_pid=active_cf_pid)
+            killed_cf = cloudflare_tunnel.cleanup_orphan_cloudflared(keep_pid=active_cf_pid, port=self._port)
         except Exception:
             pass
-        # 3. Kill orphaned ffmpeg.exe processes if no active stream sessions remain
+        # 3. Kill ONLY FarmBot-owned orphaned ffmpeg.exe pipe encoders if no active stream sessions remain
         if os.name == 'nt':
             with self.lock:
                 has_active_streams = bool(self.stream_sessions)
             if not has_active_streams:
                 try:
-                    out = subprocess.check_output(
-                        ['tasklist', '/FI', 'IMAGENAME eq ffmpeg.exe', '/FO', 'CSV', '/NH'],
-                        text=True, errors='replace', timeout=5, creationflags=CREATE_NO_WINDOW,
-                    )
-                    for line in out.splitlines():
-                        parts = [p.strip().strip('"') for p in line.split(',')]
-                        if len(parts) >= 2 and parts[0].lower() == 'ffmpeg.exe' and parts[1].isdigit():
+                    import cloudflare_tunnel
+                    ff_procs = cloudflare_tunnel._list_windows_processes('ffmpeg.exe') or []
+                    bundled_ff = str((HERE / 'bin' / 'ffmpeg.exe').resolve()).replace('/', '\\').lower()
+                    for pid, exe, cmdline in ff_procs:
+                        exe_low = (exe or '').replace('/', '\\').lower()
+                        cmd_low = (cmdline or '').replace('/', '\\').lower()
+                        is_our_bin = (exe_low == bundled_ff) or ('\\farmbot5\\bin\\ffmpeg.exe' in exe_low)
+                        is_stream_pipe = ('pipe:0' in cmd_low and 'pipe:1' in cmd_low)
+                        if is_our_bin and is_stream_pipe:
                             subprocess.run(
-                                ['taskkill', '/PID', parts[1], '/F'],
+                                ['taskkill', '/PID', str(pid), '/F'],
                                 capture_output=True, timeout=4, creationflags=CREATE_NO_WINDOW,
                             )
                             killed_ff += 1
@@ -1744,7 +1762,10 @@ class Controller:
             adb = self.cfg.get('adb') or 'adb'
             if not (Path(adb).is_file() or shutil.which(adb)):
                 continue
-            self._watchdog_tick(adb)
+            try:
+                self._watchdog_tick(adb)
+            except Exception:
+                pass
 
     def list_highlights(self, serial):
         s = self.check(serial)
@@ -1793,6 +1814,27 @@ class Controller:
             return cand2
         return None
 
+    def _git_tracking_ref(self, repo):
+        """Return (remote, branch, upstream_ref) for the checkout's actual tracking branch (never hardcoded main)."""
+        try:
+            up = subprocess.check_output(
+                ['git', '-C', str(repo), 'rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{u}'],
+                stderr=subprocess.DEVNULL, text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+            ).strip()
+            if '/' in up:
+                remote, branch = up.split('/', 1)
+                if remote and branch:
+                    return remote, branch, up
+        except Exception:
+            pass
+        branch = subprocess.check_output(
+            ['git', '-C', str(repo), 'rev-parse', '--abbrev-ref', 'HEAD'],
+            text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
+        ).strip()
+        if not branch or branch == 'HEAD':
+            raise ValueError('Git repository is in detached HEAD state; checkout a tracking branch first')
+        return 'origin', branch, f'origin/{branch}'
+
     def check_for_updates(self):
         repo = self._repo_dir()
         info = {
@@ -1802,6 +1844,7 @@ class Controller:
             'apk_version_code': APK_VERSION_CODE,
             'repo': str(repo) if repo else '',
             'git_available': False,
+            'branch': '',
             'behind': 0,
             'current_commit': '',
             'remote_commit': '',
@@ -1813,8 +1856,10 @@ class Controller:
             return info
         info['git_available'] = True
         try:
+            remote, branch, upstream_ref = self._git_tracking_ref(repo)
+            info['branch'] = upstream_ref
             fetch = subprocess.run(
-                ['git', '-C', str(repo), 'fetch', 'origin', 'main'],
+                ['git', '-C', str(repo), 'fetch', remote, branch],
                 capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW,
             )
             if fetch.returncode != 0:
@@ -1828,11 +1873,11 @@ class Controller:
                 text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
             ).strip()
             rem = subprocess.check_output(
-                ['git', '-C', str(repo), 'rev-parse', '--short', 'origin/main'],
+                ['git', '-C', str(repo), 'rev-parse', '--short', upstream_ref],
                 text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
             ).strip()
             behind_s = subprocess.check_output(
-                ['git', '-C', str(repo), 'rev-list', '--count', 'HEAD..origin/main'],
+                ['git', '-C', str(repo), 'rev-list', '--count', f'HEAD..{upstream_ref}'],
                 text=True, timeout=5, creationflags=CREATE_NO_WINDOW,
             ).strip()
             behind = int(behind_s) if behind_s.isdigit() else 0
@@ -1842,9 +1887,9 @@ class Controller:
                 behind=behind,
                 up_to_date=(behind == 0),
                 message=(
-                    f'Up to date ({cur} · v{APK_VERSION_NAME})'
+                    f'Up to date ({cur} · {branch} · v{APK_VERSION_NAME})'
                     if behind == 0
-                    else f'{behind} new update(s) available ({cur} -> {rem})'
+                    else f'{behind} new update(s) on {branch} ({cur} -> {rem})'
                 ),
             )
         except Exception as exc:
@@ -1860,23 +1905,41 @@ class Controller:
         with self.lock:
             if restart and any(self.running(s) for s in self.serials):
                 raise ValueError('Stop running workers before restarting host for an update (or uncheck restart).')
+        remote, branch, _ = self._git_tracking_ref(repo)
         pull = subprocess.run(
-            ['git', '-C', str(repo), 'pull', '--ff-only', 'origin', 'main'],
+            ['git', '-C', str(repo), 'pull', '--ff-only', remote, branch],
             capture_output=True, text=True, timeout=30, creationflags=CREATE_NO_WINDOW,
         )
         if pull.returncode != 0:
             raise ValueError('git pull failed: ' + (pull.stderr or pull.stdout or '').strip()[:240])
-        # Sync updated FarmBot5 files into HERE if running from installed AppData\Local\FarmBot5
+        # Sync ALL FarmBot5 runtime modules into HERE (and HERE/_internal when frozen) so no mixed versions occur
         src_fb = repo / 'FarmBot5'
         synced = []
+        sync_files = (
+            'host.py', 'desktop.py', 'fast_capture.py', 'fast_touch.py',
+            'stream_runtime.py', 'h264_streamer.py', 'audio_streamer.py',
+            'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
+            'pen_injector.py', 'mini_qr.py', 'webrtc_media.py', 'webrtc_source.py',
+            'FarmBot5.apk', 'FarmBot5.apk.json',
+            'web/index.html', 'web/app.js', 'web/style.css',
+        )
         if src_fb.is_dir() and src_fb.resolve() != HERE.resolve():
-            for rel in ('host.py', 'fast_capture.py', 'webrtc_media.py', 'webrtc_source.py', 'FarmBot5.apk', 'FarmBot5.apk.json', 'web/index.html', 'web/app.js', 'web/style.css'):
+            dest_roots = [HERE]
+            if (HERE / '_internal').is_dir():
+                dest_roots.append(HERE / '_internal')
+            for rel in sync_files:
                 sp = src_fb / rel
-                dp = HERE / rel
-                if sp.is_file():
+                if not sp.is_file():
+                    continue
+                for droot in dest_roots:
+                    dp = droot / rel
                     dp.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(sp, dp)
-                    synced.append(rel)
+                synced.append(rel)
+            for droot in dest_roots:
+                pyc = droot / '__pycache__'
+                if pyc.is_dir():
+                    shutil.rmtree(pyc, ignore_errors=True)
         restarting = False
         if restart and os.name == 'nt':
             with self.lock:
@@ -1987,12 +2050,49 @@ class Controller:
                 raise ValueError('That device is already assigned to another account')
             inst = next(i for i in self.cfg['instances'] if i['serial'] == account)
             inst['device_serial'] = device
+            # Keep window title synchronized with the newly mapped emulator so battle zoom targets the right window
+            mapped_title = ''
+            try:
+                for ld_inst in self.ldplayer_list().get('instances', []):
+                    if ld_inst.get('serial') == device and ld_inst.get('name'):
+                        mapped_title = str(ld_inst['name'])
+                        break
+            except Exception:
+                pass
+            if not mapped_title:
+                try:
+                    port = int(device.split('-')[-1])
+                    idx = max(0, (port - 5554) // 2)
+                    mapped_title = 'LDPlayer' if idx == 0 else f'LDPlayer-{idx}'
+                except ValueError:
+                    mapped_title = ''
+            if mapped_title:
+                inst['window'] = mapped_title
+                inst['device_window'] = mapped_title
             self.write(self.root / 'config.json', self.cfg)
         self.close_media_sessions()
         drv = self._touch_drivers.pop(account, None)
         if drv:
             drv.close()
+        # Close and drop cached persistent ADB shell so next key/input cannot go to the old emulator!
+        with self._adb_shell_locks[account]:
+            old_sh = self._adb_shells.pop(account, None)
+            if old_sh is not None:
+                try:
+                    if old_sh.stdin:
+                        old_sh.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    old_sh.terminate()
+                    old_sh.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        old_sh.kill()
+                    except Exception:
+                        pass
         self._ld_hwnds.pop(account, None)
+        self._ld_titles.pop(account, None)
         self._refresh_ld_titles()
         return {'ok': True}
 
@@ -3510,7 +3610,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, (HERE / 'web' / f).read_bytes(), mime)
                 return
             if path == '/api/health':
-                self.send(200, {'ok': True, 'service': 'farmbot', 'version': APK_VERSION_NAME})
+                self.send(200, {
+                    'ok': True,
+                    'service': 'farmbot',
+                    'version': APK_VERSION_NAME,
+                    'pc_id': c.pc_id,
+                    'host_id': c.host_id,
+                    'pc_name': c.pc_name,
+                })
                 return
             if path == '/ws/stream':
                 self._check_origin()
@@ -3596,6 +3703,9 @@ class Handler(BaseHTTPRequestHandler):
                     'role': self.access_role,
                     'id': self.device_id,
                     'perms': self.access_perms,
+                    'pc_id': c.pc_id,
+                    'host_id': c.host_id,
+                    'pc_name': c.pc_name,
                     'lan_url': lan_urls[0] if lan_urls else '',
                     'lan_urls': lan_urls,
                 })
@@ -3628,6 +3738,9 @@ class Handler(BaseHTTPRequestHandler):
                 status = c.status(q.get('scope', [c.scope_current])[0])
                 status['access_role'] = self.access_role
                 status['access_perms'] = self.access_perms
+                # Only expose Cloudflare directory write credential to full Admin sessions (never restricted guests!)
+                if self.has_perm('admin') and c.cf_sync_url and c.cf_sync_secret:
+                    status['cf_sync'] = {'url': c.cf_sync_url, 'secret': c.cf_sync_secret}
                 self.send(200, status)
                 return
             if path == '/api/chart':
