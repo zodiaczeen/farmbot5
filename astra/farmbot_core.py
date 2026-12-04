@@ -37,6 +37,7 @@ def default_profile(config, limits, serial):
                 humanize_input=True, background_on_break=True, daily_max_minutes=0,
                 troop_points=[point], hero_point=point[:], siege_point=point[:],
                 improved_heroes=True, hero_confidence=.89, hero_abilities=True,
+                hero_order=list(HEROES), hero_deploy_delay=0.65,
                 hero_refs=[], spells=[])
 
 def checked_int(value, low, high, label, nullable=False):
@@ -92,6 +93,24 @@ def validate_profile(p):
         p[qk] = qv
     if not .85 <= float(p['hero_confidence']) <= .98: raise ValueError('Hero confidence must be 0.85–0.98')
     p['hero_confidence']=float(p['hero_confidence'])
+    # User-configurable hero deployment order & inter-hero delay (0.05s fast burst -> 5.0s slow stagger)
+    raw_order = p.get('hero_order')
+    if not isinstance(raw_order, list) or not raw_order:
+        clean_order = list(HEROES)
+    else:
+        clean_order = []
+        for h in raw_order:
+            hs = str(h).strip()
+            if hs in HEROES and hs not in clean_order:
+                clean_order.append(hs)
+        for h in HEROES:
+            if h not in clean_order:
+                clean_order.append(h)
+    p['hero_order'] = clean_order
+    hdelay = float(p.get('hero_deploy_delay', 0.65))
+    if not 0.05 <= hdelay <= 5.0:
+        raise ValueError('Hero deploy delay must be 0.05–5.0 seconds')
+    p['hero_deploy_delay'] = round(hdelay, 2)
     if not 1<=len(p['troop_points'])<=12: raise ValueError('Choose 1–12 troop points')
     p['troop_points']=[point(x) for x in p['troop_points']]
     for key in ('hero_point','siege_point'): p[key]=point(p[key])

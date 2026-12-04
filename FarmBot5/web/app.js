@@ -1064,6 +1064,14 @@ function loadStrategy(force = false) {
   }
   if (!Array.isArray(strategy.spells)) strategy.spells = [];
   if (!Array.isArray(strategy.hero_refs)) strategy.hero_refs = [];
+  const defaultHeroes = Array.isArray(data?.heroes) && data.heroes.length
+    ? data.heroes
+    : ['Barbarian King', 'Archer Queen', 'Grand Warden', 'Royal Champion', 'Minion Prince', 'Dragon Duke'];
+  const curOrder = Array.isArray(strategy.hero_order) ? strategy.hero_order.filter((h) => defaultHeroes.includes(h)) : [];
+  defaultHeroes.forEach((h) => { if (!curOrder.includes(h)) curOrder.push(h); });
+  strategy.hero_order = curOrder;
+  const hd = Number(strategy.hero_deploy_delay);
+  strategy.hero_deploy_delay = Number.isFinite(hd) && hd >= 0.05 && hd <= 5.0 ? Number(hd.toFixed(2)) : 0.65;
   selectedSpellIdx = Math.min(selectedSpellIdx, Math.max(0, strategy.spells.length - 1));
   $('spells').value = JSON.stringify(strategy.spells, null, 2);
 
@@ -1116,6 +1124,33 @@ function renderPlanList() {
   items.push(`<div class="plan-item"><div class="plan-item-left"><span class="plan-text">Hero point ${fmtPt(strategy.hero_point)}</span></div></div>`);
   items.push(`<div class="plan-item"><div class="plan-item-left"><span class="plan-text">Siege point ${fmtPt(strategy.siege_point)}</span></div></div>`);
 
+  // User-controlled Hero Deployment Order & Speed (delay between heroes)
+  const hDelay = Number(strategy.hero_deploy_delay ?? 0.65);
+  const hOrder = Array.isArray(strategy.hero_order) ? strategy.hero_order : [];
+  const heroRowsHtml = hOrder.map((h, i) => `
+    <div class="plan-item" style="padding:5px 8px;">
+      <div class="plan-item-left"><span class="plan-text"><strong>${i + 1}.</strong> ${esc(h)}</span></div>
+      <div class="actions" style="gap:4px;">
+        <button type="button" class="secondary small-btn" data-hero-move="${i}:-1" ${i === 0 ? 'disabled' : ''}>&uarr;</button>
+        <button type="button" class="secondary small-btn" data-hero-move="${i}:1" ${i === hOrder.length - 1 ? 'disabled' : ''}>&darr;</button>
+      </div>
+    </div>`).join('');
+  items.push(`
+    <div class="panel stack" style="padding:10px;margin:6px 0;background:#140f22;">
+      <strong style="font-size:12px;letter-spacing:0.04em;">HERO DEPLOYMENT ORDER &amp; SPEED</strong>
+      <div class="stack" style="gap:4px;">${heroRowsHtml}</div>
+      <label style="font-size:12px;margin-top:6px;">
+        Delay between heroes: <strong id="heroDelayVal">${hDelay.toFixed(2)}s</strong>
+        <input id="heroDelayRange" type="range" min="0.05" max="5.0" step="0.05" value="${hDelay.toFixed(2)}" style="width:100%;margin-top:4px;">
+      </label>
+      <div class="actions" style="gap:6px;">
+        <button type="button" class="secondary small-btn" data-hero-delay="0.15">⚡ Fast (0.15s)</button>
+        <button type="button" class="secondary small-btn" data-hero-delay="0.65">⚖ Normal (0.65s)</button>
+        <button type="button" class="secondary small-btn" data-hero-delay="1.80">🐢 Slow (1.80s)</button>
+      </div>
+    </div>
+  `);
+
   strategy.hero_refs.forEach((ref, i) => {
     const thumb = `/api/ref-image?serial=${encodeURIComponent(strategySerial)}&file=${encodeURIComponent(ref.file)}`;
     items.push(`
@@ -1146,6 +1181,13 @@ function renderPlanList() {
   });
 
   list.innerHTML = items.join('');
+  const hRange = $('heroDelayRange');
+  if (hRange) {
+    hRange.addEventListener('input', () => {
+      strategy.hero_deploy_delay = Number(hRange.value);
+      if ($('heroDelayVal')) $('heroDelayVal').textContent = strategy.hero_deploy_delay.toFixed(2) + 's';
+    });
+  }
 }
 
 function drawStrategy() {
@@ -1506,6 +1548,8 @@ $('saveStrategy').addEventListener('click', async () => {
           troop_points: strategy.troop_points,
           hero_point: strategy.hero_point,
           siege_point: strategy.siege_point,
+          hero_order: strategy.hero_order,
+          hero_deploy_delay: Number(strategy.hero_deploy_delay ?? 0.65),
           spells,
         },
       },
@@ -3679,6 +3723,23 @@ document.addEventListener('click', async (e) => {
     strategy.troop_points.splice(Number(btn.dataset.rmTroop), 1);
     renderPlanList();
     drawStrategy();
+    return;
+  }
+  if (btn.dataset.heroMove && strategy && Array.isArray(strategy.hero_order)) {
+    const [idxStr, deltaStr] = btn.dataset.heroMove.split(':');
+    const idx = Number(idxStr);
+    const dst = idx + Number(deltaStr);
+    if (dst >= 0 && dst < strategy.hero_order.length) {
+      const tmp = strategy.hero_order[idx];
+      strategy.hero_order[idx] = strategy.hero_order[dst];
+      strategy.hero_order[dst] = tmp;
+      renderPlanList();
+    }
+    return;
+  }
+  if (btn.dataset.heroDelay && strategy) {
+    strategy.hero_deploy_delay = Number(btn.dataset.heroDelay);
+    renderPlanList();
     return;
   }
   if (btn.dataset.rmRef && strategy) {

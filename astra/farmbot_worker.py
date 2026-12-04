@@ -796,12 +796,18 @@ class ProfileBot(engine.Bot):
             self.tap_match(siege,'select siege',.15)
             self.device.tap(*self.xy(self.profile['siege_point']),'deploy siege',.4)
         image=self.snapshot('before_heroes')
+        hero_order = list(self.profile.get('hero_order') or [])
+        order_rank = {h: idx for idx, h in enumerate(hero_order)}
+        hero_delay = max(0.05, min(5.0, float(self.profile.get('hero_deploy_delay', 0.65))))
         if self.profile['improved_heroes']:
             heroes=list(find_heroes(image,self.refs))
-            if humanize and len(heroes)>1:
+            if order_rank:
+                heroes.sort(key=lambda h: order_rank.get(h[0], 999))
+            elif humanize and len(heroes)>1:
                 _rand.shuffle(heroes)
-            self.log.info('Pet-independent hero matches: %s',[(h[0],round(h[-1],3)) for h in heroes])
-            for hero,template,threshold,name,_,_,_ in heroes:
+            self.log.info('Pet-independent hero matches (order=%s, delay=%.2fs): %s',
+                          [h[0] for h in heroes], hero_delay, [(h[0],round(h[-1],3)) for h in heroes])
+            for idx_h, (hero,template,threshold,name,_,_,_) in enumerate(heroes):
                 image=self.snapshot()
                 if self.result(image): return
                 found=match_face(image,template,threshold)
@@ -809,7 +815,7 @@ class ProfileBot(engine.Bot):
                     self.log.warning('Hero not reverified: %s',hero); continue
                 x,y,_=found
                 self.device.tap(x,y,'select '+hero,.15)
-                self.device.tap(*self.xy(self.profile['hero_point']),'deploy '+hero,.65)
+                self.device.tap(*self.xy(self.profile['hero_point']),'deploy '+hero,hero_delay)
                 after=self.snapshot()
                 if self.result(after): return
                 if self.profile['hero_abilities'] and has_health_bar(after,x):
@@ -822,7 +828,17 @@ class ProfileBot(engine.Bot):
                 try: icon=self.vision.match(image,name,troop_box,.72)
                 except GuardFailure: continue
                 if icon and not any(abs(icon.x-other.x)<65 for _,other in heroes): heroes.append((name,icon))
-            if humanize and len(heroes)>1:
+            if order_rank:
+                legacy_alias = {
+                    'farm_hero_king': 'Barbarian King', 'king.png': 'Barbarian King',
+                    'farm_hero_queen': 'Archer Queen', 'queen.png': 'Archer Queen',
+                    'farm_hero_warden': 'Grand Warden', 'warden.png': 'Grand Warden',
+                    'farm_hero_champion': 'Royal Champion', 'champion.png': 'Royal Champion',
+                    'minion.png': 'Minion Prince',
+                    'farm_hero_fourth': 'Dragon Duke', 'duke.png': 'Dragon Duke',
+                }
+                heroes.sort(key=lambda item: order_rank.get(legacy_alias.get(item[0], item[0]), 999))
+            elif humanize and len(heroes)>1:
                 _rand.shuffle(heroes)
             for name,_ in heroes:
                 image=self.snapshot()
@@ -830,7 +846,7 @@ class ProfileBot(engine.Bot):
                 icon=self.vision.match(image,name,troop_box,.84 if not name.endswith('.png') else .72)
                 if not icon: continue
                 self.device.tap(icon.x,icon.y,'select '+name,.15)
-                self.device.tap(*self.xy(self.profile['hero_point']),'deploy '+name,.65)
+                self.device.tap(*self.xy(self.profile['hero_point']),'deploy '+name,hero_delay)
                 after=self.snapshot()
                 if self.result(after): return
                 if self.profile['hero_abilities'] and has_health_bar(after,icon.x): self.device.tap(icon.x,icon.y,'activate '+name,.25)
