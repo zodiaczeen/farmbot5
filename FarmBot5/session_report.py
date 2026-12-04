@@ -32,7 +32,15 @@ def analyze_verdicts(record):
     ifps = float(intended.get('fps') or 0)
     afps = float(actual.get('fps_avg') or actual.get('fps_last') or 0)
     frames = int(actual.get('frames') or 0)
-    has_video_samples = (afps > 0.0 or frames > 0 or float(actual.get('frame_interval_avg_ms') or 0) > 0.0)
+    has_client_timing = (
+        frames > 0
+        or float(actual.get('frame_interval_avg_ms') or 0) > 0.0
+        or float(actual.get('frame_interval_max_ms') or 0) > 0.0
+        or float(actual.get('jitter_avg_ms') or 0) > 0.0
+        or int(actual.get('freezes') or 0) > 0
+        or float(actual.get('render_interval_avg_ms') or 0) > 0.0
+    )
+    has_video_samples = (afps > 0.0 or has_client_timing)
 
     if not has_video_samples:
         issues.append('NO MEASUREMENTS: no displayed frames or timing samples were recorded')
@@ -48,12 +56,12 @@ def analyze_verdicts(record):
         issues.append(f'LOW FPS: intended {ifps:.0f} FPS, actual avg {afps:.1f} FPS')
 
     jitter = float(actual.get('jitter_avg_ms') or 0)
-    if jitter >= 6.0:
+    if has_client_timing and jitter >= 6.0:
         issues.append(f'HIGH JITTER: avg frame interval deviation {jitter:.1f} ms')
 
     max_int = float(actual.get('frame_interval_max_ms') or 0)
     freezes = int(actual.get('freezes') or 0)
-    if freezes > 0:
+    if has_client_timing and freezes > 0:
         issues.append(f'FREEZES DETECTED: {freezes} gaps >= 50ms (max gap {max_int:.0f} ms)')
 
     rtt_avg = float(actual.get('input_ack_avg_ms') or 0)
@@ -63,7 +71,7 @@ def analyze_verdicts(record):
     rtt_avg_lim = 160.0 if link == 'wan' else 60.0
     rtt_max_lim = 350.0 if link == 'wan' else 150.0
     if has_rtt and (rtt_avg >= rtt_avg_lim or rtt_max >= rtt_max_lim):
-        issues.append(f'INPUT LATENCY SPIKE: avg {rtt_avg:.1f} ms, max {rtt_max:.0f} ms')
+        issues.append(f'CONTROL RTT SPIKE: avg {rtt_avg:.1f} ms, max {rtt_max:.0f} ms')
 
     pkt_loss = int(actual.get('webrtc_packets_lost') or 0)
     if pkt_loss > 0:
@@ -74,11 +82,43 @@ def analyze_verdicts(record):
         issues.append(f'CONTROL RECONNECTS: {reconn} drop(s) during session')
 
     host_fps = float(host.get('enc_fps') or 0)
-    host_send_max = float(host.get('max_send_ms') or 0)
+    host_enc_in = float(host.get('enc_in_fps') or 0)
+    host_fresh_fps = float(host.get('fresh_cap_fps') or 0)
+    host_cap_mode = str(host.get('cap_mode') or '').lower()
+    host_gdi_pct = float(host.get('gdi_pct') or 0)
+    ws_send_max = float(
+        host.get('ws_send_ms_max') if host.get('ws_send_ms_max') is not None else (host.get('max_send_ms') or 0)
+    )
     if ifps >= 30 and host_fps > 0 and host_fps < ifps * 0.85:
-        issues.append(f'PC ENCODER SLOW: host enc_fps={host_fps:.1f} (backend={host.get("backend", "?")})')
-    if host_send_max >= 80.0:
-        issues.append(f'PC SOCKET BACKPRESSURE: max_send_ms={host_send_max:.1f} ms')
+        if host_cap_mode == 'gdi' or host_gdi_pct >= 20.0:
+            issues.append(
+                f'PC CAPTURE SLOW (GDI FALLBACK): host enc_fps={host_fps:.1f}, '
+                f'gdi={host_gdi_pct:.0f}%, cap_ms={host.get("cap_ms_avg", 0)}ms'
+            )
+        elif host_enc_in > 0 and host_enc_in < ifps * 0.80:
+            issues.append(
+                f'PC CAPTURE SLOW: enc_in_fps={host_enc_in:.1f} '
+                f'(fresh={host_fresh_fps:.1f}, cap={host_cap_mode or "?"})'
+            )
+        else:
+            issues.append(
+                f'PC ENCODER SLOW: host enc_fps={host_fps:.1f} '
+                f'(enc_in={host_enc_in if host_enc_in > 0 else "?"}, backend={host.get("backend", "?")})'
+            )
+    if ws_send_max >= 80.0:
+        issues.append(f'PHONE SOCKET BACKPRESSURE: ws_send_ms_max={ws_send_max:.1f} ms')
+
+    host_ovf = int(host.get('host_overflows') or 0)
+    if host_ovf > 0:
+        issues.append(f'HOST QUEUE OVERFLOWS: {host_ovf} keyframe reset(s)')
+
+    dec_to = int(actual.get('decoder_timeouts') or 0)
+    q_ovf = int(actual.get('queue_overflows') or 0)
+    if dec_to > 0 or q_ovf > 0:
+        issues.append(
+            f'PHONE DECODER RECOVERY: overflows={q_ovf}, timeouts={dec_to}, '
+            f'max_recovery={actual.get("recovery_max_ms", 0)}ms'
+        )
 
     anomalies = record.get('anomalies') or []
     if anomalies:
@@ -86,11 +126,17 @@ def analyze_verdicts(record):
 
     if not issues:
         w_lbl = f'{aw}x{ah}' if aw > 0 else 'res unavailable'
-        rtt_lbl = f'{rtt_avg:.1f}ms' if has_rtt else 'unavailable'
-        issues.append(
-            f'OK: matched intended {w_lbl} @ {afps:.1f} FPS '
-            f'(jitter {jitter:.1f}ms, 0 freezes, input {rtt_lbl})'
-        )
+        rtt_lbl = f'Control RTT {rtt_avg:.1f}ms' if has_rtt else 'Control RTT unavailable'
+        if has_client_timing:
+            issues.append(
+                f'OK: matched intended {w_lbl} @ {afps:.1f} FPS '
+                f'(jitter {jitter:.1f}ms, 0 freezes, {rtt_lbl})'
+            )
+        else:
+            issues.append(
+                f'OK (host-only): matched intended {w_lbl} @ {afps:.1f} FPS '
+                f'(phone timing unavailable, {rtt_lbl})'
+            )
     return issues
 
 
@@ -103,11 +149,28 @@ def format_report_text(record):
     anomalies = record.get('anomalies') or []
     ts_str = record.get('timestamp') or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-    has_rtt = (float(actual.get('input_ack_avg_ms') or 0) > 0.0 or float(actual.get('input_ack_max_ms') or 0) > 0.0)
-    ack_str = (
-        f'Ack avg {actual.get("input_ack_avg_ms", 0)}ms (max {actual.get("input_ack_max_ms", 0)}ms)'
-        if has_rtt else 'Ack unavailable'
+    has_client_timing = (
+        int(actual.get('frames') or 0) > 0
+        or float(actual.get('frame_interval_avg_ms') or 0) > 0.0
+        or float(actual.get('frame_interval_max_ms') or 0) > 0.0
+        or float(actual.get('jitter_avg_ms') or 0) > 0.0
+        or int(actual.get('freezes') or 0) > 0
+        or float(actual.get('render_interval_avg_ms') or 0) > 0.0
     )
+    has_rtt = (float(actual.get('input_ack_avg_ms') or 0) > 0.0 or float(actual.get('input_ack_max_ms') or 0) > 0.0)
+    rtt_str = (
+        f'Control RTT avg {actual.get("input_ack_avg_ms", 0)}ms (max {actual.get("input_ack_max_ms", 0)}ms)'
+        if has_rtt else 'Control RTT unavailable'
+    )
+    if has_client_timing:
+        timing_str = (
+            f'Avg {actual.get("frame_interval_avg_ms", 0)}ms | '
+            f'Max {actual.get("frame_interval_max_ms", 0)}ms | '
+            f'Jitter {actual.get("jitter_avg_ms", 0)}ms | '
+            f'Freezes(>=50ms): {actual.get("freezes", 0)}'
+        )
+    else:
+        timing_str = 'unavailable (host-only report)'
     lines = [
         f'=== FarmBot5 Session Report ({record.get("build", "v6")}) ===',
         f'Time: {ts_str} | Session: {record.get("session_id", "?")} | Duration: {record.get("duration_sec", 0)}s | Source: {record.get("source", "?")} ({record.get("device_name", "unknown")})',
@@ -117,9 +180,22 @@ def format_report_text(record):
         f'Resolution      : Intended {intended.get("width", "?")}x{intended.get("height", "?")} ({intended.get("quality", "?")}) -> Actual {actual.get("width") or "unavailable"}x{actual.get("height") or "unavailable"}',
         f'Frame Rate      : Intended {intended.get("fps", "?")} FPS -> Actual avg {actual.get("fps_avg", 0)} FPS (last {actual.get("fps_last", 0)} FPS)',
         f'Codec / Backend : Intended {intended.get("codec", actual.get("codec", "?"))} -> Actual {actual.get("codec") or host.get("codec", "?")} ({actual.get("backend") or host.get("backend", "?")})',
-        f'Frame Timing    : Avg {actual.get("frame_interval_avg_ms", 0)}ms | Max {actual.get("frame_interval_max_ms", 0)}ms | Jitter {actual.get("jitter_avg_ms", 0)}ms | Freezes(>=50ms): {actual.get("freezes", 0)}',
-        f'Input / Touch   : Mode {intended.get("touch_mode", "?")} | {ack_str} | Coalesced moves: {actual.get("coalesced_moves", 0)} (host: {host.get("input_coalesced", 0)})',
+        f'Frame Timing    : {timing_str}',
+        f'Input / Touch   : Mode {intended.get("touch_mode", "?")} | {rtt_str} | Coalesced moves: {actual.get("coalesced_moves", 0)} (host: {host.get("input_coalesced", 0)})',
     ]
+    if (
+        float(actual.get('render_interval_avg_ms') or 0) > 0.0
+        or int(actual.get('queue_overflows') or 0) > 0
+        or int(actual.get('decoder_timeouts') or 0) > 0
+        or float(actual.get('recovery_max_ms') or 0) > 0.0
+    ):
+        lines.append(
+            f'Render / Recov  : Render avg {actual.get("render_interval_avg_ms", 0)}ms '
+            f'(max {actual.get("render_interval_max_ms", 0)}ms) | '
+            f'QueueOvf {actual.get("queue_overflows", 0)} | '
+            f'DecTimeouts {actual.get("decoder_timeouts", 0)} | '
+            f'Recovery max {actual.get("recovery_max_ms", 0)}ms'
+        )
     if actual.get('transport') == 'webrtc' or actual.get('webrtc_packets_lost') or actual.get('webrtc_jitter_buf_ms'):
         lines.append(
             f'WebRTC Stats    : Packets Lost {actual.get("webrtc_packets_lost", 0)} | '
@@ -128,10 +204,16 @@ def format_report_text(record):
             f'Control Reconnects {actual.get("control_reconnects", 0)}'
         )
     if host:
+        ws_avg = host.get('ws_send_ms_avg', 0)
+        ws_max = host.get('ws_send_ms_max', host.get('max_send_ms', 0))
+        dxgi_err_s = f' | dxgi_err={host["dxgi_err"]}' if host.get('dxgi_err') else ''
         lines.append(
-            f'PC Host Metrics : enc_fps={host.get("enc_fps", 0)} | cap={host.get("cap_mode", "?")} | '
-            f'max_send_ms={host.get("max_send_ms", 0)} | '
-            f'retries={host.get("retries", 0)} | queue_max={host.get("input_max_depth", 0)}'
+            f'PC Host Metrics : fresh_cap={host.get("fresh_cap_fps", "?")} | repeat={host.get("repeat_fps", "?")} | '
+            f'enc_in={host.get("enc_in_fps", "?")} | enc_fps={host.get("enc_fps", 0)} | '
+            f'cap={host.get("cap_mode", "?")} (gdi {host.get("gdi_pct", 0)}%) | '
+            f'cap_ms={host.get("cap_ms_avg", 0)}/{host.get("cap_ms_max", 0)} | '
+            f'ws_send_ms={ws_avg}/{ws_max} | host_ovf={host.get("host_overflows", 0)} | '
+            f'retries={host.get("retries", 0)} | queue_max={host.get("input_max_depth", 0)}{dxgi_err_s}'
         )
     lines.append('')
     lines.append('--- Verdict (What Happened) ---')

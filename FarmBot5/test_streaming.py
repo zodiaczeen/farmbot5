@@ -690,7 +690,7 @@ class CaptureLifecycleTests(unittest.TestCase):
             })
             self.assertIn('NO MEASUREMENTS', r0['text'])
             self.assertNotIn('OK: matched intended', r0['text'])
-            self.assertIn('Ack unavailable', r0['text'])
+            self.assertIn('Control RTT unavailable', r0['text'])
             # 2. Monitor 2 slow encoder (4 FPS) must NOT contaminate Monitor 1 report!
             store.record_host_metrics('monitor:1', {'enc_fps': 4.0, 'backend': 'libx264'})
             r1 = store.save({
@@ -1005,6 +1005,92 @@ class CaptureLifecycleTests(unittest.TestCase):
             self.assertTrue(res['ok'])
             self.assertEqual(rm.state, 'lobby')
             self.assertEqual(rm.game_pid, 0)
+
+    def test_clean_external_game_env_strips_farmbot_and_pyinstaller(self):
+        import os
+        import gaming_room as gr
+        fake_env = {
+            'PATH': os.pathsep.join([
+                r'C:\Users\ayush\AppData\Local\FarmBot5\_internal',
+                r'C:\Users\ayush\AppData\Local\FarmBot5',
+                r'C:\Windows\System32',
+            ]),
+            '_MEIPASS': r'C:\Users\ayush\AppData\Local\FarmBot5\_internal',
+            'PYTHONHOME': r'C:\Users\ayush\AppData\Local\FarmBot5\_internal',
+            'PYTHONPATH': r'D:\github\cocbot-v6\FarmBot5',
+            'SYSTEMROOT': r'C:\Windows',
+        }
+        cleaned = gr._clean_external_game_env(fake_env)
+        self.assertNotIn('_MEIPASS', cleaned)
+        self.assertNotIn('PYTHONHOME', cleaned)
+        self.assertNotIn('PYTHONPATH', cleaned)
+        self.assertEqual(cleaned['SYSTEMROOT'], r'C:\Windows')
+        self.assertNotIn('farmbot5', cleaned['PATH'].lower())
+        self.assertNotIn('_internal', cleaned['PATH'].lower())
+        self.assertIn('System32', cleaned['PATH'])
+
+    def test_capture_slot_preserves_original_timestamp_and_counts_repeats(self):
+        import numpy as np
+        from stream_runtime import CaptureSlot
+        stop = threading.Event()
+        slot = CaptureSlot(lambda: None, stop, 1.0 / 60.0)
+        f1 = np.zeros((4, 4, 4), dtype=np.uint8)
+        f1.setflags(write=False)
+        t_orig = time.monotonic() - 0.1
+        released = []
+        slot._store_frame((f1, {'mode': 'dxgi', 'fresh': True, 'captured_at': t_orig, 'release': None}), cap_ms=1.5)
+        slot._store_frame((f1, {'mode': 'dxgi', 'fresh': False, 'captured_at': t_orig, 'release': None}), cap_ms=0.2)
+        f2 = np.ones((4, 4, 4), dtype=np.uint8)
+        slot._store_frame((f2, {'mode': 'gdi', 'fresh': True, 'captured_at': t_orig + 0.02, 'release': lambda: released.append(1)}), cap_ms=12.0)
+        self.assertAlmostEqual(slot.at, t_orig + 0.02, places=4)
+        stats = slot.drain_stats()
+        self.assertEqual(stats['fresh'], 2)
+        self.assertEqual(stats['repeat'], 1)
+        self.assertEqual(stats['dxgi'], 2)
+        self.assertEqual(stats['gdi'], 1)
+        self.assertGreaterEqual(stats['cap_ms_max'], 12.0)
+        # Closing CaptureSlot must invoke the pooled GDI buffer's release callback once!
+        slot.close()
+        self.assertEqual(len(released), 1)
+
+    def test_session_report_gdi_verdict_control_rtt_and_host_only_unavailable(self):
+        import session_report as sr
+        gdi_rec = {
+            'source': 'android',
+            'device_name': 'Pixel 7a',
+            'duration_sec': 60.0,
+            'intended': {'target': 'monitor:1', 'width': 1920, 'height': 1080, 'fps': 60, 'codec': 'hevc'},
+            'actual': {'width': 1920, 'height': 1080, 'fps_avg': 33.0, 'frames': 1980, 'frame_interval_avg_ms': 30.0, 'input_ack_avg_ms': 6.4, 'input_ack_max_ms': 34.0},
+            'host_metrics': {'enc_fps': 35.5, 'cap_mode': 'gdi', 'gdi_pct': 100.0, 'cap_ms_avg': 18.2, 'ws_send_ms_max': 2.1, 'backend': 'hevc_nvenc'},
+        }
+        txt = sr.format_report_text(gdi_rec)
+        self.assertIn('Control RTT avg 6.4ms', txt)
+        self.assertIn('PC CAPTURE SLOW (GDI FALLBACK)', txt)
+        self.assertNotIn('PC ENCODER SLOW', txt)
+
+        host_only = {
+            'source': 'pc-host',
+            'device_name': 'owner-key',
+            'duration_sec': 20.0,
+            'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60, 'codec': 'hevc'},
+            'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'fps_last': 60.0},
+            'host_metrics': {'enc_fps': 60.0, 'cap_mode': 'dxgi', 'gdi_pct': 0.0, 'ws_send_ms_max': 1.2, 'backend': 'hevc_nvenc'},
+        }
+        htxt = sr.format_report_text(host_only)
+        self.assertIn('unavailable (host-only report)', htxt)
+        self.assertNotIn('0 freezes', htxt)
+
+    def test_gaming_mode_gop_is_half_second(self):
+        import h264_streamer as hs
+        if not hs.find_ffmpeg():
+            self.skipTest('ffmpeg not installed')
+        enc = hs.H264Encoder(640, 360, fps=60, bitrate_kbps=2000, codec='hevc', is_lan=True, gaming=True)
+        try:
+            self.assertEqual(enc.gop, 30)
+            idx_g = enc.cmd.index('-g')
+            self.assertEqual(enc.cmd[idx_g + 1], '30')
+        finally:
+            enc.close()
 
 
 if __name__ == '__main__':

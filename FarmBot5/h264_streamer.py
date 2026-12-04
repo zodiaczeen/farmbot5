@@ -242,9 +242,9 @@ class H264Encoder:
         self.maxrate = int(self.bitrate * (1.20 if self.gaming else 1.25)) if self.is_lan else self.bitrate
         lan_vbv = 0.18 if self.gaming else 0.22
         self.bufsize = max(500, int(self.bitrate * (lan_vbv if self.is_lan else 0.28)))
-        # Gaming Mode uses a 1.0s GOP (60f) so any UDP burst loss recovers in <0.5s instead of 3.8s!
+        # Gaming Mode uses a 0.5s GOP (30f @ 60fps) so any queue overflow or loss recovers in <=0.5s!
         if self.gaming:
-            self.gop = max(30, min(60, self.fps))
+            self.gop = max(20, min(30, int(round(self.fps * 0.5))))
         else:
             self.gop = max(self.fps, min(180 if self.is_lan else 120, self.fps * (3 if self.is_lan else 2)))
         self.closed = False

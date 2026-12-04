@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 634
-APK_VERSION_NAME = '6.0.0-alpha35'
+APK_VERSION_CODE = 635
+APK_VERSION_NAME = '6.0.0-alpha36'
 _WOL_CACHE = None
 
 
@@ -2416,6 +2416,58 @@ class Controller:
             return bgr
         raise ValueError('Unknown stream target: ' + str(target))
 
+    def fast_stream_bgra_meta(self, target, reuse=None):
+        """Capture BGRA frame with metadata: {'mode', 'fresh', 'captured_at', 'release'}."""
+        fc = _fc()
+        if target.startswith('monitor:'):
+            if not self.remote:
+                raise ValueError('Desktop preview disabled on PC')
+            mon_idx = int(target.split(':', 1)[1])
+            if hasattr(fc, 'capture_monitor_dxgi_meta'):
+                dxgi, is_fresh, cap_ts = fc.capture_monitor_dxgi_meta(mon_idx)
+                if dxgi is not None:
+                    self.last_bounds = (dxgi.shape[1], dxgi.shape[0])
+                    return dxgi, {
+                        'mode': 'dxgi',
+                        'fresh': bool(is_fresh),
+                        'captured_at': float(cap_ts),
+                        'release': None,
+                    }
+            else:
+                dxgi = fc.capture_monitor_dxgi_bgra(mon_idx)
+                if dxgi is not None:
+                    self.last_bounds = (dxgi.shape[1], dxgi.shape[0])
+                    return dxgi, {
+                        'mode': 'dxgi',
+                        'fresh': True,
+                        'captured_at': time.monotonic(),
+                        'release': None,
+                    }
+            if hasattr(fc, 'capture_monitor_gdi_owned'):
+                bgra, mon, rel_fn = fc.capture_monitor_gdi_owned(mon_idx)
+                self.last_bounds = (mon['width'], mon['height'])
+                return bgra, {
+                    'mode': 'gdi',
+                    'fresh': True,
+                    'captured_at': time.monotonic(),
+                    'release': rel_fn,
+                }
+            bgra, mon = fc.capture_monitor_bgra_into(mon_idx, reuse=reuse)
+            self.last_bounds = (mon['width'], mon['height'])
+            return bgra, {
+                'mode': 'gdi',
+                'fresh': True,
+                'captured_at': time.monotonic(),
+                'release': None,
+            }
+        frame = self.fast_stream_bgra(target, reuse=reuse)
+        return frame, {
+            'mode': 'hwnd',
+            'fresh': True,
+            'captured_at': time.monotonic(),
+            'release': None,
+        }
+
     def fast_stream_bgra(self, target, reuse=None):
         """60 FPS DXGI Desktop Duplication GPU capture (~1-2ms) with automatic GDI/PrintWindow fallback."""
         fc = _fc()
@@ -3583,7 +3635,8 @@ else {
                 wins = []
                 WNDENUM = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
                 skip_titles = {'Program Manager', 'Windows Input Experience', 'Settings', ''}
-                fg = u32.GetForegroundWindow()
+                fg_raw = u32.GetForegroundWindow()
+                fg_int = int(fg_raw) if fg_raw else 0
 
                 def _cb(hwnd, _lp):
                     if not u32.IsWindowVisible(hwnd):
@@ -3596,7 +3649,7 @@ else {
                     t = buf.value.strip()
                     if not t or t in skip_titles:
                         return True
-                    wins.append({'hwnd': int(hwnd), 'title': t[:90], 'active': int(hwnd) == int(fg)})
+                    wins.append({'hwnd': int(hwnd), 'title': t[:90], 'active': bool(fg_int and int(hwnd) == fg_int)})
                     return len(wins) < 25
 
                 u32.EnumWindows(WNDENUM(_cb), 0)
@@ -5081,6 +5134,13 @@ class Handler(BaseHTTPRequestHandler):
                             ack.set()
                         elif mtype == 'p2p_active':
                             state['p2p_video_paused'] = bool(msg.get('active', False))
+                        elif mtype == 'req_kf':
+                            cb_kf = state.get('on_req_kf')
+                            if callable(cb_kf):
+                                try:
+                                    cb_kf()
+                                except Exception:
+                                    pass
                         elif mtype == 'gamepad':
                             # ZERO-DELAY DIRECT XINPUT FAST-PATH (<0.2ms — bypasses in_queue completely!)
                             if self.has_perm('gaming_buddy') or self.has_perm('pc_control') or self.has_perm('admin'):

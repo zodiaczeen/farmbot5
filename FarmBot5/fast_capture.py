@@ -9,6 +9,7 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import re
+import sys
 import threading
 import time
 import cv2
@@ -65,17 +66,25 @@ def capture_error(operation):
 
 
 def reset_capture():
-    """Discard stale DXGI handles and cleanly recreate dxcam's Singleton DXFactory after a Primary switch."""
-    with _DXGI_LOCK:
-        for cam in _DXGI_CAMS.values():
+    """Discard stale DXGI & GDI handles and cleanly recreate dxcam's Singleton DXFactory after a Primary switch."""
+    with _DXGI_FACTORY_LOCK:
+        for midx in list(_DXGI_CAMS.keys()):
+            with _mon_lock(midx):
+                _release_monitor_dxgi_unlocked(midx)
+        _DXGI_CAMS.clear()
+        _DXGI_CAM_KEYS.clear()
+        _DXGI_LAST.clear()
+        _DXGI_LAST_TS.clear()
+        _DXGI_RETRY_AT.clear()
+        _DXGI_LAST_ERROR.clear()
+        _refresh_dxcam_factory_unlocked()
+    with _GDI_POOLS_LOCK:
+        for pool in _GDI_POOLS.values():
             try:
-                cam.release()
+                pool.close()
             except Exception:
                 pass
-        _DXGI_CAMS.clear()
-        _DXGI_LAST.clear()
-        _DXGI_RETRY_AT.clear()
-        _refresh_dxcam_factory_unlocked()
+        _GDI_POOLS.clear()
 
 
 def set_stream_display_awake(delta):
@@ -95,11 +104,43 @@ def set_stream_display_awake(delta):
                 k32.SetThreadExecutionState(0x80000000)
         except Exception:
             pass
-_DXGI_LOCK = threading.Lock()
+
+
+_DXGI_FACTORY_LOCK = threading.Lock()
+_MON_LOCKS_GUARD = threading.Lock()
+_MON_LOCKS = {}
 _DXGI_CAMS = {}
+_DXGI_CAM_KEYS = {}
 _DXGI_LAST = {}
+_DXGI_LAST_TS = {}
 _DXGI_RETRY_AT = {}
 _DXGI_LAST_MODE = {}
+_DXGI_LAST_ERROR = {}
+_GDI_POOLS_LOCK = threading.Lock()
+_GDI_POOLS = {}
+
+
+def _mon_lock(mon_idx):
+    idx = int(mon_idx)
+    with _MON_LOCKS_GUARD:
+        lk = _MON_LOCKS.get(idx)
+        if lk is None:
+            lk = threading.Lock()
+            _MON_LOCKS[idx] = lk
+        return lk
+
+
+def _format_dxgi_exc(exc):
+    """Extract HRESULT / WinError if present so the original Windows failure code is never lost."""
+    hr = getattr(exc, 'hresult', None)
+    if hr is None:
+        hr = getattr(exc, 'winerror', None)
+    if hr is None and getattr(exc, 'args', None):
+        a0 = exc.args[0]
+        if isinstance(a0, int) and abs(a0) > 255:
+            hr = a0
+    hr_str = f'0x{hr & 0xFFFFFFFF:08X} ' if isinstance(hr, int) else ''
+    return f'{type(exc).__name__}({hr_str}{exc})'
 
 
 def get_capture_mode(mon_idx):
@@ -107,8 +148,35 @@ def get_capture_mode(mon_idx):
     return _DXGI_LAST_MODE.get(int(mon_idx), 'unknown')
 
 
+def get_last_dxgi_error(mon_idx):
+    """Return the last recorded DXGI initialization/grab error for monitor index (empty if healthy)."""
+    return _DXGI_LAST_ERROR.get(int(mon_idx), '')
+
+
 class POINT(ctypes.Structure):
     _fields_ = [('x', wt.LONG), ('y', wt.LONG)]
+
+
+def _release_monitor_dxgi_unlocked(mon_idx):
+    """Release ONLY mon_idx's DXGI camera without disturbing other monitors."""
+    idx = int(mon_idx)
+    old = _DXGI_CAMS.pop(idx, None)
+    cam_key = _DXGI_CAM_KEYS.pop(idx, None)
+    _DXGI_LAST.pop(idx, None)
+    _DXGI_LAST_TS.pop(idx, None)
+    if old is not None:
+        try:
+            old.release()
+        except Exception:
+            pass
+    if cam_key is not None:
+        try:
+            import dxcam
+            factory = getattr(dxcam, '__factory', None)
+            if factory is not None and hasattr(factory, '_camera_instances'):
+                factory._camera_instances.pop(cam_key, None)
+        except Exception:
+            pass
 
 
 def _refresh_dxcam_factory_unlocked():
@@ -133,24 +201,25 @@ def _refresh_dxcam_factory_unlocked():
         if hasattr(dxcam, 'DXFactory'):
             dxcam.__factory = dxcam.DXFactory()
             return dxcam.__factory
-    except Exception:
-        pass
+    except Exception as exc:
+        sys.stderr.write(f'[fast_capture] DXFactory refresh error: {_format_dxgi_exc(exc)}\n')
     return None
 
 
 def _get_dxcam(mon_idx):
-    """Lazily initialize DXGI Desktop Duplication across ALL GPUs (Optimus Intel UHD + RTX 3050).
+    """Lazily initialize DXGI Desktop Duplication independently per monitor across all GPUs.
 
-    Uses a 2.0s retry cooldown (never a permanent ban) and refreshes dxcam.__factory when Windows
-    invalidates DXGI outputs after a Primary Display switch or fullscreen DirectX mode change!
+    Logs exact original HRESULT/adapter/output errors before cleanup and never tears down
+    healthy cameras on other monitors while retrying this monitor.
     """
     if os.name != 'nt':
         return None
     mon_idx = int(mon_idx)
     now = time.monotonic()
-    with _DXGI_LOCK:
-        if mon_idx in _DXGI_CAMS:
-            return _DXGI_CAMS[mon_idx]
+    with _mon_lock(mon_idx):
+        cam = _DXGI_CAMS.get(mon_idx)
+        if cam is not None:
+            return cam
         if now < _DXGI_RETRY_AT.get(mon_idx, 0.0):
             return None
         try:
@@ -162,84 +231,131 @@ def _get_dxcam(mon_idx):
             wanted_dev = (mon.get('device') or '').lower()
             wanted_rect = (mon['x'], mon['y'], mon['x'] + mon['width'], mon['y'] + mon['height'])
 
-            def _try_attach():
-                probes = []
-                factory = getattr(dxcam, '__factory', None)
-                if factory is not None and hasattr(factory, 'outputs'):
-                    for di, outs in enumerate(factory.outputs):
-                        for oi, out in enumerate(outs):
-                            try:
-                                desc = out.desc
-                                dname = str(desc.DeviceName).lower()
-                                r = desc.DesktopCoordinates
-                                rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
-                                if (wanted_dev and dname == wanted_dev) or rect == wanted_rect:
-                                    probes.append((di, oi))
-                            except Exception:
-                                continue
-                for dev_idx, out_idx in probes:
-                    try:
-                        cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
-                        if cam is not None:
-                            return cam
-                    except Exception:
-                        continue
+            with _DXGI_FACTORY_LOCK:
+                def _try_attach():
+                    probes = []
+                    factory = getattr(dxcam, '__factory', None)
+                    if factory is not None and hasattr(factory, 'outputs'):
+                        for di, outs in enumerate(factory.outputs):
+                            for oi, out in enumerate(outs):
+                                try:
+                                    desc = out.desc
+                                    dname = str(desc.DeviceName).lower()
+                                    r = desc.DesktopCoordinates
+                                    rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                                    if (wanted_dev and dname == wanted_dev) or rect == wanted_rect:
+                                        probes.append((di, oi, dname))
+                                except Exception:
+                                    continue
+                    last_err = ''
+                    for dev_idx, out_idx, dname in probes:
+                        try:
+                            c_obj = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
+                            if c_obj is not None:
+                                return c_obj, (dev_idx, out_idx), ''
+                        except Exception as exc:
+                            last_err = f'dev={dev_idx} out={out_idx} ({dname}): {_format_dxgi_exc(exc)}'
+                            sys.stderr.write(f'[fast_capture] DXGI create failed mon={mon_idx} {last_err}\n')
+                            # Clean ONLY this failed (dev_idx, out_idx) slot so partial cameras don't poison retries
+                            if factory is not None and hasattr(factory, '_camera_instances'):
+                                factory._camera_instances.pop((dev_idx, out_idx), None)
+                    return None, None, last_err or (f'no DXGI output matched {wanted_dev} {wanted_rect}')
+
+                cam, cam_key, err_msg = _try_attach()
+                if cam is None:
+                    # Only rebuild the singleton DXFactory if no other monitor has a live camera,
+                    # OR if no matching output existed at all (display topology changed).
+                    other_live = [k for k in _DXGI_CAMS.keys() if k != mon_idx]
+                    if not other_live or 'no DXGI output matched' in err_msg:
+                        for k in list(_DXGI_CAMS.keys()):
+                            if k != mon_idx:
+                                _release_monitor_dxgi_unlocked(k)
+                        _refresh_dxcam_factory_unlocked()
+                        cam, cam_key, err_msg = _try_attach()
+                if cam is not None:
+                    _DXGI_CAMS[mon_idx] = cam
+                    _DXGI_CAM_KEYS[mon_idx] = cam_key
+                    _DXGI_RETRY_AT.pop(mon_idx, None)
+                    _DXGI_LAST_ERROR.pop(mon_idx, None)
+                    return cam
+                _DXGI_LAST_ERROR[mon_idx] = err_msg
+                _DXGI_RETRY_AT[mon_idx] = time.monotonic() + 1.5
                 return None
-
-            cam = _try_attach()
-            if cam is None:
-                # Refresh stale DXFactory (e.g. right after ChangeDisplaySettingsExW) and retry once!
-                _refresh_dxcam_factory_unlocked()
-                cam = _try_attach()
-            if cam is not None:
-                _DXGI_CAMS[mon_idx] = cam
-                _DXGI_RETRY_AT.pop(mon_idx, None)
-                return cam
-            _DXGI_RETRY_AT[mon_idx] = time.monotonic() + 2.0
-            return None
-        except Exception:
-            _DXGI_RETRY_AT[mon_idx] = time.monotonic() + 2.0
+        except Exception as exc:
+            err_msg = _format_dxgi_exc(exc)
+            _DXGI_LAST_ERROR[mon_idx] = err_msg
+            sys.stderr.write(f'[fast_capture] DXGI init error mon={mon_idx}: {err_msg}\n')
+            _DXGI_RETRY_AT[mon_idx] = time.monotonic() + 1.5
             return None
 
 
-def capture_monitor_dxgi_bgra(mon_idx=0):
-    """Grab Monitor 0/1 straight from GPU VRAM via DXGI (~1-2ms = true 60 FPS!).
+def capture_monitor_dxgi_meta(mon_idx=0):
+    """Grab Monitor 0/1 straight from GPU VRAM via DXGI (~1-2ms).
 
-    Returns cached last GPU frame when screen had zero pixel changes since last 16ms tick.
-    Returns None if DXGI is unavailable (caller falls back to GDI BitBlt).
+    Returns (frame, is_fresh, captured_at):
+    - is_fresh=True when DXGI delivered a brand-new desktop frame (captured_at = now).
+    - is_fresh=False when DXGI returned None (static desktop) and we return the cached frame
+      with its ORIGINAL captured_at timestamp preserved!
+    - (None, False, 0.0) when DXGI is unavailable (caller falls back to pooled GDI).
     """
     ensure_1ms_timer()
-    cam = _get_dxcam(int(mon_idx))
+    idx = int(mon_idx)
+    cam = _get_dxcam(idx)
     if cam is None:
-        return None
+        return None, False, 0.0
     try:
-        with _DXGI_LOCK:
-            frame = cam.grab()
+        with _mon_lock(idx):
+            cur_cam = _DXGI_CAMS.get(idx)
+            if cur_cam is None:
+                return None, False, 0.0
+            frame = cur_cam.grab()
         if frame is not None:
-            # Mark fresh DXGI buffer immutable so CaptureSlot can pass it zero-copy safely.
             try:
                 frame.setflags(write=False)
             except Exception:
                 pass
-            _DXGI_LAST[int(mon_idx)] = frame
-            _DXGI_LAST_MODE[int(mon_idx)] = 'dxgi'
-            return frame
-        cached = _DXGI_LAST.get(int(mon_idx))
+            now_ts = time.monotonic()
+            _DXGI_LAST[idx] = frame
+            _DXGI_LAST_TS[idx] = now_ts
+            _DXGI_LAST_MODE[idx] = 'dxgi'
+            return frame, True, now_ts
+        cached = _DXGI_LAST.get(idx)
         if cached is not None:
-            _DXGI_LAST_MODE[int(mon_idx)] = 'dxgi'
-        return cached
-    except Exception:
-        with _DXGI_LOCK:
-            old = _DXGI_CAMS.pop(int(mon_idx), None)
-            if old is not None:
-                try:
-                    old.release()
-                except Exception:
-                    pass
-            _DXGI_LAST.pop(int(mon_idx), None)
+            _DXGI_LAST_MODE[idx] = 'dxgi'
+            return cached, False, _DXGI_LAST_TS.get(idx, time.monotonic())
+        return None, False, 0.0
+    except Exception as exc:
+        err_msg = f'grab: {_format_dxgi_exc(exc)}'
+        _DXGI_LAST_ERROR[idx] = err_msg
+        sys.stderr.write(f'[fast_capture] DXGI grab failed mon={idx}: {err_msg}\n')
+        with _mon_lock(idx):
+            _release_monitor_dxgi_unlocked(idx)
             # Short 0.5s cooldown so DXGI auto-heals immediately after DX12 fullscreen flip/access-lost!
-            _DXGI_RETRY_AT[int(mon_idx)] = time.monotonic() + 0.5
-        return None
+            _DXGI_RETRY_AT[idx] = time.monotonic() + 0.5
+        return None, False, 0.0
+
+
+def capture_monitor_dxgi_bgra(mon_idx=0):
+    """Backwards-compatible DXGI grab returning BGRA ndarray or None."""
+    frame, _, _ = capture_monitor_dxgi_meta(mon_idx)
+    return frame
+
+
+def wait_for_dxgi_ready(mon_idx, timeout=2.0):
+    """Wait with a bounded deadline for a real DXGI capture on mon_idx after a Primary Display switch."""
+    if os.name != 'nt':
+        return False
+    idx = int(mon_idx)
+    deadline = time.monotonic() + max(0.2, float(timeout))
+    # Allow Windows ~150ms to finish settling the DWM swapchain after ChangeDisplaySettingsExW
+    time.sleep(0.15)
+    while time.monotonic() < deadline:
+        _DXGI_RETRY_AT.pop(idx, None)
+        frame, _, _ = capture_monitor_dxgi_meta(idx)
+        if frame is not None:
+            return True
+        time.sleep(0.08)
+    return False
 
 
 def get_hwnd_screen_rect_if_visible(hwnd):
@@ -581,8 +697,160 @@ def _encode_bgr(bgr, quality='1080', jpeg_q=76):
     return buf.tobytes()
 
 
-def capture_monitor_bgra_into(monitor_index=0, reuse=None):
-    """Zero-allocation BGRA capture of Monitor 0/1 reusing pre-allocated numpy buffer (~4-6ms)."""
+class _GdiMonitorPool:
+    """Retains GDI DC/HBITMAP per monitor + 3-buffer BGRA ring with explicit release ownership."""
+
+    def __init__(self, ring_size=3):
+        self._lock = threading.Lock()
+        self._ring_size = max(2, int(ring_size))
+        self._w = 0
+        self._h = 0
+        self._hdc_screen = None
+        self._hdc_mem = None
+        self._hbmp = None
+        self._old_obj = None
+        self._ring = []
+        self._in_use = []
+        self._bmi = None
+
+    def _destroy_gdi_unlocked(self):
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        if self._hdc_mem and self._old_obj:
+            try:
+                gdi32.SelectObject(self._hdc_mem, self._old_obj)
+            except Exception:
+                pass
+        if self._hbmp:
+            try:
+                gdi32.DeleteObject(self._hbmp)
+            except Exception:
+                pass
+        if self._hdc_mem:
+            try:
+                gdi32.DeleteDC(self._hdc_mem)
+            except Exception:
+                pass
+        if self._hdc_screen:
+            try:
+                user32.ReleaseDC(None, self._hdc_screen)
+            except Exception:
+                pass
+        self._hdc_screen = None
+        self._hdc_mem = None
+        self._hbmp = None
+        self._old_obj = None
+
+    def _ensure_gdi_unlocked(self, w, h):
+        if self._hdc_screen and self._hdc_mem and self._hbmp and self._w == w and self._h == h:
+            return
+        self._destroy_gdi_unlocked()
+        user32 = ctypes.windll.user32
+        gdi32 = ctypes.windll.gdi32
+        hdc_screen = user32.GetDC(None)
+        if not hdc_screen:
+            raise capture_error('GetDC')
+        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
+        if not hdc_mem:
+            err = capture_error('CreateCompatibleDC')
+            user32.ReleaseDC(None, hdc_screen)
+            raise err
+        hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
+        if not hbmp:
+            err = capture_error('CreateCompatibleBitmap')
+            gdi32.DeleteDC(hdc_mem)
+            user32.ReleaseDC(None, hdc_screen)
+            raise err
+        old_obj = gdi32.SelectObject(hdc_mem, hbmp)
+        bmi = BITMAPINFO()
+        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.bmiHeader.biWidth = w
+        bmi.bmiHeader.biHeight = -h
+        bmi.bmiHeader.biPlanes = 1
+        bmi.bmiHeader.biBitCount = 32
+        bmi.bmiHeader.biCompression = BI_RGB
+        self._w, self._h = w, h
+        self._hdc_screen = hdc_screen
+        self._hdc_mem = hdc_mem
+        self._hbmp = hbmp
+        self._old_obj = old_obj
+        self._bmi = bmi
+        self._ring = [np.empty((h, w, 4), dtype=np.uint8) for _ in range(self._ring_size)]
+        self._in_use = [False] * self._ring_size
+
+    def capture_owned(self, x, y, w, h, external_buf=None):
+        """Capture into an owned pooled BGRA buffer (or external_buf) and return (buf, release_fn)."""
+        gdi32 = ctypes.windll.gdi32
+        with self._lock:
+            self._ensure_gdi_unlocked(w, h)
+            try:
+                ok = gdi32.BitBlt(self._hdc_mem, 0, 0, w, h, self._hdc_screen, x, y, SRCCOPY | CAPTUREBLT)
+                if not ok:
+                    ok = gdi32.BitBlt(self._hdc_mem, 0, 0, w, h, self._hdc_screen, x, y, SRCCOPY)
+                if not ok:
+                    self._destroy_gdi_unlocked()
+                    raise capture_error('BitBlt')
+                slot_idx = -1
+                if external_buf is not None and external_buf.shape == (h, w, 4):
+                    buf = external_buf
+                else:
+                    for i, busy in enumerate(self._in_use):
+                        if not busy:
+                            self._in_use[i] = True
+                            slot_idx = i
+                            buf = self._ring[i]
+                            break
+                    else:
+                        buf = np.empty((h, w, 4), dtype=np.uint8)
+                gdi32.SelectObject(self._hdc_mem, self._old_obj)
+                rows = gdi32.GetDIBits(
+                    self._hdc_mem, self._hbmp, 0, h,
+                    buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(self._bmi), DIB_RGB_COLORS,
+                )
+                gdi32.SelectObject(self._hdc_mem, self._hbmp)
+                if rows == 0:
+                    if slot_idx >= 0:
+                        self._in_use[slot_idx] = False
+                    self._destroy_gdi_unlocked()
+                    raise capture_error('GetDIBits')
+            except Exception:
+                raise
+
+        if slot_idx < 0:
+            return buf, None
+
+        released = [False]
+
+        def _release():
+            with self._lock:
+                if not released[0]:
+                    released[0] = True
+                    if slot_idx < len(self._in_use):
+                        self._in_use[slot_idx] = False
+
+        return buf, _release
+
+    def close(self):
+        with self._lock:
+            self._destroy_gdi_unlocked()
+            self._ring = []
+            self._in_use = []
+            self._w = 0
+            self._h = 0
+
+
+def _get_gdi_pool(mon_idx):
+    idx = int(mon_idx)
+    with _GDI_POOLS_LOCK:
+        pool = _GDI_POOLS.get(idx)
+        if pool is None:
+            pool = _GdiMonitorPool(ring_size=3)
+            _GDI_POOLS[idx] = pool
+        return pool
+
+
+def capture_monitor_gdi_owned(monitor_index=0):
+    """Pooled GDI fallback returning (bgra, mon_dict, release_fn) with zero per-frame DC/bitmap allocation."""
     if os.name != 'nt':
         raise ValueError('Windows capture unavailable')
     ensure_dpi_v2()
@@ -598,48 +866,32 @@ def capture_monitor_bgra_into(monitor_index=0, reuse=None):
     x, y, w, h = m['x'], m['y'], m['width'], m['height']
     if w <= 0 or h <= 0:
         raise ValueError('Invalid monitor geometry')
+    pool = _get_gdi_pool(idx)
+    buf, rel_fn = pool.capture_owned(x, y, w, h)
+    return buf, m, rel_fn
 
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
-    hdc_screen = user32.GetDC(None)
-    if not hdc_screen:
-        raise capture_error('GetDC')
-    hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-    if not hdc_mem:
-        err = capture_error('CreateCompatibleDC')
-        user32.ReleaseDC(None, hdc_screen)
-        raise err
-    hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, w, h)
-    if not hbmp:
-        err = capture_error('CreateCompatibleBitmap')
-        gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(None, hdc_screen)
-        raise err
-    old = gdi32.SelectObject(hdc_mem, hbmp)
-    try:
-        ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY | CAPTUREBLT)
-        if not ok:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, x, y, SRCCOPY)
-        if not ok:
-            raise capture_error('BitBlt')
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = w
-        bmi.bmiHeader.biHeight = -h
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-        buf = reuse if (reuse is not None and reuse.shape == (h, w, 4)) else np.empty((h, w, 4), dtype=np.uint8)
-        gdi32.SelectObject(hdc_mem, old)
-        rows = gdi32.GetDIBits(hdc_mem, hbmp, 0, h, buf.ctypes.data_as(ctypes.c_void_p), ctypes.byref(bmi), DIB_RGB_COLORS)
-        if rows == 0:
-            raise capture_error('GetDIBits')
-        return buf, m
-    finally:
-        gdi32.SelectObject(hdc_mem, old)
-        gdi32.DeleteObject(hbmp)
-        gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(None, hdc_screen)
+
+def capture_monitor_bgra_into(monitor_index=0, reuse=None):
+    """Pooled-DC BGRA capture of Monitor 0/1 reusing pre-allocated numpy buffer when provided."""
+    if os.name != 'nt':
+        raise ValueError('Windows capture unavailable')
+    ensure_dpi_v2()
+    _init_gdi_signatures()
+    mons = list_monitors()
+    if not mons:
+        raise ValueError('No monitors detected')
+    idx = int(monitor_index)
+    if not 0 <= idx < len(mons):
+        raise ValueError(f'Monitor {idx} not found (have {len(mons)})')
+    _DXGI_LAST_MODE[idx] = 'gdi'
+    m = mons[idx]
+    x, y, w, h = m['x'], m['y'], m['width'], m['height']
+    if w <= 0 or h <= 0:
+        raise ValueError('Invalid monitor geometry')
+    pool = _get_gdi_pool(idx)
+    target_buf = reuse if (reuse is not None and reuse.shape == (h, w, 4)) else np.empty((h, w, 4), dtype=np.uint8)
+    buf, _ = pool.capture_owned(x, y, w, h, external_buf=target_buf)
+    return buf, m
 
 
 def capture_hwnd_bgra_into(hwnd, reuse=None):

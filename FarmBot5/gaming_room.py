@@ -13,11 +13,100 @@ import ctypes.wintypes as wt
 import os
 import secrets
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
 
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+_HERE = Path(__file__).resolve().parent
+
+
+def _clean_external_game_env(base_env=None):
+    """Build a clean environment for external games so PyInstaller's _internal VC++ DLLs never bleed into child games."""
+    env = dict(os.environ if base_env is None else base_env)
+    for key in ('_MEIPASS', '_MEIPASS2', 'PYTHONHOME', 'PYTHONPATH', 'TCL_LIBRARY', 'TK_LIBRARY'):
+        env.pop(key, None)
+    blocked = []
+    meipass = getattr(sys, '_MEIPASS', '') or ''
+    if meipass:
+        blocked.append(os.path.normcase(os.path.abspath(meipass)))
+    blocked.append(os.path.normcase(os.path.abspath(str(_HERE))))
+    path_key = next((k for k in env.keys() if k.upper() == 'PATH'), 'PATH')
+    raw_path = env.get(path_key, '')
+    if raw_path:
+        cleaned = []
+        for entry in raw_path.split(os.pathsep):
+            e_strip = entry.strip().strip('"')
+            if not e_strip:
+                continue
+            low = os.path.normcase(e_strip)
+            if 'farmbot5' in low or '\\_internal' in low or '/_internal' in low:
+                continue
+            try:
+                norm = os.path.normcase(os.path.abspath(e_strip))
+            except Exception:
+                norm = low
+            if any(norm == b or norm.startswith(b + os.sep) for b in blocked):
+                continue
+            cleaned.append(entry)
+        env[path_key] = os.pathsep.join(cleaned)
+    return env
+
+
+def verify_child_dlls(pid):
+    """Inspect loaded modules of a launched child game PID and warn if any FarmBot5/_internal DLL was loaded."""
+    if os.name != 'nt' or not pid:
+        return []
+    TH32CS_SNAPMODULE = 0x00000008
+    TH32CS_SNAPMODULE32 = 0x00000010
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class MODULEENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ('dwSize', wt.DWORD),
+            ('th32ModuleID', wt.DWORD),
+            ('th32ProcessID', wt.DWORD),
+            ('GlblcntUsage', wt.DWORD),
+            ('ProccntUsage', wt.DWORD),
+            ('modBaseAddr', ctypes.POINTER(ctypes.c_byte)),
+            ('modBaseSize', wt.DWORD),
+            ('hModule', wt.HMODULE),
+            ('szModule', wt.WCHAR * 256),
+            ('szExePath', wt.WCHAR * 260),
+        ]
+
+    bad = []
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        k32.Module32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+        k32.Module32FirstW.restype = wt.BOOL
+        k32.Module32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(MODULEENTRY32W)]
+        k32.Module32NextW.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, int(pid))
+        if not snap or snap == INVALID_HANDLE_VALUE:
+            return []
+        try:
+            me = MODULEENTRY32W()
+            me.dwSize = ctypes.sizeof(MODULEENTRY32W)
+            ok = k32.Module32FirstW(snap, ctypes.byref(me))
+            while ok:
+                mpath = str(me.szExePath or '')
+                low = mpath.lower()
+                if 'farmbot5' in low or '\\_internal\\' in low:
+                    bad.append(mpath)
+                ok = k32.Module32NextW(snap, ctypes.byref(me))
+        finally:
+            k32.CloseHandle(snap)
+        if bad:
+            sys.stderr.write(f'[gaming_room] WARNING: child PID {pid} loaded FarmBot DLLs: {bad[:5]}\n')
+    except Exception:
+        pass
+    return bad
 
 
 _U32_SIGS_READY = False
@@ -678,7 +767,10 @@ class GamingRoomManager:
                 if 0 <= target_mon_idx < len(mons_pre) and not mons_pre[target_mon_idx].get('primary'):
                     sw = _fc.set_primary_monitor(target_mon_idx)
                     if sw.get('changed'):
-                        time.sleep(0.45)
+                        if hasattr(_fc, 'wait_for_dxgi_ready'):
+                            _fc.wait_for_dxgi_ready(target_mon_idx, timeout=2.0)
+                        else:
+                            time.sleep(0.45)
             except Exception:
                 pass
 
@@ -696,18 +788,24 @@ class GamingRoomManager:
                 resolved_cwd = meta.get('working_dir') or str(p.parent)
                 resolved_args = meta.get('arguments') or ''
                 proc = None
+                game_env = _clean_external_game_env()
                 if ext == '.lnk' and resolved_target and Path(resolved_target).is_file() and Path(resolved_target).suffix.lower() == '.exe':
                     import shlex as _shlex
                     argv = [resolved_target] + (_shlex.split(resolved_args, posix=False) if resolved_args else [])
                     cwd = resolved_cwd if Path(resolved_cwd).is_dir() else str(Path(resolved_target).parent)
-                    proc = subprocess.Popen(argv, cwd=cwd)
+                    proc = subprocess.Popen(argv, cwd=cwd, env=game_env)
                     proc_pid = proc.pid
                 elif ext in ('.lnk', '.url'):
                     os.startfile(str(p))
                     proc_pid = 0
                 else:
-                    proc = subprocess.Popen([str(p)], cwd=str(p.parent))
+                    proc = subprocess.Popen([str(p)], cwd=str(p.parent), env=game_env)
                     proc_pid = proc.pid
+                if proc_pid:
+                    def _audit_child_dlls(pid_chk=proc_pid):
+                        time.sleep(2.5)
+                        verify_child_dlls(pid_chk)
+                    threading.Thread(target=_audit_child_dlls, daemon=True).start()
                 launched = True
                 with self.lock:
                     self.game_pid = proc_pid
@@ -868,7 +966,10 @@ class GamingRoomManager:
                 if 0 <= target_mon_idx < len(mons_pre) and not mons_pre[target_mon_idx].get('primary'):
                     sw = _fc.set_primary_monitor(target_mon_idx)
                     if sw.get('changed'):
-                        time.sleep(0.35)
+                        if hasattr(_fc, 'wait_for_dxgi_ready'):
+                            _fc.wait_for_dxgi_ready(target_mon_idx, timeout=2.0)
+                        else:
+                            time.sleep(0.35)
             except Exception:
                 pass
         mons = self._list_monitors() or []
@@ -877,7 +978,8 @@ class GamingRoomManager:
         target_mon = mons[target_mon_idx] if 0 <= target_mon_idx < len(mons) else mons[-1]
         cur = _enum_visible_top_windows()
         game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
-        fg = int(ctypes.windll.user32.GetForegroundWindow()) if os.name == 'nt' else 0
+        fg_raw = ctypes.windll.user32.GetForegroundWindow() if os.name == 'nt' else 0
+        fg = int(fg_raw) if fg_raw else 0
         ranked = []
         for hwnd, (wpid, wtitle, wrect) in cur.items():
             if not _is_candidate_game_window(wtitle, wrect, gn):

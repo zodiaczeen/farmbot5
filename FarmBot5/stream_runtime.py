@@ -17,51 +17,176 @@ def _enable_1ms_timer():
         pass
 
 
+class _OwnedBuf:
+    """Ref-counted wrapper for pooled GDI buffers with explicit release ownership."""
+
+    def __init__(self, frame, release_fn):
+        self.frame = frame
+        self._release_fn = release_fn
+        self._lock = threading.Lock()
+        self._refs = 1
+
+    def acquire(self):
+        with self._lock:
+            if self._refs <= 0:
+                return False
+            self._refs += 1
+            return True
+
+    def release(self):
+        fn = None
+        with self._lock:
+            if self._refs <= 0:
+                return
+            self._refs -= 1
+            if self._refs == 0:
+                fn = self._release_fn
+                self._release_fn = None
+        if fn is not None:
+            try:
+                fn()
+            except Exception:
+                pass
+
+
 class CaptureSlot:
     def __init__(self, capture, stop, interval):
         self.capture, self.stop, self.interval = capture, stop, interval
         self.lock = threading.Lock()
         self.cond = threading.Condition(self.lock)
         self.frame = None
+        self._owned = None
         self.at = 0.0
         self.seq = 0
         self.error = ''
+        self._fresh_count = 0
+        self._repeat_count = 0
+        self._gdi_count = 0
+        self._dxgi_count = 0
+        self._cap_ms_sum = 0.0
+        self._cap_ms_count = 0
+        self._cap_ms_max = 0.0
+        self._last_mode = ''
 
-    def _store_frame(self, frame):
-        # Capture owns its buffer. Immutable DXGI frames (writeable=False) pass zero-copy safely;
-        # mutable/reused GDI buffers are copied so the encoder never reads a mutated buffer.
-        safe = frame if (hasattr(frame, 'flags') and not frame.flags.writeable) else frame.copy()
-        now = time.monotonic()
+    def _store_frame(self, raw, cap_ms=0.0):
+        meta = None
+        if isinstance(raw, tuple) and len(raw) == 2 and isinstance(raw[1], dict):
+            frame, meta = raw
+        else:
+            frame = raw
+        mode = str(meta.get('mode', '')) if meta else ''
+        is_fresh = bool(meta.get('fresh', True)) if meta else True
+        cap_ts = float(meta.get('captured_at') or 0.0) if meta else 0.0
+        if cap_ts <= 0.0:
+            cap_ts = time.monotonic()
+        rel_fn = meta.get('release') if meta else None
+
+        owned = None
+        if callable(rel_fn):
+            owned = _OwnedBuf(frame, rel_fn)
+            safe = frame
+        else:
+            # Immutable DXGI frames (writeable=False) pass zero-copy safely;
+            # mutable/reused GDI buffers without explicit ownership are copied.
+            safe = frame if (hasattr(frame, 'flags') and not frame.flags.writeable) else frame.copy()
+
+        old_owned = None
         with self.cond:
-            self.frame, self.at, self.error = safe, now, ''
+            old_owned = self._owned
+            self._owned = owned
+            self.frame, self.at, self.error = safe, cap_ts, ''
             self.seq += 1
+            if is_fresh:
+                self._fresh_count += 1
+            else:
+                self._repeat_count += 1
+            if mode == 'gdi':
+                self._gdi_count += 1
+            elif mode == 'dxgi':
+                self._dxgi_count += 1
+            if mode:
+                self._last_mode = mode
+            if cap_ms > 0.0:
+                self._cap_ms_sum += cap_ms
+                self._cap_ms_count += 1
+                if cap_ms > self._cap_ms_max:
+                    self._cap_ms_max = cap_ms
             self.cond.notify_all()
+        if old_owned is not None:
+            old_owned.release()
+
+    def drain_stats(self):
+        """Return and reset per-interval capture stage counters."""
+        with self.lock:
+            fresh = self._fresh_count
+            repeat = self._repeat_count
+            gdi = self._gdi_count
+            dxgi = self._dxgi_count
+            c_cnt = self._cap_ms_count
+            c_avg = round(self._cap_ms_sum / c_cnt, 2) if c_cnt > 0 else 0.0
+            c_max = round(self._cap_ms_max, 2)
+            mode = self._last_mode
+            self._fresh_count = 0
+            self._repeat_count = 0
+            self._gdi_count = 0
+            self._dxgi_count = 0
+            self._cap_ms_sum = 0.0
+            self._cap_ms_count = 0
+            self._cap_ms_max = 0.0
+            return {
+                'fresh': fresh,
+                'repeat': repeat,
+                'gdi': gdi,
+                'dxgi': dxgi,
+                'cap_ms_avg': c_avg,
+                'cap_ms_max': c_max,
+                'mode': mode,
+            }
+
+    def close(self):
+        old_owned = None
+        with self.cond:
+            old_owned = self._owned
+            self._owned = None
+            self.frame = None
+            self.cond.notify_all()
+        if old_owned is not None:
+            old_owned.release()
 
     def run(self):
         _enable_1ms_timer()
         next_tick = time.perf_counter()
         while not self.stop.is_set():
             try:
+                t0 = time.perf_counter()
                 frame = self.capture()
-                if frame is None:
+                cap_ms = (time.perf_counter() - t0) * 1000.0
+                if frame is None or (isinstance(frame, tuple) and frame[0] is None):
                     raise ValueError('Capture returned no frame')
-                self._store_frame(frame)
+                self._store_frame(frame, cap_ms=cap_ms)
             except Exception as exc:
                 # Retry once immediately on transient MPO/DXGI glitches before dropping frame
                 recovered = False
                 if not self.stop.is_set():
                     try:
+                        t0 = time.perf_counter()
                         frame = self.capture()
-                        if frame is not None:
-                            self._store_frame(frame)
+                        cap_ms = (time.perf_counter() - t0) * 1000.0
+                        if frame is not None and not (isinstance(frame, tuple) and frame[0] is None):
+                            self._store_frame(frame, cap_ms=cap_ms)
                             recovered = True
                     except Exception:
                         pass
                 if not recovered:
+                    old_owned = None
                     with self.cond:
+                        old_owned = self._owned
+                        self._owned = None
                         self.frame, self.error = None, str(exc)
                         self.seq += 1
                         self.cond.notify_all()
+                    if old_owned is not None:
+                        old_owned.release()
                     # Back off longer for offline emulators so we don't hammer adb.exe + ffmpeg
                     backoff = 3.0 if ('not found' in str(exc).lower() or 'offline' in str(exc).lower()) else 0.8
                     self.stop.wait(backoff)
@@ -86,15 +211,26 @@ class CaptureSlot:
         with self.cond:
             self.cond.notify_all()
 
-    def wait_next(self, last_seq, timeout=0.25, max_age=2.0):
-        """Event-driven wait for the exact next captured frame (eliminates dual-timer beat judder)."""
+    def wait_next_owned(self, last_seq, timeout=0.25, max_age=2.0):
+        """Event-driven wait returning (frame, cap_ts, seq, age, err, release_fn) with explicit ownership."""
         with self.cond:
             if self.seq == last_seq and not self.stop.is_set():
                 self.cond.wait(timeout=timeout)
             age = time.monotonic() - self.at if self.at else None
             frame = self.frame if age is not None and age <= max_age else None
+            rel_fn = None
+            if frame is not None and self._owned is not None and self._owned.acquire():
+                rel_fn = self._owned.release
             err = self.error or ('' if frame is not None else 'Waiting for a fresh capture')
-            return frame, self.at, self.seq, age, err
+            return frame, self.at, self.seq, age, err, rel_fn
+
+    def wait_next(self, last_seq, timeout=0.25, max_age=2.0):
+        """Backwards-compatible event-driven wait returning (frame, cap_ts, seq, age, err)."""
+        frame, cap_ts, seq, age, err, rel_fn = self.wait_next_owned(last_seq, timeout=timeout, max_age=max_age)
+        if rel_fn is not None and frame is not None:
+            frame = frame.copy()
+            rel_fn()
+        return frame, cap_ts, seq, age, err
 
     def snapshot(self, max_age=2.0):
         with self.lock:
@@ -153,7 +289,12 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
             'output': time.monotonic(), 'sending': None, 'failed': '',
             'pkts': 0, 'last_send_ms': 0.0, 'max_send_ms': 0.0,
         }
-        slot = CaptureSlot(lambda: ctrl.fast_stream_bgra(target), stop, 1.0 / fps)
+        cap_fn = (
+            (lambda: ctrl.fast_stream_bgra_meta(target))
+            if hasattr(ctrl, 'fast_stream_bgra_meta')
+            else (lambda: ctrl.fast_stream_bgra(target))
+        )
+        slot = CaptureSlot(cap_fn, stop, 1.0 / fps)
         try:
             try:
                 enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
@@ -223,32 +364,49 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                 thread.start()
             last_status = time.monotonic()
             last_pkts = 0
+            enc_in_count = 0
             last_seq = 0
             supports_cap_ts = bool(getattr(enc, 'supports_cap_ts', False))
             while not closed.is_set() and state['gen'] == gen:
                 # Frame-driven wake: pushes each unique captured frame exactly once with zero beat judder!
-                frame, cap_ts, seq, age, error = slot.wait_next(last_seq, timeout=0.2)
+                frame, cap_ts, seq, age, error, rel_fn = slot.wait_next_owned(last_seq, timeout=0.2)
                 now = time.monotonic()
                 dt_st = now - last_status
                 if dt_st >= 1.0:
                     cur_pkts = activity['pkts']
                     enc_fps = round((cur_pkts - last_pkts) / max(0.01, dt_st), 1)
+                    enc_in_fps = round(enc_in_count / max(0.01, dt_st), 1)
+                    enc_in_count = 0
                     last_pkts = cur_pkts
                     max_s_ms = round(activity['max_send_ms'], 1)
                     activity['max_send_ms'] = 0.0
-                    cap_mode = ''
+                    cs = slot.drain_stats()
+                    fresh_cap_fps = round(cs['fresh'] / max(0.01, dt_st), 1)
+                    repeat_fps = round(cs['repeat'] / max(0.01, dt_st), 1)
+                    tot_mode = cs['gdi'] + cs['dxgi']
+                    gdi_pct = round(100.0 * cs['gdi'] / tot_mode, 1) if tot_mode > 0 else 0.0
+                    cap_mode = cs['mode'] or ''
+                    dxgi_err = ''
                     if str(target).startswith('monitor:'):
                         try:
                             import fast_capture as _fc
-                            cap_mode = _fc.get_capture_mode(int(str(target).split(':', 1)[1]))
+                            midx = int(str(target).split(':', 1)[1])
+                            if not cap_mode:
+                                cap_mode = _fc.get_capture_mode(midx)
+                            if hasattr(_fc, 'get_last_dxgi_error'):
+                                dxgi_err = _fc.get_last_dxgi_error(midx)
                         except Exception:
-                            cap_mode = ''
+                            pass
                     status = {'type': 'stream_status', 'target': target,
                               'frame_age': age, 'error': error if frame is None else '',
                               'backend': enc.backend, 'codec': enc.active_codec,
                               'quality': quality, 'retries': failures,
-                              'enc_fps': enc_fps, 'max_send_ms': max_s_ms,
-                              'cap_mode': cap_mode,
+                              'enc_fps': enc_fps, 'enc_in_fps': enc_in_fps,
+                              'fresh_cap_fps': fresh_cap_fps, 'repeat_fps': repeat_fps,
+                              'gdi_pct': gdi_pct,
+                              'cap_ms_avg': cs['cap_ms_avg'], 'cap_ms_max': cs['cap_ms_max'],
+                              'max_send_ms': max_s_ms, 'hub_send_ms_max': max_s_ms,
+                              'cap_mode': cap_mode, 'dxgi_err': dxgi_err,
                               'link': 'lan' if is_lan else 'wan'}
                     if on_status:
                         on_status(status)
@@ -263,6 +421,8 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                                 wan_scale = 0.62 if wan_scale > 0.70 else 0.38
                                 wan_high_ticks = 0
                                 state['gen'] += 1
+                                if rel_fn is not None:
+                                    rel_fn()
                                 break
                         elif max_s_ms < 20.0 and enc_fps >= fps * 0.85:
                             wan_high_ticks = 0
@@ -272,19 +432,32 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                                     wan_scale = 0.62 if wan_scale < 0.50 else 1.0
                                     wan_clean_ticks = 0
                                     state['gen'] += 1
+                                    if rel_fn is not None:
+                                        rel_fn()
                                     break
                         else:
                             wan_high_ticks = 0
                             wan_clean_ticks = 0
                 if activity['failed']:
+                    if rel_fn is not None:
+                        rel_fn()
                     raise RuntimeError(activity['failed'])
                 if seq == last_seq:
+                    if rel_fn is not None:
+                        rel_fn()
                     continue
                 last_seq = seq
                 if frame is not None:
-                    ok = enc.push_frame(frame, cap_ts=cap_ts) if supports_cap_ts else enc.push_frame(frame)
+                    try:
+                        ok = enc.push_frame(frame, cap_ts=cap_ts) if supports_cap_ts else enc.push_frame(frame)
+                        enc_in_count += 1
+                    finally:
+                        if rel_fn is not None:
+                            rel_fn()
                     if not ok:
                         raise RuntimeError('Encoder rejected a frame')
+                elif rel_fn is not None:
+                    rel_fn()
         except (OSError, RuntimeError, ValueError) as exc:
             if not closed.is_set():
                 failures += 1
@@ -299,6 +472,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                 enc.close()
             for thread in threads:
                 thread.join(timeout=9.0 if thread is threads[0] else 1.0)
+            slot.close()
             if any(t.is_alive() for t in threads):
                 # Do not create another producer on top of a blocked one.
                 closed.set()
@@ -587,9 +761,14 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
             bool(state.get('gaming', False)),
         )
         sub, ch = _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status)
+        state['on_req_kf'] = ch.request_keyframe
         sent_info = ''
         last_st = 0.0
         my_sid = state.get('session_id', '')
+        ws_send_sum_ms = 0.0
+        ws_send_cnt = 0
+        ws_send_max_ms = 0.0
+        ws_send_session_max = 0.0
 
         def _with_sid(raw_info):
             if not my_sid or not raw_info:
@@ -601,6 +780,20 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
             except Exception:
                 return raw_info
 
+        def _merged_status():
+            nonlocal ws_send_sum_ms, ws_send_cnt, ws_send_max_ms
+            base = dict(ch.last_status or {})
+            avg_ms = round(ws_send_sum_ms / ws_send_cnt, 2) if ws_send_cnt > 0 else 0.0
+            win_max = round(ws_send_max_ms, 2)
+            base['ws_send_ms_avg'] = avg_ms
+            base['ws_send_ms_max'] = round(max(ws_send_session_max, win_max), 2)
+            base['max_send_ms'] = round(max(ws_send_session_max, win_max), 2)
+            base['host_overflows'] = int(sub.dropped_to_key)
+            ws_send_sum_ms = 0.0
+            ws_send_cnt = 0
+            ws_send_max_ms = 0.0
+            return base
+
         try:
             while not closed.is_set() and state['gen'] == gen and not ch.stop.is_set():
                 if sub.info_payload and sub.info_payload != sent_info:
@@ -610,21 +803,42 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
                 if pkt is None:
                     now = time.monotonic()
                     if now - last_st >= 1.5 and ch.last_status:
-                        send(json.dumps(ch.last_status), opcode=1)
+                        st_m = _merged_status()
+                        if on_status:
+                            on_status(st_m)
+                        send(json.dumps(st_m), opcode=1)
                         last_st = now
                     continue
                 if sub.info_payload and sub.info_payload != sent_info:
                     send(_with_sid(sub.info_payload), opcode=1)
                     sent_info = sub.info_payload
                 if not state.get('p2p_video_paused'):
+                    t_ws = time.monotonic()
                     send(pkt, opcode=2)
+                    dt_ws = (time.monotonic() - t_ws) * 1000.0
+                    ws_send_sum_ms += dt_ws
+                    ws_send_cnt += 1
+                    if dt_ws > ws_send_max_ms:
+                        ws_send_max_ms = dt_ws
+                    if dt_ws > ws_send_session_max:
+                        ws_send_session_max = dt_ws
                 now = time.monotonic()
                 if now - last_st >= 1.5 and ch.last_status:
-                    send(json.dumps(ch.last_status), opcode=1)
+                    st_m = _merged_status()
+                    if on_status:
+                        on_status(st_m)
+                    send(json.dumps(st_m), opcode=1)
                     last_st = now
         except (OSError, ValueError):
             closed.set()
         finally:
+            if on_status and ch.last_status:
+                try:
+                    on_status(_merged_status())
+                except Exception:
+                    pass
+            if state.get('on_req_kf') == ch.request_keyframe:
+                state['on_req_kf'] = None
             sub.close()
         if ch.stop.is_set() and not closed.is_set() and state['gen'] == gen:
             closed.wait(0.4)
