@@ -59,8 +59,6 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 616;
-    private static final String APP_VERSION_NAME = "6.0.0-alpha17";
     private static final String KEY_PROFILES_JSON = "pc_profiles_json";
     private static final String KEY_ACTIVE_PROFILE_ID = "active_pc_profile_id";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
@@ -780,7 +778,7 @@ public class MainActivity extends Activity {
             pm.getMenu().add(0, 8, 1, "PC Files & Phone Vault");
             pm.getMenu().add(0, 6, 2, "Wake PC (WoL)");
             pm.getMenu().add(0, 7, 3, "Wake-on-LAN Settings");
-            pm.getMenu().add(0, 1, 4, "Check for APK Update (v" + APP_VERSION_NAME + ")");
+            pm.getMenu().add(0, 1, 4, "Check for APK Update (v" + getAppVersionName() + ")");
             pm.getMenu().add(0, 2, 5, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
             pm.getMenu().add(0, 3, 6, "Available PCs / Change URL");
             pm.setOnMenuItemClickListener(item -> {
@@ -1446,7 +1444,7 @@ public class MainActivity extends Activity {
             int remoteCode = info.optInt("version_code", 0);
             boolean avail = info.optBoolean("available", false);
             String remoteName = info.optString("version_name", "");
-            if (avail && remoteCode > APP_VERSION_CODE) {
+            if (avail && remoteCode > getAppVersionCode()) {
                 runOnUiThread(() -> {
                     updateBannerText.setText("FarmBot " + remoteName + " APK available");
                     updateBanner.setVisibility(View.VISIBLE);
@@ -1456,9 +1454,30 @@ public class MainActivity extends Activity {
                     }
                 });
             } else if (manual) {
-                runOnUiThread(() -> Toast.makeText(this, "Up to date (v" + APP_VERSION_NAME + ")", Toast.LENGTH_SHORT).show());
+                runOnUiThread(() -> Toast.makeText(this, "Up to date (v" + getAppVersionName() + ")", Toast.LENGTH_SHORT).show());
             }
         }).start();
+    }
+
+    private int getAppVersionCode() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            if (Build.VERSION.SDK_INT >= 28) {
+                return (int) pi.getLongVersionCode();
+            }
+            return pi.versionCode;
+        } catch (Exception ignored) {
+            return 0;
+        }
+    }
+
+    private String getAppVersionName() {
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            return (pi.versionName != null && !pi.versionName.isEmpty()) ? pi.versionName : "6.0";
+        } catch (Exception ignored) {
+            return "6.0";
+        }
     }
 
     private void registerApkInstallReceiver() {
