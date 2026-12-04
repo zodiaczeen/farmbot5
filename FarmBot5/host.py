@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 614
-APK_VERSION_NAME = '6.0.0-alpha15'
+APK_VERSION_CODE = 615
+APK_VERSION_NAME = '6.0.0-alpha16'
 _WOL_CACHE = None
 
 
@@ -2499,14 +2499,25 @@ class Controller:
                     lt=msg.get('lt', 0.0),
                     rt=msg.get('rt', 0.0),
                 )
+            if kind == 'smooth_scroll':
+                if not self.remote:
+                    raise ValueError('Desktop control disabled on PC')
+                _fc().mouse_scroll_smooth_monitor(
+                    mon_idx,
+                    int(msg.get('dy', 0)),
+                    int(msg.get('dx', 0)),
+                    msg.get('x'),
+                    msg.get('y'),
+                )
+                return {'ok': True}
             if kind == 'audio_route':
                 if not self.remote:
                     raise ValueError('Desktop control disabled on PC')
                 mode = str(msg.get('mode', 'both')).lower()
-                # Note: Windows WASAPI loopback captures post-mix audio; keep PC speakers unmuted
-                # when streaming to Phone/Both, and mute PC only when user chooses 'mute'.
+                # 'phone' silences laptop speakers (vol 0%, unmuted) while WASAPI loopback still sends full audio to phone!
+                # 'mute' silences BOTH laptop speakers & phone; 'both'/'pc' restores laptop speaker volume.
                 try:
-                    _aud().set_pc_speaker_mute(mode == 'mute')
+                    _aud().set_pc_audio_route(mode)
                 except Exception:
                     pass
                 return {'ok': True, 'audio_route': mode}
@@ -3421,6 +3432,12 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     with c.lock:
                         c.stream_sessions.pop(self.connection, None)
+                        if hasattr(c, 'stream_meta'):
+                            c.stream_meta.pop(self.connection, None)
+                    try:
+                        _aud().restore_pc_speaker()
+                    except Exception:
+                        pass
                 return
             if path == '/ws/audio':
                 self._check_origin()
@@ -3441,6 +3458,12 @@ class Handler(BaseHTTPRequestHandler):
                     closed.set()
                     with c.lock:
                         c.stream_sessions.pop(self.connection, None)
+                        if hasattr(c, 'stream_meta'):
+                            c.stream_meta.pop(self.connection, None)
+                    try:
+                        _aud().restore_pc_speaker()
+                    except Exception:
+                        pass
                 return
             if not self.auth():
                 self.send(401, {'error': 'Pair with PC'})
@@ -4291,10 +4314,28 @@ class Handler(BaseHTTPRequestHandler):
         req_q = q.get('quality', ['1080'])[0]
         if req_q not in ('360', '720', '1080', '1080u'):
             req_q = '1080'
+        req_fps = max(5, min(60, int(q.get('fps', ['30'])[0])))
+        # When a high-FPS fullscreen console connects, stop background 360p WebView thumbnail encoders
+        # so 100% of GPU QSV & CPU stays dedicated to smooth 60 FPS video (zero 4-encoder traffic jam!).
+        if not hasattr(c, 'stream_meta'):
+            c.stream_meta = {}
+        with c.lock:
+            c.stream_meta[self.connection] = {'quality': req_q, 'fps': req_fps}
+            if req_q in ('720', '1080', '1080u') and req_fps >= 30:
+                for other_conn, other_closed in list(c.stream_sessions.items()):
+                    if other_conn is self.connection:
+                        continue
+                    om = c.stream_meta.get(other_conn) or {}
+                    if om.get('quality') == '360':
+                        other_closed.set()
+                        try:
+                            other_conn.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
         state = {
             'target': q.get('target', ['monitor:0'])[0],
             'quality': req_q,
-            'fps': max(5, min(60, int(q.get('fps', ['30'])[0]))),
+            'fps': req_fps,
             'codec': req_codec,
             'gen': 0,
         }

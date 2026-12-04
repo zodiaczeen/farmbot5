@@ -22,24 +22,104 @@ def _find_ffmpeg():
     return shutil.which('ffmpeg') or ''
 
 
-def set_pc_speaker_mute(muted):
-    """Best-effort Windows default speaker mute/unmute via Win32 APPCOMMAND (zero extra deps)."""
+_SAVED_PC_VOL = None
+_PC_SILENCED_BY_US = False
+
+
+def _get_endpoint_volume():
+    """Return Windows Core Audio IAudioEndpointVolume COM interface for the default speakers."""
+    import ctypes
+    from ctypes import POINTER, c_float, c_int, c_uint, c_void_p
+    import comtypes
+    from comtypes import CLSCTX_ALL, COMMETHOD, GUID, IUnknown
+
+    class IAudioEndpointVolume(IUnknown):
+        _iid_ = GUID('{5CDF2C82-841E-4546-9722-0CF74078229A}')
+        _methods_ = [
+            COMMETHOD([], ctypes.HRESULT, 'RegisterControlChangeNotify', (['in'], c_void_p, 'pNotify')),
+            COMMETHOD([], ctypes.HRESULT, 'UnregisterControlChangeNotify', (['in'], c_void_p, 'pNotify')),
+            COMMETHOD([], ctypes.HRESULT, 'GetChannelCount', (['out'], POINTER(c_uint), 'pnChannelCount')),
+            COMMETHOD([], ctypes.HRESULT, 'SetMasterVolumeLevel', (['in'], c_float, 'fLevelDB'), (['in'], c_void_p, 'pguidEventContext')),
+            COMMETHOD([], ctypes.HRESULT, 'SetMasterVolumeLevelScalar', (['in'], c_float, 'fLevel'), (['in'], c_void_p, 'pguidEventContext')),
+            COMMETHOD([], ctypes.HRESULT, 'GetMasterVolumeLevel', (['out'], POINTER(c_float), 'pfLevelDB')),
+            COMMETHOD([], ctypes.HRESULT, 'GetMasterVolumeLevelScalar', (['out'], POINTER(c_float), 'pfLevel')),
+            COMMETHOD([], ctypes.HRESULT, 'SetChannelVolumeLevel', (['in'], c_uint, 'nChannel'), (['in'], c_float, 'fLevelDB'), (['in'], c_void_p, 'pguidEventContext')),
+            COMMETHOD([], ctypes.HRESULT, 'SetChannelVolumeLevelScalar', (['in'], c_uint, 'nChannel'), (['in'], c_float, 'fLevel'), (['in'], c_void_p, 'pguidEventContext')),
+            COMMETHOD([], ctypes.HRESULT, 'GetChannelVolumeLevel', (['in'], c_uint, 'nChannel'), (['out'], POINTER(c_float), 'pfLevelDB')),
+            COMMETHOD([], ctypes.HRESULT, 'GetChannelVolumeLevelScalar', (['in'], c_uint, 'nChannel'), (['out'], POINTER(c_float), 'pfLevel')),
+            COMMETHOD([], ctypes.HRESULT, 'SetMute', (['in'], c_int, 'bMute'), (['in'], c_void_p, 'pguidEventContext')),
+            COMMETHOD([], ctypes.HRESULT, 'GetMute', (['out'], POINTER(c_int), 'pbMute')),
+        ]
+
+    class IMMDevice(IUnknown):
+        _iid_ = GUID('{D666063F-1587-4E43-81F1-B948E807363F}')
+        _methods_ = [
+            COMMETHOD([], ctypes.HRESULT, 'Activate',
+                      (['in'], POINTER(GUID), 'iid'),
+                      (['in'], c_uint, 'dwClsCtx'),
+                      (['in'], c_void_p, 'pActivationParams'),
+                      (['out'], POINTER(c_void_p), 'ppInterface')),
+        ]
+
+    class IMMDeviceEnumerator(IUnknown):
+        _iid_ = GUID('{A95664D2-9614-4F35-A746-DE8DB63617E6}')
+        _methods_ = [
+            COMMETHOD([], ctypes.HRESULT, 'EnumAudioEndpoints',
+                      (['in'], c_int, 'dataFlow'), (['in'], c_uint, 'dwStateMask'), (['out'], POINTER(c_void_p), 'ppDevices')),
+            COMMETHOD([], ctypes.HRESULT, 'GetDefaultAudioEndpoint',
+                      (['in'], c_int, 'dataFlow'), (['in'], c_int, 'role'), (['out'], POINTER(POINTER(IMMDevice)), 'ppEndpoint')),
+        ]
+
+    comtypes.CoInitialize()
+    clsid_enum = GUID('{BCDE0395-E52F-467C-8E3D-C4579291692E}')
+    enum = comtypes.CoCreateInstance(clsid_enum, interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
+    dev = enum.GetDefaultAudioEndpoint(0, 1)  # eRender=0, eMultimedia=1
+    iid = IAudioEndpointVolume._iid_
+    ptr = dev.Activate(ctypes.byref(iid), CLSCTX_ALL, None)
+    return ctypes.cast(ptr, POINTER(IAudioEndpointVolume))
+
+
+def set_pc_audio_route(mode):
+    """Route laptop speakers cleanly without breaking WASAPI loopback to Phone.
+
+    - 'phone': sets laptop speaker scalar volume to 0.0 (unmuted!) so laptop is silent while WASAPI
+               loopback STILL sends 100% full-amplitude digital audio to the phone!
+    - 'both' / 'pc': restores saved laptop speaker volume and ensures unmuted.
+    - 'mute': silences laptop speakers (and phone closes /ws/audio so both are off).
+    """
+    global _SAVED_PC_VOL, _PC_SILENCED_BY_US
     if os.name != 'nt':
         return False
+    mode = str(mode or 'both').lower()
     try:
-        import ctypes
-        u32 = ctypes.windll.user32
-        # Track our mute toggle safely using a process-level state flag
-        want = bool(muted)
-        cur = getattr(set_pc_speaker_mute, '_muted', False)
-        if want != cur:
-            # VK_VOLUME_MUTE = 0xAD
-            u32.keybd_event(0xAD, 0, 0, 0)
-            u32.keybd_event(0xAD, 0, 2, 0)
-            set_pc_speaker_mute._muted = want
+        ep = _get_endpoint_volume()
+        cur_vol = float(ep.GetMasterVolumeLevelScalar())
+        if mode in ('phone', 'mute'):
+            if not _PC_SILENCED_BY_US and cur_vol > 0.02:
+                _SAVED_PC_VOL = cur_vol
+            # Keep unmuted on 'phone' so WASAPI loopback keeps sending full signal even with laptop silent!
+            ep.SetMute(1 if mode == 'mute' else 0, None)
+            ep.SetMasterVolumeLevelScalar(0.0, None)
+            _PC_SILENCED_BY_US = True
+        else:
+            ep.SetMute(0, None)
+            if _PC_SILENCED_BY_US:
+                restore = _SAVED_PC_VOL if (_SAVED_PC_VOL is not None and _SAVED_PC_VOL > 0.02) else 0.5
+                ep.SetMasterVolumeLevelScalar(float(restore), None)
+                _PC_SILENCED_BY_US = False
         return True
     except Exception:
         return False
+
+
+def restore_pc_speaker():
+    """Restore laptop speaker volume if we silenced it for Phone-only / Mute mode."""
+    if _PC_SILENCED_BY_US:
+        set_pc_audio_route('both')
+
+
+def set_pc_speaker_mute(muted):
+    return set_pc_audio_route('mute' if muted else 'both')
 
 
 def audio_available():

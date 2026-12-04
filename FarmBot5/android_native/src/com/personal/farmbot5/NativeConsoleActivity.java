@@ -79,12 +79,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private TextView hudBadge;
     private LinearLayout hudBar;
     private ScrollView hudScrollWrap;
+    private View leftEdgeHandle;
     private Button hudToggleBtn, hudPinBtnRef;
     private boolean hudHidden = false;
-    private boolean hudPinned = false; // false = Auto-Hide (swipe Left->Right from left edge to reveal for 4s), true = Permanent
+    private boolean hudPinned = false; // false = Auto-Hide (swipe Left->Right or tap edge tab to reveal for 4s), true = Permanent
     private Runnable hudAutoHideRunnable;
     private boolean leftEdgePullActive = false;
     private float leftEdgeStartX = 0f;
+    private float leftEdgeStartY = 0f;
     private float sidebarSwipeStartX = 0f;
 
     private String currentTarget = "emu:emulator-5554";
@@ -434,6 +436,22 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         barLp.bottomMargin = dp(8);
         root.addView(hudScrollWrap, barLp);
 
+        // Sleek translucent left-edge grab tab (tap OR swipe Left->Right from left edge to open sidebar!)
+        TextView handle = new TextView(this);
+        handle.setText("›");
+        handle.setTextColor(Color.parseColor("#CCF7F3FF"));
+        handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        handle.setTypeface(Typeface.DEFAULT_BOLD);
+        handle.setGravity(Gravity.CENTER);
+        handle.setBackground(pillBg(Color.parseColor("#66140F21"), Color.parseColor("#887544D5"), 12));
+        handle.setVisibility(View.GONE);
+        handle.setOnClickListener(v -> showHudBar(true));
+        leftEdgeHandle = handle;
+        FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
+            dp(22), dp(74), Gravity.START | Gravity.CENTER_VERTICAL);
+        hlp.leftMargin = dp(2);
+        root.addView(leftEdgeHandle, hlp);
+
         // Exclude left-edge swipe band from Android 10+ system Back gesture so Left->Right opens our sidebar cleanly!
         if (Build.VERSION.SDK_INT >= 29) {
             root.post(() -> {
@@ -441,7 +459,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     int h = root.getHeight();
                     if (h > 0) {
                         java.util.List<Rect> rects = new java.util.ArrayList<>();
-                        rects.add(new Rect(0, Math.round(h * 0.12f), dp(48), Math.round(h * 0.88f)));
+                        rects.add(new Rect(0, Math.round(h * 0.10f), dp(64), Math.round(h * 0.90f)));
                         root.setSystemGestureExclusionRects(rects);
                     }
                 } catch (Exception ignored) {}
@@ -465,6 +483,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         hudScrollWrap.animate().alpha(0f).translationX(-dp(160)).setDuration(170)
             .withEndAction(() -> {
                 if (hudHidden && hudScrollWrap != null) hudScrollWrap.setVisibility(View.GONE);
+                if (hudHidden && leftEdgeHandle != null) leftEdgeHandle.setVisibility(View.VISIBLE);
             }).start();
     }
 
@@ -482,6 +501,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private void showHudBar(boolean autoHideAfter) {
         if (hudScrollWrap == null) return;
         hudHidden = false;
+        if (leftEdgeHandle != null) leftEdgeHandle.setVisibility(View.GONE);
         hudScrollWrap.animate().cancel();
         hudScrollWrap.setVisibility(View.VISIBLE);
         hudScrollWrap.setAlpha(0f);
@@ -492,6 +512,34 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         } else {
             cancelHudAutoHide();
         }
+    }
+
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent ev) {
+        // Intercept Left->Right edge swipe across the ENTIRE window (including Fit/Near letterbox bars!)
+        if (hudHidden && ev != null && ev.getPointerCount() == 1) {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                if (ev.getRawX() < dp(72)) {
+                    leftEdgePullActive = true;
+                    leftEdgeStartX = ev.getRawX();
+                    leftEdgeStartY = ev.getRawY();
+                } else {
+                    leftEdgePullActive = false;
+                }
+            } else if (act == MotionEvent.ACTION_MOVE && leftEdgePullActive) {
+                float dx = ev.getRawX() - leftEdgeStartX;
+                float dy = Math.abs(ev.getRawY() - leftEdgeStartY);
+                if (dx > dp(24) && dx > dy * 1.15f) {
+                    leftEdgePullActive = false;
+                    showHudBar(true);
+                    return true;
+                }
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                leftEdgePullActive = false;
+            }
+        }
+        return super.dispatchTouchEvent(ev);
     }
 
     private Button psBtn(String label, int fill) {
@@ -520,7 +568,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         Button bSm = psBtn("Size -", Color.parseColor("#251D38"));
         bSm.setOnClickListener(v -> sendKey("["));
-        psStrip.addView(bSm);
+        psStrip.addView(bSm); 
 
         Button bLg = psBtn("Size +", Color.parseColor("#251D38"));
         bLg.setOnClickListener(v -> sendKey("]"));
@@ -852,9 +900,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         stopScrollFling();
         // Convert px/sec into smooth Windows precision wheel units per 16ms frame
         float scale = 1.0f / Math.max(1f, getResources().getDisplayMetrics().density);
-        flingVelY = velYPerSec * scale * 0.052f;
-        flingVelX = velXPerSec * scale * 0.036f;
-        if (Math.abs(flingVelY) < 16f && Math.abs(flingVelX) < 16f) return;
+        flingVelY = velYPerSec * scale * 0.032f;
+        flingVelX = velXPerSec * scale * 0.028f;
+        if (Math.abs(flingVelY) < 8f && Math.abs(flingVelX) < 8f) return;
         flingNx = nx;
         flingNy = ny;
         flingActive = true;
@@ -864,13 +912,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (!flingActive || !running) return;
                 int dy = Math.round(flingVelY);
                 int dx = Math.round(-flingVelX); // Natural horizontal swipe direction
-                if (Math.abs(dy) >= 12 || Math.abs(dx) >= 12) {
+                if (Math.abs(dy) >= 4 || Math.abs(dx) >= 4) {
                     sendSmoothScroll(dy, dx, flingNx, flingNy);
                 }
                 // Realistic Android OverScroller friction decay (~60 Hz)
                 flingVelY *= 0.91f;
                 flingVelX *= 0.90f;
-                if (Math.abs(flingVelY) < 12f && Math.abs(flingVelX) < 12f) {
+                if (Math.abs(flingVelY) < 5f && Math.abs(flingVelX) < 5f) {
                     flingActive = false;
                     return;
                 }
@@ -1955,17 +2003,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         singlePrevY = ev.getY();
                         singlePrevX = ev.getX();
                         float density = Math.max(1f, getResources().getDisplayMetrics().density);
-                        // Scale dp movement directly into crisp sub-notch Windows Precision Wheel units (smooth on Chrome/YouTube!)
-                        singleScrollAccumY += (dyPx / density) * 3.6f;
-                        singleScrollAccumX += (dxPx / density) * 2.4f;
+                        // Scale dp movement directly into sub-notch Windows Precision Wheel units
+                        singleScrollAccumY += (dyPx / density) * 2.1f;
+                        singleScrollAccumX += (dxPx / density) * 1.8f;
                         long nowS = System.currentTimeMillis();
-                        if (nowS - lastSmoothScrollMs >= 16L) {
+                        if (nowS - lastSmoothScrollMs >= 14L) {
                             int sendDy = Math.round(singleScrollAccumY);
                             int sendDx = Math.round(-singleScrollAccumX);
-                            if (Math.abs(sendDy) >= 18 || Math.abs(sendDx) >= 24) {
+                            if (Math.abs(sendDy) >= 4 || Math.abs(sendDx) >= 12) {
                                 lastSmoothScrollMs = nowS;
                                 singleScrollAccumY -= sendDy;
-                                // Lock axis so vertical YouTube scrolling doesn't trigger accidental horizontal wobble
+                                // Lock axis slightly so vertical YouTube scrolling doesn't trigger accidental horizontal wobble
                                 int finalDx = Math.abs(sendDx) > Math.abs(sendDy) * 1.6f ? sendDx : 0;
                                 if (finalDx != 0) singleScrollAccumX = 0f;
                                 sendSmoothScroll(sendDy, finalDx, nx, ny);

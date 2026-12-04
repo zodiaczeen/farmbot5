@@ -116,6 +116,16 @@ class StreamingControllerTests(unittest.TestCase):
         fake_fc.mouse_down_monitor.assert_called_once()
         fake_fc.release_mouse.assert_called_once_with('left')
 
+    def test_smooth_scroll_dispatches_to_fast_capture(self):
+        self.ctrl.remote = True
+        fake_fc = Mock()
+        with patch('host._fc', return_value=fake_fc):
+            res = self.ctrl.session_stream_input(
+                object(), 'monitor:0', {'type': 'smooth_scroll', 'dy': -60, 'dx': 0, 'x': 0.5, 'y': 0.5}
+            )
+        self.assertTrue(res['ok'])
+        fake_fc.mouse_scroll_smooth_monitor.assert_called_once_with(0, -60, 0, 0.5, 0.5)
+
     def test_individual_revocation_preserves_other_credentials(self):
         first = self.pair(self.ctrl.token)
         second = self.pair(self.ctrl.token)

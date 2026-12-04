@@ -6,6 +6,7 @@ Supports two modes:
   2. Named Tunnel (optional free permanent URL): spawns `cloudflared tunnel run --token <token>`
      using your custom Cloudflare Zero Trust tunnel token & hostname.
 """
+import atexit
 import json
 import os
 import re
@@ -107,6 +108,7 @@ class CloudflareTunnelManager:
         self._url = ''
         self._error = ''
         self._started_at = 0.0
+        atexit.register(self.stop)
 
     def available(self):
         return bool(find_cloudflared())

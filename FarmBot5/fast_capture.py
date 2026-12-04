@@ -678,6 +678,31 @@ def probe_text_cursor(monitor_index, x_norm, y_norm):
                 return True
     except Exception:
         pass
+    try:
+        # Check 3: Windows native UI Automation (how Windows 11 detects WhatsApp Web, Chrome, Edge,
+        # YouTube search, Discord, and any contenteditable textbox that uses a custom I-beam cursor!)
+        import comtypes
+        import comtypes.client
+        comtypes.CoInitialize()
+        uia = getattr(probe_text_cursor, '_uia_mod', None)
+        if uia is None:
+            uia = comtypes.client.GetModule('UIAutomationCore.dll')
+            probe_text_cursor._uia_mod = uia
+        auto = comtypes.client.CreateObject('{ff48dba4-60ef-4201-aa87-54103eef594e}', interface=uia.IUIAutomation)
+        el = auto.ElementFromPoint(wt.POINT(px, py))
+        if el is not None:
+            ctype = int(el.CurrentControlType)
+            # 50004 = UIA_EditControlTypeId (covers <input>, <textarea>, WhatsApp contenteditable role="textbox")
+            if ctype == 50004:
+                return True
+            walker = auto.ControlViewWalker
+            parent = walker.GetParentElement(el)
+            if parent is not None and int(parent.CurrentControlType) == 50004:
+                return True
+            if bool(el.GetCurrentPropertyValue(30149)):
+                return True
+    except Exception:
+        pass
     return False
 
 

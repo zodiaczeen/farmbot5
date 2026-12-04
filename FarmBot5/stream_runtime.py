@@ -61,20 +61,19 @@ class CaptureSlot:
                         self.frame, self.error = None, str(exc)
                         self.seq += 1
                         self.cond.notify_all()
-                    self.stop.wait(0.8)
+                    # Back off longer for offline emulators so we don't hammer adb.exe + ffmpeg
+                    backoff = 3.0 if ('not found' in str(exc).lower() or 'offline' in str(exc).lower()) else 0.8
+                    self.stop.wait(backoff)
                     next_tick = time.monotonic()
                     continue
-            # Drift-free precision 60 Hz pacing (hybrid sleep + short spin avoids 15.6ms Windows tick judder)
+            # Drift-free precision 60 Hz pacing via 1ms Windows timer wait (ZERO GIL busy-spin!)
             next_tick += self.interval
             now = time.monotonic()
             rem = next_tick - now
             if rem < -self.interval * 2.0:
                 next_tick = now
-            else:
-                if rem > 0.0025:
-                    self.stop.wait(rem - 0.0018)
-                while not self.stop.is_set() and time.monotonic() < next_tick:
-                    time.sleep(0)
+            elif rem > 0.0005:
+                self.stop.wait(rem)
 
     def wake(self):
         with self.cond:
@@ -111,11 +110,11 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         is_hevc = (state['codec'] == 'hevc')
         presets = {
             '360': (640, 360, 450 if is_hevc else 550),
-            '720': (1280, 720, 3000 if is_hevc else 4000),
-            '1080': (1920, 1080, 6500 if is_hevc else 8500),
-            '1080u': (1920, 1080, 10000 if is_hevc else 13500),
+            '720': (1280, 720, 2200 if is_hevc else 3000),
+            '1080': (1920, 1080, 4200 if is_hevc else 6000),
+            '1080u': (1920, 1080, 6200 if is_hevc else 8500),
         }
-        w, h, kbps = presets.get(quality, (1920, 1080, 6500 if is_hevc else 8500))
+        w, h, kbps = presets.get(quality, (1920, 1080, 4200 if is_hevc else 6000))
         stop = threading.Event()
         enc = None
         threads = []
