@@ -121,9 +121,19 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile boolean hostTouchscreen;
     private JSONArray directContacts;
     private long lastDirectTouchMoveMs = 0L;
-    private final Object pendingMoveLock = new Object();
-    private byte[] pendingMoveFrame = null;
-    private boolean pendingMoveScheduled = false;
+    private static final class OutboundFrame {
+        final int opcode;
+        byte[] payload;
+        final String moveKey; // non-null ONLY for coalescable touch moves with exact contact IDs
+        OutboundFrame(int opcode, byte[] payload, String moveKey) {
+            this.opcode = opcode;
+            this.payload = payload;
+            this.moveKey = moveKey;
+        }
+    }
+    private final Object outboundLock = new Object();
+    private final java.util.ArrayDeque<OutboundFrame> outboundQueue = new java.util.ArrayDeque<>();
+    private boolean outboundDraining = false;
     private TextView diagOverlayView;
     private boolean diagOverlayVisible = false;
     private long diagStartMs = 0L;
@@ -1519,6 +1529,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         Socket s = activeSocket;
         activeSocket = null;
         activeOut = null;
+        synchronized (outboundLock) {
+            outboundQueue.clear();
+        }
         if (s != null) {
             try { s.close(); } catch (Exception ignored) {}
         }
@@ -2350,9 +2363,62 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
+    private void enqueueOutboundFrame(int opcode, byte[] payload, String moveKey) {
+        if (activeOut == null || payload == null) return;
+        boolean startDrain;
+        synchronized (outboundLock) {
+            if (moveKey != null && !outboundQueue.isEmpty()) {
+                OutboundFrame tail = outboundQueue.peekLast();
+                // Coalesce ONLY adjacent moves with the exact same active finger IDs;
+                // any finger down/up/cancel (moveKey == null) ends the batch and preserves strict order!
+                if (tail != null && moveKey.equals(tail.moveKey)) {
+                    tail.payload = payload;
+                    diagCoalescedMoves++;
+                    return;
+                }
+            }
+            outboundQueue.addLast(new OutboundFrame(opcode, payload, moveKey));
+            startDrain = !outboundDraining;
+            if (startDrain) outboundDraining = true;
+        }
+        if (startDrain) {
+            sendExecutor.execute(this::drainOutboundQueue);
+        }
+    }
+
+    private void drainOutboundQueue() {
+        while (true) {
+            OutboundFrame next;
+            synchronized (outboundLock) {
+                next = outboundQueue.pollFirst();
+                if (next == null) {
+                    outboundDraining = false;
+                    return;
+                }
+            }
+            writeWsFrameNow(next.opcode, next.payload);
+        }
+    }
+
     private void sendWsFrame(int opcode, byte[] payload) {
-        if (activeOut == null) return;
-        sendExecutor.execute(() -> writeWsFrameNow(opcode, payload));
+        enqueueOutboundFrame(opcode, payload, null);
+    }
+
+    private static String touchMoveKey(JSONArray contacts) {
+        if (contacts == null || contacts.length() == 0) return "";
+        int n = contacts.length();
+        int[] ids = new int[n];
+        for (int i = 0; i < n; i++) {
+            JSONObject o = contacts.optJSONObject(i);
+            ids[i] = o != null ? o.optInt("id", i) : i;
+        }
+        java.util.Arrays.sort(ids);
+        StringBuilder sb = new StringBuilder(n * 3);
+        for (int i = 0; i < n; i++) {
+            if (i > 0) sb.append(',');
+            sb.append(ids[i]);
+        }
+        return sb.toString();
     }
 
     private void sendTouchFrame(String phase, JSONArray contacts) {
@@ -2362,33 +2428,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             msg.put("phase", phase);
             msg.put("contacts", contacts);
             byte[] bytes = msg.toString().getBytes(StandardCharsets.UTF_8);
-            if ("move".equals(phase)) {
-                // Coalesce unsent finger moves: if network slows, only the latest move is ever sent!
-                boolean shouldSchedule;
-                synchronized (pendingMoveLock) {
-                    if (pendingMoveFrame != null) diagCoalescedMoves++;
-                    pendingMoveFrame = bytes;
-                    shouldSchedule = !pendingMoveScheduled;
-                    if (shouldSchedule) pendingMoveScheduled = true;
-                }
-                if (shouldSchedule) {
-                    sendExecutor.execute(() -> {
-                        byte[] toSend;
-                        synchronized (pendingMoveLock) {
-                            toSend = pendingMoveFrame;
-                            pendingMoveFrame = null;
-                            pendingMoveScheduled = false;
-                        }
-                        if (toSend != null) writeWsFrameNow(0x1, toSend);
-                    });
-                }
-            } else {
-                // Finger down / lift / cancel: clear any stale pending move and preserve strict order!
-                synchronized (pendingMoveLock) {
-                    pendingMoveFrame = null;
-                }
-                sendWsFrame(0x1, bytes);
-            }
+            String mKey = "move".equals(phase) ? touchMoveKey(contacts) : null;
+            enqueueOutboundFrame(0x1, bytes, mKey);
         } catch (org.json.JSONException ignored) {}
     }
 

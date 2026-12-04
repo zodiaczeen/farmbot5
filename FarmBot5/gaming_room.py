@@ -340,17 +340,31 @@ class GamingRoomManager:
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return {'ok': True, 'room': snap}
 
+    def _evict_seats_above_limit_unlocked(self):
+        """Move any seated players above self.max_slots to spectator and return their old slot numbers."""
+        evicted_slots = []
+        for p in self.players.values():
+            s = int(p.get('seat', 0))
+            if s > self.max_slots:
+                evicted_slots.append(s)
+                p['seat'] = 0
+        return evicted_slots
+
     def set_room_config(self, monitor=None, max_slots=None, mode=None, locked_no_touch=None,
                         game_path=None, game_name=None):
+        evicted_slots = []
         with self.lock:
             if not self.active:
                 raise ValueError('No active Gaming Room')
             if mode is not None:
                 self.mode = 'single' if str(mode).lower() == 'single' else 'multiplayer'
+                if self.mode == 'single':
+                    self.max_slots = 1
             if monitor is not None and str(monitor).startswith('monitor:'):
                 self.monitor = str(monitor)
             if max_slots is not None:
                 self.max_slots = 1 if self.mode == 'single' else max(1, min(4, int(max_slots)))
+            evicted_slots = self._evict_seats_above_limit_unlocked()
             if locked_no_touch is not None:
                 self.locked_no_touch = bool(locked_no_touch)
             if game_path is not None:
@@ -360,6 +374,8 @@ class GamingRoomManager:
             if game_name is not None:
                 self.game_name = str(game_name).strip()[:80]
             snap = self.snapshot()
+        for old_slot in evicted_slots:
+            self.pool.reset_slot(old_slot)
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return {'ok': True, 'room': snap}
 
@@ -367,8 +383,11 @@ class GamingRoomManager:
         """Plug in all virtual Xbox 360 controllers FIRST so games detect P1..P4 on launch!"""
         with self.lock:
             n = int(count) if count is not None else max(1, self.max_slots)
-            n = max(1, min(4, n))
+            n = 1 if self.mode == 'single' else max(1, min(4, n))
             self.max_slots = n
+            evicted_slots = self._evict_seats_above_limit_unlocked()
+        for old_slot in evicted_slots:
+            self.pool.reset_slot(old_slot)
         res = self.pool.prepare_slots(n)
         with self.lock:
             self.controllers_ready = bool(res.get('xinput_ready'))
@@ -459,7 +478,8 @@ class GamingRoomManager:
             p = self.players.get(did)
             if p is None:
                 return 0
-            return int(p.get('seat', 0))
+            s = int(p.get('seat', 0))
+            return s if (0 < s <= self.max_slots) else 0
 
     def route_gamepad(self, device_id, msg):
         """Ultra-low-latency (<0.2ms) gamepad dispatch to the player's assigned Xbox 360 slot."""
@@ -470,6 +490,9 @@ class GamingRoomManager:
                 if p is None:
                     return {'ok': False, 'seat': 0, 'error': 'Not seated in Gaming Room'}
                 seat = int(p.get('seat', 0))
+                if seat > self.max_slots:
+                    p['seat'] = 0
+                    seat = 0
                 p['last_seen'] = time.monotonic()
                 # Pressing any button in lobby auto-marks the player's controller Ready!
                 btns = int(msg.get('buttons', 0) or 0)

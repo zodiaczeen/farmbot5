@@ -379,16 +379,19 @@ class _SharedVideoChannel:
         self.thread.start()
 
     def request_keyframe(self):
-        """Trigger a clean fresh keyframe (rate-limited so a slow viewer never thrashes other players)."""
+        """Request an in-band keyframe if supported, WITHOUT restarting the shared encoder for other viewers."""
         with self.lock:
             now = time.monotonic()
             if now - self._last_kf_req < 1.5:
                 return False
             self._last_kf_req = now
-            st = self._state
-        if st is not None:
-            st['gen'] += 1
-            return True
+            enc = getattr(self, '_active_encoder', None)
+        if enc is not None and callable(getattr(enc, 'force_keyframe', None)):
+            try:
+                return bool(enc.force_keyframe())
+            except Exception:
+                return False
+        # Backend cannot force an IDR mid-stream without interrupting other viewers -> affected viewer waits for next GOP keyframe.
         return False
 
     def add_subscriber(self, sub):
@@ -455,9 +458,17 @@ class _SharedVideoChannel:
                 except Exception:
                     pass
 
+        def _wrapped_factory(*args, **kwargs):
+            enc = self.encoder_factory(*args, **kwargs)
+            with self.lock:
+                self._active_encoder = enc
+            return enc
+
         try:
-            run_video(self.ctrl, state, self.stop, _hub_send, self.encoder_factory, on_status=self.on_status)
+            run_video(self.ctrl, state, self.stop, _hub_send, _wrapped_factory, on_status=self.on_status)
         finally:
+            with self.lock:
+                self._active_encoder = None
             self.stop.set()
             with self.lock:
                 targets = list(self.subs)

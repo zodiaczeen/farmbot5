@@ -6,6 +6,7 @@ so the phone or PC can 1-click copy and share exactly what was intended vs what 
 """
 import json
 import re
+import secrets
 import threading
 import time
 from datetime import datetime
@@ -28,11 +29,21 @@ def analyze_verdicts(record):
     ih = int(intended.get('height') or 0)
     aw = int(actual.get('width') or 0)
     ah = int(actual.get('height') or 0)
+    ifps = float(intended.get('fps') or 0)
+    afps = float(actual.get('fps_avg') or actual.get('fps_last') or 0)
+    frames = int(actual.get('frames') or 0)
+    has_video_samples = (afps > 0.0 or frames > 0 or float(actual.get('frame_interval_avg_ms') or 0) > 0.0)
+
+    if not has_video_samples:
+        issues.append('NO MEASUREMENTS: no displayed frames or timing samples were recorded')
+        anomalies = record.get('anomalies') or []
+        if anomalies:
+            issues.append(f'ANOMALIES LOGGED: {len(anomalies)} event(s)')
+        return issues
+
     if iw > 0 and aw > 0 and (aw < iw or ah < ih):
         issues.append(f'RESOLUTION MISMATCH: intended {iw}x{ih}, got {aw}x{ah}')
 
-    ifps = float(intended.get('fps') or 0)
-    afps = float(actual.get('fps_avg') or actual.get('fps_last') or 0)
     if ifps >= 30 and afps > 0 and afps < ifps * 0.85:
         issues.append(f'LOW FPS: intended {ifps:.0f} FPS, actual avg {afps:.1f} FPS')
 
@@ -47,7 +58,8 @@ def analyze_verdicts(record):
 
     rtt_avg = float(actual.get('input_ack_avg_ms') or 0)
     rtt_max = float(actual.get('input_ack_max_ms') or 0)
-    if rtt_avg >= 60.0 or rtt_max >= 150.0:
+    has_rtt = (rtt_avg > 0.0 or rtt_max > 0.0)
+    if has_rtt and (rtt_avg >= 60.0 or rtt_max >= 150.0):
         issues.append(f'INPUT LATENCY SPIKE: avg {rtt_avg:.1f} ms, max {rtt_max:.0f} ms')
 
     pkt_loss = int(actual.get('webrtc_packets_lost') or 0)
@@ -70,10 +82,11 @@ def analyze_verdicts(record):
         issues.append(f'ANOMALIES LOGGED: {len(anomalies)} event(s)')
 
     if not issues:
-        w_lbl = f'{aw}x{ah}' if aw > 0 else f'{iw}x{ih}'
+        w_lbl = f'{aw}x{ah}' if aw > 0 else 'res unavailable'
+        rtt_lbl = f'{rtt_avg:.1f}ms' if has_rtt else 'unavailable'
         issues.append(
-            f'OK: matched intended {w_lbl} @ {afps or ifps:.1f} FPS '
-            f'(jitter {jitter:.1f}ms, 0 freezes, input {rtt_avg:.1f}ms)'
+            f'OK: matched intended {w_lbl} @ {afps:.1f} FPS '
+            f'(jitter {jitter:.1f}ms, 0 freezes, input {rtt_lbl})'
         )
     return issues
 
@@ -87,17 +100,22 @@ def format_report_text(record):
     anomalies = record.get('anomalies') or []
     ts_str = record.get('timestamp') or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
+    has_rtt = (float(actual.get('input_ack_avg_ms') or 0) > 0.0 or float(actual.get('input_ack_max_ms') or 0) > 0.0)
+    ack_str = (
+        f'Ack avg {actual.get("input_ack_avg_ms", 0)}ms (max {actual.get("input_ack_max_ms", 0)}ms)'
+        if has_rtt else 'Ack unavailable'
+    )
     lines = [
         f'=== FarmBot5 Session Report ({record.get("build", "v6")}) ===',
-        f'Time: {ts_str} | Duration: {record.get("duration_sec", 0)}s | Source: {record.get("source", "?")} ({record.get("device_name", "unknown")})',
+        f'Time: {ts_str} | Session: {record.get("session_id", "?")} | Duration: {record.get("duration_sec", 0)}s | Source: {record.get("source", "?")} ({record.get("device_name", "unknown")})',
         '',
         '--- Intended vs Actual ---',
         f'Target / Link   : {intended.get("target", "?")} | Link: {actual.get("link") or host.get("link") or actual.get("transport", "?")}',
-        f'Resolution      : Intended {intended.get("width", "?")}x{intended.get("height", "?")} ({intended.get("quality", "?")}) -> Actual {actual.get("width", "?")}x{actual.get("height", "?")}',
+        f'Resolution      : Intended {intended.get("width", "?")}x{intended.get("height", "?")} ({intended.get("quality", "?")}) -> Actual {actual.get("width") or "unavailable"}x{actual.get("height") or "unavailable"}',
         f'Frame Rate      : Intended {intended.get("fps", "?")} FPS -> Actual avg {actual.get("fps_avg", 0)} FPS (last {actual.get("fps_last", 0)} FPS)',
         f'Codec / Backend : Intended {intended.get("codec", actual.get("codec", "?"))} -> Actual {actual.get("codec") or host.get("codec", "?")} ({actual.get("backend") or host.get("backend", "?")})',
         f'Frame Timing    : Avg {actual.get("frame_interval_avg_ms", 0)}ms | Max {actual.get("frame_interval_max_ms", 0)}ms | Jitter {actual.get("jitter_avg_ms", 0)}ms | Freezes(>=50ms): {actual.get("freezes", 0)}',
-        f'Input / Touch   : Mode {intended.get("touch_mode", "?")} | Ack avg {actual.get("input_ack_avg_ms", 0)}ms (max {actual.get("input_ack_max_ms", 0)}ms) | Coalesced moves: {actual.get("coalesced_moves", 0)} (host: {host.get("input_coalesced", 0)})',
+        f'Input / Touch   : Mode {intended.get("touch_mode", "?")} | {ack_str} | Coalesced moves: {actual.get("coalesced_moves", 0)} (host: {host.get("input_coalesced", 0)})',
     ]
     if actual.get('transport') == 'webrtc' or actual.get('webrtc_packets_lost') or actual.get('webrtc_jitter_buf_ms'):
         lines.append(
@@ -130,22 +148,38 @@ class SessionReportStore:
         self.dir = Path(root_dir) / 'session_reports'
         self.max_files = max(5, int(max_files))
         self._lock = threading.Lock()
-        self._last_host_metrics = {}
+        self._host_by_target = {}
+        self._host_by_session = {}
 
-    def record_host_metrics(self, target, metrics):
+    def record_host_metrics(self, target, metrics, session_id=''):
+        tgt = str(target or '').strip()
+        sid = str(session_id or '').strip()
+        snap = dict(metrics or {})
         with self._lock:
-            self._last_host_metrics[str(target or 'default')] = dict(metrics or {})
-            self._last_host_metrics['__latest__'] = dict(metrics or {})
+            if sid and tgt:
+                self._host_by_session[(sid, tgt)] = snap
+                if len(self._host_by_session) > 64:
+                    self._host_by_session.pop(next(iter(self._host_by_session)))
+            if tgt:
+                self._host_by_target[tgt] = snap
 
     def save(self, payload, build='6.0.0'):
         record = dict(payload or {})
         record['build'] = str(record.get('build') or build)
         record['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         record['saved_at'] = time.time()
-        tgt = str((record.get('intended') or {}).get('target') or '')
+        raw_sid = str(record.get('session_id') or '').strip()
+        sid = _safe_slug(raw_sid, '') if raw_sid else ''
+        if not sid:
+            sid = secrets.token_hex(4)
+            record['session_id'] = sid
+        tgt = str((record.get('intended') or {}).get('target') or '').strip()
         with self._lock:
-            if not record.get('host_metrics'):
-                hm = self._last_host_metrics.get(tgt) or self._last_host_metrics.get('__latest__') or {}
+            if not record.get('host_metrics') and tgt:
+                # Strict match by (session_id, target) or exact target only — NEVER cross-blame another monitor!
+                hm = self._host_by_session.get((raw_sid, tgt)) if raw_sid else None
+                if hm is None and not raw_sid:
+                    hm = self._host_by_target.get(tgt)
                 if hm:
                     record['host_metrics'] = dict(hm)
             record['verdicts'] = analyze_verdicts(record)
@@ -153,13 +187,14 @@ class SessionReportStore:
             self.dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             slug = _safe_slug(record.get('device_name') or record.get('source'), 'session')
-            base = f'session_{stamp}_{slug}'
+            uniq = secrets.token_hex(3)
+            base = f'session_{stamp}_{slug}_{sid}_{uniq}'
             txt_path = self.dir / f'{base}.txt'
             json_path = self.dir / f'{base}.json'
             txt_path.write_text(text, encoding='utf-8')
             json_path.write_text(json.dumps(record, indent=2), encoding='utf-8')
             self._prune_unlocked()
-            return {'ok': True, 'file': txt_path.name, 'path': str(txt_path), 'text': text, 'verdicts': record['verdicts']}
+            return {'ok': True, 'file': txt_path.name, 'path': str(txt_path), 'session_id': sid, 'text': text, 'verdicts': record['verdicts']}
 
     def _prune_unlocked(self):
         txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)

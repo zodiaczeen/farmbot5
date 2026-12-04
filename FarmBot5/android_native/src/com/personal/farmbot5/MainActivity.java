@@ -93,6 +93,9 @@ public class MainActivity extends Activity {
     private TextView setupReqStatusTv;
     private volatile int accessReqPollGen = 0;
     private volatile String apkDownloadBase = "";
+    private volatile String apkDownloadUrl = "";
+    private volatile String apkExpectedSha256 = "";
+    private volatile String apkUpdateSource = "cloud";
     private EditText urlInput;
     private TextView setupError;
     private FrameLayout fullscreenContainer;
@@ -1187,6 +1190,16 @@ public class MainActivity extends Activity {
         card.addView(connectBtn, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        Button standaloneUpdateBtn = makeCompactButton("Check / Update App (v" + getAppVersionName() + ")", Color.parseColor("#1D4E4A"), PANEL_LINE);
+        LinearLayout.LayoutParams suLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        suLp.topMargin = dp(10);
+        standaloneUpdateBtn.setOnClickListener(v -> {
+            Toast.makeText(this, "Checking for latest FarmBot 5 update...", Toast.LENGTH_SHORT).show();
+            checkForApkUpdate(true);
+        });
+        card.addView(standaloneUpdateBtn, suLp);
+
         if (!currentUrl.isEmpty()) {
             Button backBtn = makeCompactButton("Return to active dashboard", PANEL_BG, PANEL_LINE);
             LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
@@ -1753,7 +1766,7 @@ public class MainActivity extends Activity {
             org.json.JSONObject info = FarmBotApi.fetchApkVersion(this);
             if (info == null) {
                 if (manual) {
-                    runOnUiThread(() -> Toast.makeText(this, "Could not reach PC to check updates", Toast.LENGTH_SHORT).show());
+                    runOnUiThread(() -> Toast.makeText(this, "Could not reach update server — check your internet connection", Toast.LENGTH_LONG).show());
                 }
                 return;
             }
@@ -1761,7 +1774,13 @@ public class MainActivity extends Activity {
             boolean avail = info.optBoolean("available", false);
             String remoteName = info.optString("version_name", "");
             String dlBase = info.optString("download_base", "").trim();
+            String dlUrl = info.optString("download_url", "").trim();
+            String sha = info.optString("sha256", "").trim().toLowerCase(java.util.Locale.US);
+            String src = info.optString("source", "cloud").trim();
             if (!dlBase.isEmpty()) apkDownloadBase = dlBase;
+            if (!dlUrl.isEmpty()) apkDownloadUrl = dlUrl;
+            apkExpectedSha256 = sha;
+            apkUpdateSource = src;
             if (avail && remoteCode > getAppVersionCode()) {
                 runOnUiThread(() -> {
                     updateBannerText.setText("FarmBot " + remoteName + " APK available");
@@ -1847,48 +1866,43 @@ public class MainActivity extends Activity {
         }
         registerApkInstallReceiver();
         String pairedBase = FarmBotApi.getCleanBaseUrl(this);
-        String base = (apkDownloadBase != null && !apkDownloadBase.isEmpty()) ? apkDownloadBase : pairedBase;
-        String cookie = (!pairedBase.isEmpty() && pairedBase.equalsIgnoreCase(base)) ? FarmBotApi.getCookie(this) : "";
-        if (base.isEmpty()) {
-            // Unpaired manual update tap: discover any online PC first and then download!
-            Toast.makeText(this, "Finding latest APK on Cloudflare...", Toast.LENGTH_SHORT).show();
-            new Thread(() -> {
-                org.json.JSONObject info = FarmBotApi.fetchApkVersion(MainActivity.this);
-                String foundBase = info != null ? info.optString("download_base", "").trim() : "";
-                if (!foundBase.isEmpty()) {
-                    apkDownloadBase = foundBase;
-                    runOnUiThread(this::downloadApkUpdate);
-                } else {
-                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "No online PC available for APK update right now.", Toast.LENGTH_LONG).show());
-                }
-            }).start();
-            return;
-        }
+        String targetUrl = (apkDownloadUrl != null && !apkDownloadUrl.isEmpty())
+            ? apkDownloadUrl
+            : (!apkDownloadBase.isEmpty() ? (apkDownloadBase + "/api/apk/download") : FarmBotApi.CLOUD_APK_DOWNLOAD_URL);
+        String expectedSha = apkExpectedSha256 != null ? apkExpectedSha256 : "";
+        String cookie = (!pairedBase.isEmpty() && targetUrl.startsWith(pairedBase)) ? FarmBotApi.getCookie(this) : "";
         updateBanner.setVisibility(View.GONE);
-        Toast.makeText(this, "Downloading update...", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "cloud".equals(apkUpdateSource) ? "Downloading update from cloud..." : "Downloading update...", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             java.net.HttpURLConnection conn = null;
             PackageInstaller.Session session = null;
             try {
-                java.net.URL u = new java.net.URL(base + "/api/apk/download");
-                conn = (java.net.HttpURLConnection) u.openConnection();
-                conn.setConnectTimeout(10000);
-                conn.setReadTimeout(30000);
-                conn.setRequestMethod("GET");
-                if (!cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
+                conn = FarmBotApi.openGetFollowingRedirects(targetUrl, cookie, 12000, 45000);
                 int code = conn.getResponseCode();
                 if (code != 200) {
-                    throw new java.io.IOException("PC returned HTTP " + code);
+                    throw new java.io.IOException("Update server returned HTTP " + code);
                 }
                 java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+                java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
                 byte[] buf = new byte[16384];
                 try (java.io.InputStream in = conn.getInputStream()) {
                     int n;
-                    while ((n = in.read(buf)) > 0) baos.write(buf, 0, n);
+                    while ((n = in.read(buf)) > 0) {
+                        baos.write(buf, 0, n);
+                        md.update(buf, 0, n);
+                    }
                 }
                 byte[] apkBytes = baos.toByteArray();
                 if (apkBytes.length < 4096) {
                     throw new java.io.IOException("Downloaded APK is invalid (" + apkBytes.length + " bytes)");
+                }
+                if (!expectedSha.isEmpty()) {
+                    byte[] dig = md.digest();
+                    StringBuilder hex = new StringBuilder(64);
+                    for (byte b : dig) hex.append(String.format(java.util.Locale.US, "%02x", b & 0xFF));
+                    if (!expectedSha.equalsIgnoreCase(hex.toString())) {
+                        throw new java.io.IOException("APK checksum mismatch; aborting install");
+                    }
                 }
                 PackageInstaller pi = getPackageManager().getPackageInstaller();
                 PackageInstaller.SessionParams params = new PackageInstaller.SessionParams(

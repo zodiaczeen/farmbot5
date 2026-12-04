@@ -222,6 +222,23 @@ class MultiGamepadPool:
             self._last_btns[slot] = b
         return {'mode': 'xinput', 'slot': slot}
 
+    def _release_kbd_fallback(self):
+        if not self._held_keys:
+            return
+        keys = list(self._held_keys)
+        self._held_keys.clear()
+        if os.name != 'nt':
+            return
+        try:
+            import pyautogui as pg
+            for k in keys:
+                try:
+                    pg.keyUp(k)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def reset_slot(self, slot):
         """Neutralize all sticks/buttons on a slot without unplugging it from Windows (instant seat swap!)."""
         slot = max(1, min(self.max_slots, int(slot)))
@@ -233,27 +250,23 @@ class MultiGamepadPool:
                     pad.update()
                 except Exception:
                     pass
+            if slot == 1:
+                self._release_kbd_fallback()
             self._last_btns[slot] = 0
 
     def reset_all(self):
         for slot in range(1, self.max_slots + 1):
             self.reset_slot(slot)
-        if self._held_keys:
-            try:
-                import pyautogui as pg
-                for k in list(self._held_keys):
-                    pg.keyUp(k)
-            except Exception:
-                pass
-            self._held_keys.clear()
+        self._release_kbd_fallback()
 
     def unplug_all(self):
-        """Cleanly unplug all virtual Xbox 360 controllers when a Gaming Room session ends."""
+        """Cleanly unplug all virtual Xbox 360 controllers and release fallback keys when a Gaming Room ends."""
         with self._mgmt_lock:
             for slot in list(self._pads.keys()):
                 self._unplug_slot_unlocked(slot)
             if not self._pads:
                 self.mode = 'idle'
+        self._release_kbd_fallback()
 
     def _apply_kbd_fallback(self, b, lx, ly, rx, ry):
         if os.name != 'nt':

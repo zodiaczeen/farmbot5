@@ -619,6 +619,101 @@ class CaptureLifecycleTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_keyframe_request_never_restarts_shared_encoder_for_other_viewers(self):
+        from stream_runtime import _SharedVideoChannel
+        ch = object.__new__(_SharedVideoChannel)
+        ch.lock = threading.Lock()
+        ch._last_kf_req = 0.0
+        ch._state = {'gen': 0}
+        ch._active_encoder = Mock(spec=[])  # No in-band force_keyframe support
+        self.assertFalse(ch.request_keyframe())
+        self.assertEqual(ch._state['gen'], 0, 'Must never restart shared encoder when backend lacks in-band IDR')
+        # When encoder DOES support in-band force_keyframe, invoke it without incrementing gen
+        ch._last_kf_req = 0.0
+        enc_with_kf = Mock()
+        enc_with_kf.force_keyframe.return_value = True
+        ch._active_encoder = enc_with_kf
+        self.assertTrue(ch.request_keyframe())
+        enc_with_kf.force_keyframe.assert_called_once()
+        self.assertEqual(ch._state['gen'], 0)
+
+    def test_gamepad_kbd_fallback_releases_held_keys_on_slot_reset_and_room_end(self):
+        import gamepad_bridge as gb
+        pool = gb.MultiGamepadPool(max_slots=4)
+        pool._held_keys.add('space')
+        fake_pg = Mock()
+        with patch.dict('sys.modules', {'pyautogui': fake_pg}):
+            pool.reset_slot(1)
+        fake_pg.keyUp.assert_called_once_with('space')
+        self.assertFalse(pool._held_keys)
+        # Also test unplug_all (room shutdown)
+        pool._held_keys.add('w')
+        fake_pg.reset_mock()
+        with patch.dict('sys.modules', {'pyautogui': fake_pg}):
+            pool.unplug_all()
+        fake_pg.keyUp.assert_called_once_with('w')
+        self.assertFalse(pool._held_keys)
+
+    def test_reducing_room_seats_evicts_and_neutralizes_excess_players(self):
+        import tempfile
+        from gaming_room import GamingRoomManager
+        pool = Mock()
+        pool.prepare_slots.return_value = {'xinput_ready': True, 'plugged_slots': [1]}
+        pool.apply_slot_state.return_value = {'mode': 'xinput', 'slot': 1}
+        with tempfile.TemporaryDirectory() as td:
+            rm = GamingRoomManager(td, lambda p, d: d, lambda p, d: None, pool, lambda: [{'index': 0}])
+            rm.open_room('p1', 'Host', mode='multiplayer', max_slots=4)
+            rm.join_player('p2', 'P2')
+            rm.join_player('p3', 'P3')
+            rm.join_player('p4', 'P4')
+            self.assertEqual(rm.seat_for_device('p4'), 4)
+            # Reduce room from 4-player to 1-player single mode
+            rm.set_room_config(mode='single', max_slots=1)
+            self.assertEqual(rm.seat_for_device('p4'), 0)
+            pool.reset_slot.assert_any_call(4)
+            # Subsequent input from player 4 must NOT route to slot 4!
+            pool.apply_slot_state.reset_mock()
+            res = rm.route_gamepad('p4', {'buttons': 1})
+            self.assertTrue(res.get('spectator'))
+            pool.apply_slot_state.assert_not_called()
+
+    def test_session_report_zero_measurements_target_isolation_and_unique_files(self):
+        import tempfile
+        import session_report as sr
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.SessionReportStore(td, max_files=10)
+            # 1. Zero measurements must report NO MEASUREMENTS & unavailable ack (never OK 1080p60!)
+            r0 = store.save({
+                'source': 'browser', 'device_name': 'Web Browser', 'duration_sec': 5.0,
+                'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {},
+            })
+            self.assertIn('NO MEASUREMENTS', r0['text'])
+            self.assertNotIn('OK: matched intended', r0['text'])
+            self.assertIn('Ack unavailable', r0['text'])
+            # 2. Monitor 2 slow encoder (4 FPS) must NOT contaminate Monitor 1 report!
+            store.record_host_metrics('monitor:1', {'enc_fps': 4.0, 'backend': 'libx264'})
+            r1 = store.save({
+                'source': 'browser', 'device_name': 'Web Browser', 'duration_sec': 10.0,
+                'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'frames': 600},
+            })
+            self.assertNotIn('PC ENCODER SLOW', r1['text'])
+            self.assertNotIn('enc_fps=4.0', r1['text'])
+            # 3. Two reports saved in the same second for the same device must NOT overwrite each other!
+            r2 = store.save({
+                'source': 'browser', 'device_name': 'Web Browser', 'duration_sec': 10.0,
+                'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'frames': 600},
+            })
+            self.assertNotEqual(r1['file'], r2['file'])
+            self.assertEqual(len(store.list_reports(limit=10)), 3)
+
+    def test_browser_pointercancel_has_dedicated_non_tap_handler(self):
+        app_js = (Path(__file__).resolve().parent / 'web' / 'app.js').read_text(encoding='utf-8')
+        self.assertIn("surfaceEl.addEventListener('pointercancel', handlePointerCancel);", app_js)
+        self.assertIn('const handlePointerCancel = (e) => {', app_js)
+
 
 if __name__ == '__main__':
     unittest.main()

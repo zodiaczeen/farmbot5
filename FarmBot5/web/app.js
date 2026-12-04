@@ -3335,8 +3335,24 @@ function bindSurfaceGestures(surfaceEl) {
     }
   };
 
+  const handlePointerCancel = (e) => {
+    if (screenFingers.has(e.pointerId)) {
+      cancelScreenTouch();
+    }
+    activePointers.delete(e.pointerId);
+    clearTimeout(longPressTimer);
+    if (pinchState && activePointers.size < 2) pinchState = null;
+    const start = touchStartInfo;
+    touchStartInfo = null;
+    if (livePointerDown) {
+      livePointerDown = false;
+      const [cx, cy] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+      sendWsInput({ type: 'pup', x: cx, y: cy, button: start && start.mode === 'right' ? 'right' : 'left' });
+    }
+  };
+
   surfaceEl.addEventListener('pointerup', handlePointerEnd);
-  surfaceEl.addEventListener('pointercancel', handlePointerEnd);
+  surfaceEl.addEventListener('pointercancel', handlePointerCancel);
   surfaceEl.addEventListener('lostpointercapture', (e) => {
     if (screenFingers.has(e.pointerId)) cancelScreenTouch();
   });

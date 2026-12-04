@@ -208,6 +208,9 @@ public class FarmBotApi {
 
     public static final String DEFAULT_SYSTEM_SYNC_URL = "https://farmbot6-sync.zodiaczeen.workers.dev";
     public static final String DEFAULT_SYSTEM_SYNC_SECRET = "ipzzwmB5gvfbi3nWeF7A5fLK4Cokfvsu";
+    public static final String CLOUD_APK_META_URL = "https://github.com/zodiaczeen/farmbot5/releases/download/apk-latest/FarmBot5.apk.json";
+    public static final String CLOUD_APK_DOWNLOAD_URL = "https://github.com/zodiaczeen/farmbot5/releases/download/apk-latest/FarmBot5.apk";
+    public static final String CLOUD_APK_META_FALLBACK_URL = "https://raw.githubusercontent.com/zodiaczeen/farmbot5/v6-native/FarmBot5/FarmBot5.apk.json";
 
     public static class SystemPc {
         public String id;
@@ -472,6 +475,67 @@ public class FarmBotApi {
         }
     }
 
+    /**
+     * Opens an HTTP(S) GET connection following cross-host redirects (required for GitHub Release CDN).
+     * Never forwards cookies across a redirect to another host.
+     */
+    public static HttpURLConnection openGetFollowingRedirects(String urlStr, String cookie, int connectMs, int readMs) throws Exception {
+        String cur = urlStr;
+        String origHost = "";
+        try { origHost = new URL(urlStr).getHost(); } catch (Exception ignored) {}
+        for (int hop = 0; hop < 6; hop++) {
+            URL u = new URL(cur);
+            HttpURLConnection conn = (HttpURLConnection) u.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(connectMs);
+            conn.setReadTimeout(readMs);
+            conn.setRequestMethod("GET");
+            conn.setRequestProperty("User-Agent", "FarmBot5-Android");
+            if (cookie != null && !cookie.isEmpty() && origHost.equalsIgnoreCase(u.getHost())) {
+                conn.setRequestProperty("Cookie", cookie);
+            }
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.isEmpty()) {
+                    throw new java.io.IOException("Empty redirect from " + cur);
+                }
+                cur = new URL(u, loc).toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new java.io.IOException("Too many redirects");
+    }
+
+    private static JSONObject fetchCloudApkVersion() {
+        String[] metaUrls = new String[]{CLOUD_APK_META_URL, CLOUD_APK_META_FALLBACK_URL};
+        for (String mUrl : metaUrls) {
+            HttpURLConnection conn = null;
+            try {
+                conn = openGetFollowingRedirects(mUrl, "", 6000, 8000);
+                if (conn.getResponseCode() != 200) continue;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                JSONObject obj = new JSONObject(sb.toString());
+                int vCode = obj.optInt("version_code", 0);
+                if (vCode <= 0) continue;
+                obj.put("available", true);
+                obj.put("download_url", CLOUD_APK_DOWNLOAD_URL);
+                obj.put("source", "cloud");
+                return obj;
+            } catch (Exception ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }
+        return null;
+    }
+
     private static JSONObject fetchApkVersionFromBase(String base, String cookie) {
         if (base == null || base.isEmpty()) return null;
         String clean = base.trim().replaceAll("/+$", "");
@@ -479,8 +543,8 @@ public class FarmBotApi {
         try {
             URL url = new URL(clean + "/api/apk/version");
             conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(5000);
-            conn.setReadTimeout(5000);
+            conn.setConnectTimeout(4500);
+            conn.setReadTimeout(4500);
             conn.setRequestMethod("GET");
             if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
             if (conn.getResponseCode() != 200) return null;
@@ -491,6 +555,8 @@ public class FarmBotApi {
             }
             JSONObject obj = new JSONObject(sb.toString());
             obj.put("download_base", clean);
+            obj.put("download_url", clean + "/api/apk/download");
+            obj.put("source", "pc");
             return obj;
         } catch (Exception ignored) {
             return null;
@@ -500,33 +566,49 @@ public class FarmBotApi {
     }
 
     /**
-     * Works whether paired into a PC OR completely unpaired!
-     * Checks active PC first, then automatically queries online PCs on Cloudflare to pick the newest signed APK.
+     * Standalone app self-updater: works for brand-new users with ZERO PCs paired and ZERO PCs online!
+     * Always checks the public Cloud Release CDN first, then optionally checks paired/online PCs
+     * and returns whichever verified build has the highest version_code.
      */
     public static JSONObject fetchApkVersion(Context ctx) {
-        String base = getCleanBaseUrl(ctx);
-        String cookie = getCookie(ctx);
         JSONObject best = null;
         int bestCode = -1;
+
+        // 1. Standalone Cloud Release CDN (works completely independently without any PC!)
+        JSONObject cloud = fetchCloudApkVersion();
+        if (cloud != null && cloud.optBoolean("available", false)) {
+            best = cloud;
+            bestCode = cloud.optInt("version_code", 0);
+        }
+
+        // 2. Active paired PC (optional — wins if PC is running an even newer local dev build)
+        String base = getCleanBaseUrl(ctx);
+        String cookie = getCookie(ctx);
         if (!base.isEmpty()) {
             JSONObject cur = fetchApkVersionFromBase(base, cookie);
             if (cur != null && cur.optBoolean("available", false)) {
-                best = cur;
-                bestCode = cur.optInt("version_code", 0);
+                int code = cur.optInt("version_code", 0);
+                if (code > bestCode) {
+                    best = cur;
+                    bestCode = code;
+                }
             }
         }
-        // Also check online PCs from Cloudflare directory so unpaired phones (or phones on an older PC) can ALWAYS upgrade!
-        java.util.List<SystemPc> pcs = fetchSystemPcs(ctx);
-        if (pcs != null) {
-            for (SystemPc pc : pcs) {
-                if (pc == null || pc.url == null || !pc.url.startsWith("https://")) continue;
-                if (!base.isEmpty() && pc.url.equalsIgnoreCase(base)) continue;
-                JSONObject cand = fetchApkVersionFromBase(pc.url, "");
-                if (cand != null && cand.optBoolean("available", false)) {
-                    int code = cand.optInt("version_code", 0);
-                    if (code > bestCode) {
-                        best = cand;
-                        bestCode = code;
+
+        // 3. Other online PCs in Cloudflare directory (optional fallback/mirror)
+        if (best == null) {
+            java.util.List<SystemPc> pcs = fetchSystemPcs(ctx);
+            if (pcs != null) {
+                for (SystemPc pc : pcs) {
+                    if (pc == null || pc.url == null || !pc.url.startsWith("https://")) continue;
+                    if (!base.isEmpty() && pc.url.equalsIgnoreCase(base)) continue;
+                    JSONObject cand = fetchApkVersionFromBase(pc.url, "");
+                    if (cand != null && cand.optBoolean("available", false)) {
+                        int code = cand.optInt("version_code", 0);
+                        if (code > bestCode) {
+                            best = cand;
+                            bestCode = code;
+                        }
                     }
                 }
             }

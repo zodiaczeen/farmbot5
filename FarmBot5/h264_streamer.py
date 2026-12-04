@@ -238,7 +238,7 @@ class H264Encoder:
         # so cellular links (AirFiber -> Cloudflare -> Airtel 4G/5G) get uniform ~8KB frames & zero bufferbloat!
         self.maxrate = int(self.bitrate * 1.3) if self.is_lan else self.bitrate
         self.bufsize = max(500, int(self.bitrate * (0.45 if self.is_lan else 0.30)))
-        self.gop = max(self.fps, min(180, self.fps * 3))
+        self.gop = max(self.fps, min(120, self.fps * 2))
         self.closed = False
         self.start_ts = time.monotonic()
         self._pts_queue = collections.deque(maxlen=128)
