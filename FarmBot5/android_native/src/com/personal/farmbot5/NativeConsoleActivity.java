@@ -160,6 +160,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile String p2pPeerDesc = "";
     private boolean userPickedQuality = false;
     private Button fpsBtnRef;
+    private Button endGameBtnRef;
+    private boolean userToggledVpadManually = false;
+    private android.hardware.input.InputManager.InputDeviceListener inputDeviceListener;
     private final java.util.List<String> diagAnomalies = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
     private final Runnable diagPingTask = new Runnable() {
         @Override public void run() {
@@ -310,6 +313,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         loadSessionPermissions();
         if (gamingMode) {
             announceGamingControllerReady();
+            registerGamepadHotplugListener();
         }
     }
 
@@ -536,6 +540,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             }, "FarmBot6-MoveM2").start();
         });
         hudBar.addView(hudPairRow(statsBtn, moveM2Btn));
+
+        endGameBtnRef = hudBtn("End Game", Color.parseColor("#991B1B"));
+        endGameBtnRef.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
+        endGameBtnRef.setOnClickListener(v -> showEndGameDialog());
+        hudBar.addView(endGameBtnRef);
 
         penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#251D38"));
         penModeBtnRef.setOnClickListener(v -> {
@@ -1220,6 +1229,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (touchModeBtnRef != null) touchModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
                     if (kbToggleBtnRef != null) kbToggleBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
                     if (seatsBtnRef != null) seatsBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
+                    if (endGameBtnRef != null) endGameBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
                     if (!allowBotControl && currentTarget.startsWith("emu:")) {
                         switchStream("monitor:0", currentQuality);
                     }
@@ -2077,17 +2087,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 String base = resolveFastStreamBase(primaryBase);
                 usedLan = isPrivateLanUrl(base);
                 activeStreamIsLan = usedLan;
-                if (gamingMode && !usedLan && !userPickedQuality
-                    && ("1080u".equals(currentQuality) || "1080".equals(currentQuality))) {
-                    currentQuality = "900"; // Crisp 1600x900 anti-bufferbloat WAN Gaming preset
-                }
+                // Compute effective quality locally so LAN ALWAYS stays native 1920x1080 (zero resize!)
+                // while WAN Gaming automatically uses crisp 900p anti-bufferbloat preset!
+                final String effQuality = (gamingMode && !usedLan && !userPickedQuality
+                    && ("1080u".equals(currentQuality) || "1080".equals(currentQuality)))
+                    ? "900" : currentQuality;
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
                 String host = u.getHost();
                 int port = u.getPort();
                 if (port <= 0) port = tls ? 443 : 80;
                 String wsPath = "/ws/stream?target=" + URLEncoder.encode(currentTarget, "UTF-8")
-                    + "&quality=" + URLEncoder.encode(currentQuality, "UTF-8")
+                    + "&quality=" + URLEncoder.encode(effQuality, "UTF-8")
                     + "&fps=" + currentFps + "&codec=" + preferredCodec
                     + (gamingMode ? "&gaming=1" : "");
 
@@ -2162,8 +2173,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 }
 
                 // Lazily configure hardware MediaCodec once stream_info tells us exact active codec (HEVC or H.264)
-                int initW = "720".equals(currentQuality) ? 1280 : ("900".equals(currentQuality) ? 1600 : 1920);
-                int initH = "720".equals(currentQuality) ? 720 : ("900".equals(currentQuality) ? 900 : 1080);
+                int initW = "720".equals(effQuality) ? 1280 : ("900".equals(effQuality) ? 1600 : 1920);
+                int initH = "720".equals(effQuality) ? 720 : ("900".equals(effQuality) ? 900 : 1080);
                 String negotiatedCodec = preferredCodec;
                 String negotiatedBackend = "";
                 final java.util.concurrent.atomic.AtomicBoolean feederSeenKey =
@@ -2382,7 +2393,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 }
                             });
                             p2pClient = client;
-                            client.startAsync(currentTarget, currentQuality, currentFps, negotiatedCodec, gamingMode);
+                            client.startAsync(currentTarget, effQuality, currentFps, negotiatedCodec, gamingMode);
                         }
 
                         // Stage 3: Hardware SurfaceFlinger VSync Drain Thread:
@@ -3327,6 +3338,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
         if (currentTarget.startsWith("monitor:") && (allowPcControl || allowGamingBuddy) && isGamepadSource(event.getSource())) {
+            if (gamingMode && virtualPadVisible && !userToggledVpadManually) {
+                setVirtualPadVisible(false);
+            }
             int kc = event.getKeyCode();
             boolean down = (event.getAction() == KeyEvent.ACTION_DOWN);
             boolean up = (event.getAction() == KeyEvent.ACTION_UP);
@@ -3357,6 +3371,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         if (currentTarget.startsWith("monitor:") && (allowPcControl || allowGamingBuddy)
                 && ev.getAction() == MotionEvent.ACTION_MOVE
                 && (ev.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+            if (gamingMode && virtualPadVisible && !userToggledVpadManually) {
+                setVirtualPadVisible(false);
+            }
             gpLx = deadzone(ev.getAxisValue(MotionEvent.AXIS_X));
             gpLy = deadzone(ev.getAxisValue(MotionEvent.AXIS_Y));
             float rx = ev.getAxisValue(MotionEvent.AXIS_Z);
@@ -3396,7 +3413,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         try {
             for (int id : InputDevice.getDeviceIds()) {
                 InputDevice dev = InputDevice.getDevice(id);
-                if (dev == null) continue;
+                if (dev == null || dev.isVirtual()) continue;
                 int src = dev.getSources();
                 if ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
                         || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
@@ -3407,14 +3424,81 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         return "";
     }
 
+    private void setVirtualPadVisible(boolean show) {
+        virtualPadVisible = show;
+        uiHandler.post(() -> {
+            if (virtualPadOverlay != null) {
+                virtualPadOverlay.setVisibility(virtualPadVisible ? View.VISIBLE : View.GONE);
+            }
+            if (vpadBtnRef != null) {
+                vpadBtnRef.setBackground(pillBg(
+                    Color.parseColor(virtualPadVisible ? "#6D28D9" : "#251D38"),
+                    Color.parseColor("#4C3B6E"), 8));
+            }
+        });
+    }
+
+    private void registerGamepadHotplugListener() {
+        try {
+            android.hardware.input.InputManager im =
+                (android.hardware.input.InputManager) getSystemService(INPUT_SERVICE);
+            if (im == null) return;
+            inputDeviceListener = new android.hardware.input.InputManager.InputDeviceListener() {
+                private void syncPadVisibility() {
+                    if (!gamingMode || userToggledVpadManually) return;
+                    String phys = detectPhysicalGamepadName();
+                    boolean shouldShow = phys.isEmpty();
+                    if (shouldShow != virtualPadVisible) {
+                        setVirtualPadVisible(shouldShow);
+                        uiHandler.post(() -> Toast.makeText(
+                            NativeConsoleActivity.this,
+                            shouldShow ? "No controller detected — on-screen pad shown"
+                                : ("Controller active (" + phys + ") — overlay hidden"),
+                            Toast.LENGTH_SHORT
+                        ).show());
+                    }
+                }
+                @Override public void onInputDeviceAdded(int deviceId) { syncPadVisibility(); }
+                @Override public void onInputDeviceRemoved(int deviceId) { syncPadVisibility(); }
+                @Override public void onInputDeviceChanged(int deviceId) { syncPadVisibility(); }
+            };
+            im.registerInputDeviceListener(inputDeviceListener, uiHandler);
+        } catch (Exception ignored) {}
+    }
+
+    private void showEndGameDialog() {
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("End Game")
+            .setMessage("Close the running PC game immediately and restore Monitor 1 + native RTX settings?")
+            .setPositiveButton("Close Game Now", (d, w) -> sendCloseActiveGame(false))
+            .setNeutralButton("Close Game & Exit", (d, w) -> sendCloseActiveGame(true))
+            .setNegativeButton("Cancel", null)
+            .show();
+    }
+
+    private void sendCloseActiveGame(final boolean exitFullscreen) {
+        Toast.makeText(this, "Closing game & restoring Monitor 1...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("end_session", exitFullscreen);
+                FarmBotApi.postJson(NativeConsoleActivity.this, "/api/gaming/close-game", body);
+                uiHandler.post(() -> {
+                    Toast.makeText(NativeConsoleActivity.this,
+                        "Game closed & Monitor 1 restored!", Toast.LENGTH_SHORT).show();
+                    if (exitFullscreen) finish();
+                });
+            } catch (Exception e) {
+                uiHandler.post(() -> Toast.makeText(NativeConsoleActivity.this,
+                    "End game error: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        }, "FarmBot6-CloseGame").start();
+    }
+
     private void announceGamingControllerReady() {
         final String phys = detectPhysicalGamepadName();
-        // Auto-show translucent On-Screen Virtual Xbox Pad if player has no physical Bluetooth/USB-C gamepad!
-        if (phys.isEmpty()) {
-            virtualPadVisible = true;
-            if (virtualPadOverlay != null) virtualPadOverlay.setVisibility(View.VISIBLE);
-            if (vpadBtnRef != null) vpadBtnRef.setBackground(pillBg(Color.parseColor("#6D28D9"), Color.parseColor("#4C3B6E"), 8));
-        }
+        // Strictly hide on-screen overlay when phone has a physical controller; ONLY show on phones without one!
+        setVirtualPadVisible(phys.isEmpty());
         new Thread(() -> {
             try {
                 JSONObject body = new JSONObject();
@@ -3427,15 +3511,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void toggleVirtualGamepad() {
-        virtualPadVisible = !virtualPadVisible;
-        if (virtualPadOverlay != null) {
-            virtualPadOverlay.setVisibility(virtualPadVisible ? View.VISIBLE : View.GONE);
-        }
-        if (vpadBtnRef != null) {
-            vpadBtnRef.setBackground(pillBg(
-                Color.parseColor(virtualPadVisible ? "#6D28D9" : "#251D38"),
-                Color.parseColor("#4C3B6E"), 8));
-        }
+        userToggledVpadManually = true;
+        setVirtualPadVisible(!virtualPadVisible);
     }
 
     private void triggerPhoneRumble(int largeMotor, int smallMotor) {
@@ -3678,6 +3755,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     @Override
     protected void onDestroy() {
+        if (inputDeviceListener != null) {
+            try {
+                android.hardware.input.InputManager im =
+                    (android.hardware.input.InputManager) getSystemService(INPUT_SERVICE);
+                if (im != null) im.unregisterInputDeviceListener(inputDeviceListener);
+            } catch (Exception ignored) {}
+            inputDeviceListener = null;
+        }
         if (altHeld) sendMod("alt", false);
         stopStream();
         stopAudio();

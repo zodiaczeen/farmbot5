@@ -246,6 +246,8 @@ class GamingRoomManager:
         self.remote_gpu_boost = True
         self._gpu_prof = None
         self._watch_gen = 0
+        self._tracked_pids = set()
+        self._tracked_exe = ''
 
         # Players: device_id -> dict
         self.players = {}
@@ -711,9 +713,10 @@ class GamingRoomManager:
                     self.game_pid = proc_pid
                     self._watch_gen += 1
                     my_watch_gen = self._watch_gen
-                tracked = {'pids': set(), 'hwnds': set(), 'seen_game': False}
-                if proc_pid:
-                    tracked['pids'].add(proc_pid)
+                    self._tracked_pids = {proc_pid} if proc_pid else set()
+                    exe_cand = Path(resolved_target).name if resolved_target else p.name
+                    self._tracked_exe = exe_cand if exe_cand.lower().endswith('.exe') else ''
+                tracked = {'pids': set(self._tracked_pids), 'hwnds': set(), 'seen_game': False}
                 game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
 
                 def _relocate():
@@ -740,6 +743,8 @@ class GamingRoomManager:
                             tracked['hwnds'].add(hwnd)
                             if wpid:
                                 tracked['pids'].add(wpid)
+                                with self.lock:
+                                    self._tracked_pids.add(wpid)
                             tracked['seen_game'] = True
                             if _is_on_monitor(wrect, target_mon):
                                 moved_hwnds[hwnd] = time.monotonic()
@@ -910,6 +915,78 @@ class GamingRoomManager:
         snap = self.snapshot()
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return {'ok': bool(res.get('ok', True)), 'changed': bool(res.get('changed', False)), 'room': snap}
+
+    def close_active_game(self, end_session=False):
+        """Instantly close the running remote game process tree and restore Monitor 1 + Native RTX."""
+        safe_skip_exes = {
+            'explorer.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'conhost.exe',
+            'steam.exe', 'epicgameslauncher.exe', 'farmbot5.exe', 'python.exe', 'pythonw.exe',
+        }
+        with self.lock:
+            self._watch_gen += 1
+            pids = set(self._tracked_pids)
+            if self.game_pid:
+                pids.add(self.game_pid)
+            exe_name = str(self._tracked_exe or '').strip()
+            gn = str(self.game_name or '').strip()
+            self.game_pid = 0
+            self._tracked_pids.clear()
+            self._tracked_exe = ''
+
+        killed = 0
+        if os.name == 'nt':
+            cnw = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+            game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
+            if game_tokens:
+                try:
+                    for _, (wpid, wtitle, wrect) in _enum_visible_top_windows().items():
+                        if wpid and _is_candidate_game_window(wtitle, wrect, gn) and any(tok in wtitle.lower() for tok in game_tokens):
+                            pids.add(wpid)
+                except Exception:
+                    pass
+            for pid in sorted(pids):
+                if not pid or pid == os.getpid():
+                    continue
+                try:
+                    r = subprocess.run(
+                        ['taskkill', '/F', '/T', '/PID', str(int(pid))],
+                        capture_output=True, timeout=3, creationflags=cnw,
+                    )
+                    if r.returncode == 0:
+                        killed += 1
+                except Exception:
+                    pass
+            if exe_name and exe_name.lower().endswith('.exe') and exe_name.lower() not in safe_skip_exes:
+                try:
+                    r = subprocess.run(
+                        ['taskkill', '/F', '/T', '/IM', exe_name],
+                        capture_output=True, timeout=3, creationflags=cnw,
+                    )
+                    if r.returncode == 0:
+                        killed += 1
+                except Exception:
+                    pass
+            try:
+                import fast_capture as _fc
+                _fc.restore_primary_monitor()
+            except Exception:
+                pass
+            try:
+                self._gpu_profile().restore()
+            except Exception:
+                pass
+
+        if end_session:
+            res = self.end_room()
+            res['killed'] = killed
+            return res
+
+        with self.lock:
+            if self.active and self.state == 'playing':
+                self.state = 'lobby'
+            snap = self.snapshot()
+        self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
+        return {'ok': True, 'killed': killed, 'room': snap}
 
     def restore_gpu_profile(self):
         """Manually restore native NVIDIA RTX + Windows Power Plan settings."""

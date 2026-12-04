@@ -65,7 +65,7 @@ def capture_error(operation):
 
 
 def reset_capture():
-    """Discard failed DXGI probes after a display/session transition."""
+    """Discard stale DXGI handles and refresh dxcam's DXFactory after a display/primary transition."""
     with _DXGI_LOCK:
         for cam in _DXGI_CAMS.values():
             try:
@@ -74,7 +74,19 @@ def reset_capture():
                 pass
         _DXGI_CAMS.clear()
         _DXGI_LAST.clear()
-        _DXGI_FAILED.clear()
+        _DXGI_RETRY_AT.clear()
+        try:
+            import dxcam
+            old_f = getattr(dxcam, '__factory', None)
+            if old_f is not None and hasattr(old_f, 'clean_up'):
+                try:
+                    old_f.clean_up()
+                except Exception:
+                    pass
+            if hasattr(dxcam, 'DXFactory'):
+                dxcam.__factory = dxcam.DXFactory()
+        except Exception:
+            pass
 
 
 def set_stream_display_awake(delta):
@@ -97,57 +109,91 @@ def set_stream_display_awake(delta):
 _DXGI_LOCK = threading.Lock()
 _DXGI_CAMS = {}
 _DXGI_LAST = {}
-_DXGI_FAILED = set()
+_DXGI_RETRY_AT = {}
 
 
 class POINT(ctypes.Structure):
     _fields_ = [('x', wt.LONG), ('y', wt.LONG)]
 
 
+def _refresh_dxcam_factory_unlocked():
+    try:
+        import dxcam
+        old_f = getattr(dxcam, '__factory', None)
+        if old_f is not None and hasattr(old_f, 'clean_up'):
+            try:
+                old_f.clean_up()
+            except Exception:
+                pass
+        if hasattr(dxcam, 'DXFactory'):
+            dxcam.__factory = dxcam.DXFactory()
+            return dxcam.__factory
+    except Exception:
+        pass
+    return None
+
+
 def _get_dxcam(mon_idx):
-    """Lazily initialize DXGI Desktop Duplication across ALL GPUs (Optimus Intel UHD + RTX 3050)."""
-    if os.name != 'nt' or mon_idx in _DXGI_FAILED:
+    """Lazily initialize DXGI Desktop Duplication across ALL GPUs (Optimus Intel UHD + RTX 3050).
+
+    Uses a 2.0s retry cooldown (never a permanent ban) and refreshes dxcam.__factory when Windows
+    invalidates DXGI outputs after a Primary Display switch or fullscreen DirectX mode change!
+    """
+    if os.name != 'nt':
         return None
     mon_idx = int(mon_idx)
+    now = time.monotonic()
     with _DXGI_LOCK:
         if mon_idx in _DXGI_CAMS:
             return _DXGI_CAMS[mon_idx]
-        if mon_idx in _DXGI_FAILED:
+        if now < _DXGI_RETRY_AT.get(mon_idx, 0.0):
             return None
         try:
             import dxcam
-            # Match Windows display device name & DesktopCoordinates directly from DXGI output descriptors.
-            # (dxcam.output_info() omits DeviceName like \\.\DISPLAY5, so query __factory.outputs directly!)
             monitors = list_monitors()
+            if not (0 <= mon_idx < len(monitors)):
+                return None
             mon = monitors[mon_idx]
             wanted_dev = (mon.get('device') or '').lower()
             wanted_rect = (mon['x'], mon['y'], mon['x'] + mon['width'], mon['y'] + mon['height'])
-            probes = []
-            factory = getattr(dxcam, '__factory', None)
-            if factory is not None and hasattr(factory, 'outputs'):
-                for di, outs in enumerate(factory.outputs):
-                    for oi, out in enumerate(outs):
-                        try:
-                            desc = out.desc
-                            dname = str(desc.DeviceName).lower()
-                            r = desc.DesktopCoordinates
-                            rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
-                            if (wanted_dev and dname == wanted_dev) or rect == wanted_rect:
-                                probes.append((di, oi))
-                        except Exception:
-                            continue
-            for dev_idx, out_idx in probes:
-                try:
-                    cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
-                    if cam is not None:
-                        _DXGI_CAMS[mon_idx] = cam
-                        return cam
-                except Exception:
-                    continue
-            _DXGI_FAILED.add(mon_idx)
+
+            def _try_attach():
+                probes = []
+                factory = getattr(dxcam, '__factory', None)
+                if factory is not None and hasattr(factory, 'outputs'):
+                    for di, outs in enumerate(factory.outputs):
+                        for oi, out in enumerate(outs):
+                            try:
+                                desc = out.desc
+                                dname = str(desc.DeviceName).lower()
+                                r = desc.DesktopCoordinates
+                                rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                                if (wanted_dev and dname == wanted_dev) or rect == wanted_rect:
+                                    probes.append((di, oi))
+                            except Exception:
+                                continue
+                for dev_idx, out_idx in probes:
+                    try:
+                        cam = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
+                        if cam is not None:
+                            return cam
+                    except Exception:
+                        continue
+                return None
+
+            cam = _try_attach()
+            if cam is None:
+                # Refresh stale DXFactory (e.g. right after ChangeDisplaySettingsExW) and retry once!
+                _refresh_dxcam_factory_unlocked()
+                cam = _try_attach()
+            if cam is not None:
+                _DXGI_CAMS[mon_idx] = cam
+                _DXGI_RETRY_AT.pop(mon_idx, None)
+                return cam
+            _DXGI_RETRY_AT[mon_idx] = time.monotonic() + 2.0
             return None
         except Exception:
-            _DXGI_FAILED.add(mon_idx)
+            _DXGI_RETRY_AT[mon_idx] = time.monotonic() + 2.0
             return None
 
 
@@ -175,8 +221,15 @@ def capture_monitor_dxgi_bgra(mon_idx=0):
         return _DXGI_LAST.get(int(mon_idx))
     except Exception:
         with _DXGI_LOCK:
-            _DXGI_CAMS.pop(int(mon_idx), None)
+            old = _DXGI_CAMS.pop(int(mon_idx), None)
+            if old is not None:
+                try:
+                    old.release()
+                except Exception:
+                    pass
             _DXGI_LAST.pop(int(mon_idx), None)
+            # Short 0.5s cooldown so DXGI auto-heals immediately after DX12 fullscreen flip/access-lost!
+            _DXGI_RETRY_AT[int(mon_idx)] = time.monotonic() + 0.5
         return None
 
 

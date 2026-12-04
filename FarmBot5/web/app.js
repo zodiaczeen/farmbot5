@@ -4613,6 +4613,7 @@ function renderGamingRoom(rm, isAdmin) {
   if ($('grEnterFsBtn')) $('grEnterFsBtn').hidden = !rm.active;
   if ($('grStartGameBtn')) $('grStartGameBtn').hidden = !rm.active;
   if ($('grEndRoomBtn')) $('grEndRoomBtn').hidden = !rm.active;
+  if ($('grCloseGameBtn')) $('grCloseGameBtn').hidden = !(rm.active && rm.state === 'playing');
   if ($('grRestorePrimaryBtn')) $('grRestorePrimaryBtn').hidden = !rm.primary_swapped;
   if ($('grRestoreGpuBtn')) $('grRestoreGpuBtn').hidden = !rm.gpu_profile_active;
   if ($('grRemoteGpuBoost') && typeof rm.remote_gpu_boost === 'boolean') $('grRemoteGpuBoost').checked = rm.remote_gpu_boost;
@@ -4957,6 +4958,10 @@ $('grStartGameBtn')?.addEventListener('click', async () => {
     await loadGamingRoom(true);
     openGamingFullscreen();
   }
+});
+$('grCloseGameBtn')?.addEventListener('click', async () => {
+  await post('/api/gaming/close-game', { end_session: false }, 'Game closed instantly & Monitor 1 restored!');
+  loadGamingRoom(true);
 });
 $('grEndRoomBtn')?.addEventListener('click', async () => {
   await post('/api/gaming/end', {}, 'Gaming Room ended & virtual Xbox controllers unplugged');

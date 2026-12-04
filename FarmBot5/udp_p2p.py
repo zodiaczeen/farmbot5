@@ -398,8 +398,11 @@ class UdpP2pSession:
                 au = pkt[5:]
                 self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
                 dgrams = encode_video_frame_packets(self.token_prefix, self._frame_id, is_key, ts_ms, au)
-                for dg in dgrams:
+                pace = len(dgrams) > 8
+                for idx_d, dg in enumerate(dgrams):
                     self._send_raw(dg)
+                    if pace and (idx_d & 7) == 7:
+                        time.sleep(0.0003)
         finally:
             try:
                 sub.close()

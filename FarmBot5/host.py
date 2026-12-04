@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 631
-APK_VERSION_NAME = '6.0.0-alpha32'
+APK_VERSION_CODE = 632
+APK_VERSION_NAME = '6.0.0-alpha33'
 _WOL_CACHE = None
 
 
@@ -4469,6 +4469,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/gaming/restore-gpu-profile':
                     self.send(200, rm.restore_gpu_profile())
                     return
+                if path == '/api/gaming/close-game':
+                    self.send(200, rm.close_active_game(end_session=bool(b.get('end_session', False))))
+                    return
                 if path == '/api/gaming/assign-seat':
                     self.send(200, rm.assign_seat(b.get('device_id', ''), b.get('seat', 0)))
                     return
@@ -5174,9 +5177,10 @@ class Handler(BaseHTTPRequestHandler):
             c.session_reports().record_host_metrics(state['target'], host_last_st, session_id=stream_sid)
             if dur < 3.0 or float(host_last_st.get('enc_fps') or 0) <= 0.0:
                 return
-            q_dim = {'360': (640, 360), '720': (1280, 720), '1080': (1920, 1080), '1080u': (1920, 1080)}.get(
-                state['quality'], (1920, 1080)
-            )
+            q_dim = {
+                '360': (640, 360), '720': (1280, 720), '900': (1600, 900),
+                '1080': (1920, 1080), '1080u': (1920, 1080),
+            }.get(state['quality'], (1920, 1080))
             snap_st = dict(host_last_st)
             snap_errs = list(host_errors[:15])
             snap_payload = {

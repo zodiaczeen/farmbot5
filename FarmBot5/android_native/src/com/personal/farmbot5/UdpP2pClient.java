@@ -282,30 +282,39 @@ public class UdpP2pClient {
             if (tokenBytes == null || tokenBytes.length < 16) return;
             tokenPrefix = Arrays.copyOf(tokenBytes, 8);
 
-            final List<Object[]> candidates = new ArrayList<>();
+            final List<Object[]> lanCandidates = new ArrayList<>();
+            final List<Object[]> pubCandidates = new ArrayList<>();
             int hostLocalPort = resp.optInt("host_port", 0);
             JSONArray lanArr = resp.optJSONArray("host_lan_ips");
             if (lanArr != null && hostLocalPort > 0) {
                 for (int i = 0; i < lanArr.length(); i++) {
                     String lip = lanArr.optString(i, "");
                     if (!lip.isEmpty()) {
-                        try { candidates.add(new Object[]{InetAddress.getByName(lip), hostLocalPort}); } catch (Exception ignored) {}
+                        try { lanCandidates.add(new Object[]{InetAddress.getByName(lip), hostLocalPort}); } catch (Exception ignored) {}
                     }
                 }
             }
             String pubIp = resp.optString("host_public_ip", "");
             int pubPort = resp.optInt("host_public_port", 0);
             if (!pubIp.isEmpty() && pubPort > 0) {
-                try { candidates.add(new Object[]{InetAddress.getByName(pubIp), pubPort}); } catch (Exception ignored) {}
+                try { pubCandidates.add(new Object[]{InetAddress.getByName(pubIp), pubPort}); } catch (Exception ignored) {}
             }
-            if (candidates.isEmpty()) return;
+            if (lanCandidates.isEmpty() && pubCandidates.isEmpty()) return;
 
             final byte[] helloPkt = buildPacket(PKT_HELLO, tokenBytes);
             Thread puncher = new Thread(() -> {
-                long endPunch = System.currentTimeMillis() + 2600L;
+                long startPunch = System.currentTimeMillis();
+                long endPunch = startPunch + 2600L;
                 while (!closed.get() && !active.get() && System.currentTimeMillis() < endPunch) {
-                    for (Object[] c : candidates) {
+                    long elapsed = System.currentTimeMillis() - startPunch;
+                    for (Object[] c : lanCandidates) {
                         sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
+                    }
+                    // Give direct LAN 350ms head start before punching public IP so LAN never NAT-hairpins via ISP!
+                    if (lanCandidates.isEmpty() || elapsed >= 350L) {
+                        for (Object[] c : pubCandidates) {
+                            sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
+                        }
                     }
                     try { Thread.sleep(100); } catch (InterruptedException ignored) { break; }
                 }

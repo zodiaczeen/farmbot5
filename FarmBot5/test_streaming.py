@@ -955,6 +955,31 @@ class CaptureLifecycleTests(unittest.TestCase):
             self.assertNotIn(rgp.NV_FRL_FPS_ID, fake_driver)
             self.assertNotIn(rgp.NV_PRERENDER_LIMIT_ID, fake_driver)
 
+    def test_fast_capture_dxgi_uses_retry_cooldown_not_permanent_ban(self):
+        import fast_capture as fc
+        self.assertIsInstance(fc._DXGI_RETRY_AT, dict)
+        fc._DXGI_RETRY_AT[99] = 999999999.0
+        fc.reset_capture()
+        self.assertNotIn(99, fc._DXGI_RETRY_AT)
+
+    def test_gaming_room_close_active_game_restores_state(self):
+        import tempfile
+        import gaming_room as gr
+        class _FakePool:
+            def set_rumble_callback(self, cb): pass
+            def prepare_slots(self, n): return {'xinput_ready': True, 'plugged_slots': list(range(1, n + 1))}
+            def unplug_all(self): pass
+            def status(self): return {'xinput_ready': True, 'plugged_slots': []}
+        with tempfile.TemporaryDirectory() as td:
+            rm = gr.GamingRoomManager(td, lambda p, d: d, lambda p, v: None, _FakePool(), lambda: [])
+            rm.open_room('admin1')
+            rm.state = 'playing'
+            rm.game_pid = 0
+            res = rm.close_active_game(end_session=False)
+            self.assertTrue(res['ok'])
+            self.assertEqual(rm.state, 'lobby')
+            self.assertEqual(rm.game_pid, 0)
+
 
 if __name__ == '__main__':
     unittest.main()
