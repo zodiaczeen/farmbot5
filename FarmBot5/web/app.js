@@ -2022,6 +2022,7 @@ if ($('pendingRequests')) {
         pc_control: !!document.querySelector(`[data-req-pc="${id}"]`)?.checked,
         bot_control: !!document.querySelector(`[data-req-bot="${id}"]`)?.checked,
         files: !!document.querySelector(`[data-req-files="${id}"]`)?.checked,
+        gaming_buddy: !!document.querySelector(`[data-req-gaming="${id}"]`)?.checked,
       };
       await post('/api/access-requests/approve', { id, session_minutes: mins, perms }, 'Access approved!');
       loadStreamDiagnostics().catch(e => msg(e.message));
@@ -3888,6 +3889,7 @@ async function refresh() {
       }
     }
     if (page === 'gamingroom') loadGamingRoom(true);
+    renderLiveAccessPrompt(isAdmin ? (data.pending_requests || []) : []);
     if (!isAdmin && !perms.pc_control) desktopManual = false;
     $('footerText').textContent = `FarmBot ${data.version} · Verified ledger accounting`;
 
@@ -4315,5 +4317,116 @@ $('grCopyBuddyLinkBtn')?.addEventListener('click', async () => {
   if (!txt) return;
   try { await navigator.clipboard.writeText(txt); msg('Copied Gaming Buddy link!'); } catch (_) { msg(txt); }
 });
+
+let lastLiveReqSignature = '';
+function renderLiveAccessPrompt(reqs) {
+  const box = $('liveAccessPrompt');
+  if (!box) return;
+  if (!reqs || !reqs.length) {
+    box.hidden = true;
+    if (lastLiveReqSignature !== '') {
+      box.innerHTML = '';
+      lastLiveReqSignature = '';
+    }
+    return;
+  }
+  box.hidden = false;
+  const sig = reqs.map((r) => `${r.id}:${r.name}`).join('|');
+  if (sig === lastLiveReqSignature) return;
+  lastLiveReqSignature = sig;
+  box.innerHTML = `
+    <div class="heading" style="margin-bottom:6px;">
+      <div>
+        <small style="color:#C4B5FD;">INCOMING PHONE ACCESS REQUEST (${reqs.length})</small>
+        <h2 style="margin:2px 0 0;">Approve or Remove Access</h2>
+      </div>
+    </div>
+    ${reqs.map((r) => `
+      <div class="gr-player-row" style="background:rgba(15,10,28,0.75);flex-direction:column;align-items:stretch;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong>📱 ${esc(r.name || 'Guest Phone')}</strong>
+          <small style="color:var(--muted);">Wants to connect to this PC</small>
+        </div>
+        <div class="actions" style="flex-wrap:wrap;margin-top:6px;">
+          <label class="checkbox-inline"><input type="checkbox" data-live-gaming="${esc(r.id)}" checked>🎮 Gaming Buddy</label>
+          <label class="checkbox-inline"><input type="checkbox" data-live-pc="${esc(r.id)}">Control PC</label>
+          <label class="checkbox-inline"><input type="checkbox" data-live-files="${esc(r.id)}">PC Files</label>
+          <label class="checkbox-inline"><input type="checkbox" data-live-bot="${esc(r.id)}">CoC Bot</label>
+        </div>
+        <div class="toolbar" style="flex-wrap:wrap;gap:6px;margin-top:6px;">
+          <label class="small-note" style="margin:0;">How long:</label>
+          <select data-live-mins="${esc(r.id)}" style="width:auto;">
+            <option value="10">10 min</option>
+            <option value="30">30 min</option>
+            <option value="60" selected>1 hour</option>
+            <option value="240">4 hours</option>
+            <option value="1440">24 hours</option>
+            <option value="10080">7 days</option>
+            <option value="0">Unlimited</option>
+            <option value="custom">Custom...</option>
+          </select>
+          <span data-live-custom-wrap="${esc(r.id)}" style="display:none;gap:4px;align-items:center;">
+            <input type="number" min="1" step="1" value="15" data-live-custom-val="${esc(r.id)}" style="width:68px;">
+            <select data-live-custom-unit="${esc(r.id)}" style="width:auto;">
+              <option value="1" selected>min</option>
+              <option value="60">hr</option>
+              <option value="1440">days</option>
+            </select>
+          </span>
+          <button type="button" class="small-btn" data-live-approve="${esc(r.id)}">✅ Approve</button>
+          <button type="button" class="secondary small-btn" data-live-remove="${esc(r.id)}">✕ Remove</button>
+          <button type="button" class="danger secondary small-btn" data-live-block="${esc(r.id)}">🚫 Block</button>
+        </div>
+      </div>
+    `).join('')}
+  `;
+}
+
+if ($('liveAccessPrompt')) {
+  $('liveAccessPrompt').addEventListener('change', (ev) => {
+    const sel = ev.target.closest('[data-live-mins]');
+    if (!sel) return;
+    const wrap = $('liveAccessPrompt').querySelector(`[data-live-custom-wrap="${sel.dataset.liveMins}"]`);
+    if (wrap) wrap.style.display = sel.value === 'custom' ? 'inline-flex' : 'none';
+  });
+  $('liveAccessPrompt').addEventListener('click', async (ev) => {
+    const appBtn = ev.target.closest('[data-live-approve]');
+    if (appBtn) {
+      const id = appBtn.dataset.liveApprove;
+      const selVal = $('liveAccessPrompt').querySelector(`[data-live-mins="${id}"]`)?.value ?? '60';
+      let mins;
+      if (selVal === 'custom') {
+        const qty = Math.max(1, Number($('liveAccessPrompt').querySelector(`[data-live-custom-val="${id}"]`)?.value || 15));
+        const mult = Math.max(1, Number($('liveAccessPrompt').querySelector(`[data-live-custom-unit="${id}"]`)?.value || 1));
+        mins = Math.round(qty * mult);
+      } else {
+        mins = Number(selVal);
+      }
+      const perms = {
+        gaming_buddy: !!$('liveAccessPrompt').querySelector(`[data-live-gaming="${id}"]`)?.checked,
+        pc_control: !!$('liveAccessPrompt').querySelector(`[data-live-pc="${id}"]`)?.checked,
+        files: !!$('liveAccessPrompt').querySelector(`[data-live-files="${id}"]`)?.checked,
+        bot_control: !!$('liveAccessPrompt').querySelector(`[data-live-bot="${id}"]`)?.checked,
+      };
+      await post('/api/access-requests/approve', { id, session_minutes: mins, perms }, 'Phone access approved!');
+      lastLiveReqSignature = '';
+      refresh();
+      return;
+    }
+    const remBtn = ev.target.closest('[data-live-remove]');
+    if (remBtn) {
+      await post('/api/access-requests/deny', { id: remBtn.dataset.liveRemove }, 'Access request removed');
+      lastLiveReqSignature = '';
+      refresh();
+      return;
+    }
+    const blkBtn = ev.target.closest('[data-live-block]');
+    if (blkBtn) {
+      await post('/api/access-requests/block', { id: blkBtn.dataset.liveBlock }, 'Phone blocked permanently');
+      lastLiveReqSignature = '';
+      refresh();
+    }
+  });
+}
 
 bootstrap();

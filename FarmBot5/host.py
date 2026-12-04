@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 622
-APK_VERSION_NAME = '6.0.0-alpha23'
+APK_VERSION_CODE = 623
+APK_VERSION_NAME = '6.0.0-alpha24'
 _WOL_CACHE = None
 
 
@@ -3631,6 +3631,55 @@ class Handler(BaseHTTPRequestHandler):
                     'pc_name': c.pc_name,
                 })
                 return
+            if path == '/api/apk/version':
+                apk_path = HERE / 'FarmBot5.apk'
+                if not apk_path.is_file():
+                    apk_path = HERE / 'Output' / 'FarmBot5.apk'
+                avail = apk_path.is_file()
+                v_code = 0
+                v_name = ''
+                size = 0
+                if avail:
+                    size = apk_path.stat().st_size
+                    meta_path = apk_path.with_name(apk_path.name + '.json')
+                    if meta_path.is_file():
+                        try:
+                            meta = json.loads(meta_path.read_text(encoding='utf-8'))
+                            actual_sha = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+                            if meta.get('sha256') == actual_sha:
+                                v_code = int(meta.get('version_code', 0))
+                                v_name = str(meta.get('version_name', ''))
+                            else:
+                                avail = False
+                        except Exception:
+                            avail = False
+                    else:
+                        # Never advertise an unverified APK without a matching SHA-256 metadata sidecar.
+                        avail = False
+                        v_code = 0
+                        v_name = ''
+                        size = 0
+                self.send(200, {
+                    'version_code': v_code,
+                    'version_name': v_name,
+                    'available': avail,
+                    'size': size,
+                })
+                return
+            if path == '/api/apk/download':
+                apk_path = HERE / 'FarmBot5.apk'
+                if not apk_path.is_file():
+                    apk_path = HERE / 'Output' / 'FarmBot5.apk'
+                if not apk_path.is_file():
+                    self.send(404, {'error': 'FarmBot5.apk not found on PC'})
+                    return
+                self.send(
+                    200,
+                    apk_path.read_bytes(),
+                    'application/vnd.android.package-archive',
+                    {'Content-Disposition': 'attachment; filename="FarmBot5.apk"'},
+                )
+                return
             if path == '/ws/stream':
                 self._check_origin()
                 with c.lock:
@@ -3761,9 +3810,11 @@ class Handler(BaseHTTPRequestHandler):
                 status = c.status(q.get('scope', [c.scope_current])[0])
                 status['access_role'] = self.access_role
                 status['access_perms'] = self.access_perms
-                # Only expose Cloudflare directory write credential to full Admin sessions (never restricted guests!)
-                if self.has_perm('admin') and c.cf_sync_url and c.cf_sync_secret:
-                    status['cf_sync'] = {'url': c.cf_sync_url, 'secret': c.cf_sync_secret}
+                # Only expose Cloudflare directory write credential & incoming access requests to full Admin sessions!
+                if self.has_perm('admin'):
+                    if c.cf_sync_url and c.cf_sync_secret:
+                        status['cf_sync'] = {'url': c.cf_sync_url, 'secret': c.cf_sync_secret}
+                    status['pending_requests'] = c.access.list_requests()
                 self.send(200, status)
                 return
             if path == '/api/chart':
@@ -4071,55 +4122,6 @@ class Handler(BaseHTTPRequestHandler):
                 fname = q.get('file', [''])[0]
                 data, mime = c.read_highlight_file(serial, fname)
                 self.send(200, data, mime, {'Cache-Control': 'private, max-age=300'})
-                return
-            if path == '/api/apk/version':
-                apk_path = HERE / 'FarmBot5.apk'
-                if not apk_path.is_file():
-                    apk_path = HERE / 'Output' / 'FarmBot5.apk'
-                avail = apk_path.is_file()
-                v_code = 0
-                v_name = ''
-                size = 0
-                if avail:
-                    size = apk_path.stat().st_size
-                    meta_path = apk_path.with_name(apk_path.name + '.json')
-                    if meta_path.is_file():
-                        try:
-                            meta = json.loads(meta_path.read_text(encoding='utf-8'))
-                            actual_sha = hashlib.sha256(apk_path.read_bytes()).hexdigest()
-                            if meta.get('sha256') == actual_sha:
-                                v_code = int(meta.get('version_code', 0))
-                                v_name = str(meta.get('version_name', ''))
-                            else:
-                                avail = False
-                        except Exception:
-                            avail = False
-                    else:
-                        # Never advertise an unverified APK without a matching SHA-256 metadata sidecar.
-                        avail = False
-                        v_code = 0
-                        v_name = ''
-                        size = 0
-                self.send(200, {
-                    'version_code': v_code,
-                    'version_name': v_name,
-                    'available': avail,
-                    'size': size,
-                })
-                return
-            if path == '/api/apk/download':
-                apk_path = HERE / 'FarmBot5.apk'
-                if not apk_path.is_file():
-                    apk_path = HERE / 'Output' / 'FarmBot5.apk'
-                if not apk_path.is_file():
-                    self.send(404, {'error': 'FarmBot5.apk not found on PC'})
-                    return
-                self.send(
-                    200,
-                    apk_path.read_bytes(),
-                    'application/vnd.android.package-archive',
-                    {'Content-Disposition': 'attachment; filename="FarmBot5.apk"'},
-                )
                 return
             if path == '/api/webrtc/status':
                 self.send(200, c.webrtc_status())

@@ -61,6 +61,8 @@ public class MainActivity extends Activity {
     private static final int FILE_CHOOSER_REQ = 1001;
     private static final String KEY_PROFILES_JSON = "pc_profiles_json";
     private static final String KEY_ACTIVE_PROFILE_ID = "active_pc_profile_id";
+    private static final String KEY_PHONE_NAME = "my_phone_name";
+    private static final String KEY_DEVICE_UUID = "my_device_uuid";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
 
     private static final int BG_DARK = Color.parseColor("#0E0B16");
@@ -85,6 +87,12 @@ public class MainActivity extends Activity {
     private LinearLayout offlineOverlay;
     private LinearLayout lockOverlay;
     private ScrollView setupView;
+    private EditText phoneNameInput;
+    private LinearLayout setupPcList;
+    private TextView setupPcStatusTv;
+    private TextView setupReqStatusTv;
+    private volatile int accessReqPollGen = 0;
+    private volatile String apkDownloadBase = "";
     private EditText urlInput;
     private TextView setupError;
     private FrameLayout fullscreenContainer;
@@ -181,8 +189,6 @@ public class MainActivity extends Activity {
                 openDashboard(saved);
             } else {
                 showSetup(null);
-                // Immediately open the Global PC Sidebar so any new APK user can pick an available PC and request permission!
-                openPcSidebar();
             }
         }
     }
@@ -1042,23 +1048,89 @@ public class MainActivity extends Activity {
         card.setPadding(dp(20), dp(22), dp(20), dp(22));
 
         TextView title = new TextView(this);
-        title.setText("Connect Phone to PC");
+        title.setText("Connect to a PC");
         title.setTextColor(TEXT_WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(title);
 
         TextView desc = new TextView(this);
-        desc.setText("Tap ☰ above to pick any online PC in the system and request access, OR paste a PC Cloudflare URL / 1-Tap invite link below.");
+        desc.setText("1. Name your phone  •  2. Tap any PC below to ask the owner for access (they choose permissions & duration).");
         desc.setTextColor(TEXT_MUTED);
-        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        desc.setPadding(0, dp(10), 0, dp(16));
+        desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        desc.setPadding(0, dp(8), 0, dp(14));
         card.addView(desc);
 
+        // STEP 1: Name Your Phone
+        TextView nameLbl = new TextView(this);
+        nameLbl.setText("1. YOUR PHONE NAME (SHOWN TO PC OWNER)");
+        nameLbl.setTextColor(PURPLE_LIGHT);
+        nameLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        nameLbl.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(nameLbl);
+
+        phoneNameInput = new EditText(this);
+        phoneNameInput.setHint("e.g. Rahul's Phone");
+        phoneNameInput.setHintTextColor(Color.parseColor("#6E6285"));
+        phoneNameInput.setTextColor(TEXT_WHITE);
+        phoneNameInput.setSingleLine(true);
+        phoneNameInput.setBackground(roundedBox(Color.parseColor("#110D1B"), Color.parseColor("#4D3B6B"), 10));
+        phoneNameInput.setPadding(dp(12), dp(11), dp(12), dp(11));
+        String savedPhoneName = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_PHONE_NAME, "");
+        if (!savedPhoneName.isEmpty()) phoneNameInput.setText(savedPhoneName);
+        LinearLayout.LayoutParams pnLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pnLp.setMargins(0, dp(6), 0, dp(14));
+        card.addView(phoneNameInput, pnLp);
+
+        // STEP 2: Available PCs from Cloudflare Directory
+        LinearLayout pcHdrRow = new LinearLayout(this);
+        pcHdrRow.setOrientation(LinearLayout.HORIZONTAL);
+        pcHdrRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView pcLbl = new TextView(this);
+        pcLbl.setText("2. AVAILABLE PCS ON CLOUDFLARE");
+        pcLbl.setTextColor(PURPLE_LIGHT);
+        pcLbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        pcLbl.setTypeface(Typeface.DEFAULT_BOLD);
+        pcHdrRow.addView(pcLbl, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button refPcsBtn = makeCompactButton("↻ Refresh", BG_DARK, PANEL_LINE);
+        refPcsBtn.setOnClickListener(v -> refreshSetupPcDirectory());
+        pcHdrRow.addView(refPcsBtn);
+        card.addView(pcHdrRow);
+
+        setupPcStatusTv = new TextView(this);
+        setupPcStatusTv.setText("Checking online PCs...");
+        setupPcStatusTv.setTextColor(TEXT_MUTED);
+        setupPcStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        setupPcStatusTv.setPadding(0, dp(6), 0, dp(8));
+        card.addView(setupPcStatusTv);
+
+        setupPcList = new LinearLayout(this);
+        setupPcList.setOrientation(LinearLayout.VERTICAL);
+        card.addView(setupPcList);
+
+        setupReqStatusTv = new TextView(this);
+        setupReqStatusTv.setTextColor(STATUS_GREEN);
+        setupReqStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        setupReqStatusTv.setTypeface(Typeface.DEFAULT_BOLD);
+        setupReqStatusTv.setPadding(dp(12), dp(10), dp(12), dp(10));
+        setupReqStatusTv.setBackground(roundedBox(Color.parseColor("#112922"), Color.parseColor("#1E6B55"), 10));
+        setupReqStatusTv.setVisibility(View.GONE);
+        LinearLayout.LayoutParams rqLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rqLp.setMargins(0, dp(6), 0, dp(12));
+        card.addView(setupReqStatusTv, rqLp);
+
+        View div = new View(this);
+        div.setBackgroundColor(PANEL_LINE);
+        LinearLayout.LayoutParams divLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+        divLp.setMargins(0, dp(10), 0, dp(14));
+        card.addView(div, divLp);
+
         TextView lbl = new TextView(this);
-        lbl.setText("PC Cloudflare URL");
-        lbl.setTextColor(PURPLE_LIGHT);
-        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        lbl.setText("OR PASTE PC CLOUDFLARE URL / 1-TAP KEY (OWNER)");
+        lbl.setTextColor(TEXT_MUTED);
+        lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         lbl.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(lbl);
 
@@ -1364,6 +1436,230 @@ public class MainActivity extends Activity {
         sidebarPcList.addView(card);
     }
 
+    private String getOrCreateDeviceUuid() {
+        SharedPreferences p = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        String id = p.getString(KEY_DEVICE_UUID, "");
+        if (id == null || id.isEmpty()) {
+            id = "android-" + java.util.UUID.randomUUID().toString().replace("-", "").substring(0, 12);
+            p.edit().putString(KEY_DEVICE_UUID, id).apply();
+        }
+        return id;
+    }
+
+    private void refreshSetupPcDirectory() {
+        if (setupPcList == null || setupPcStatusTv == null) return;
+        setupPcStatusTv.setText("Loading PCs from Cloudflare server...");
+        setupPcList.removeAllViews();
+        new Thread(() -> {
+            java.util.List<FarmBotApi.SystemPc> pcs = FarmBotApi.fetchSystemPcs(MainActivity.this);
+            runOnUiThread(() -> {
+                setupPcList.removeAllViews();
+                if (pcs == null || pcs.isEmpty()) {
+                    setupPcStatusTv.setText("No PCs published right now — open FarmBot 5 on a PC or paste its URL below.");
+                    return;
+                }
+                setupPcStatusTv.setText(pcs.size() + " PC(s) available · Tap a PC to ask its owner for access");
+                for (FarmBotApi.SystemPc pc : pcs) {
+                    LinearLayout row = new LinearLayout(MainActivity.this);
+                    row.setOrientation(LinearLayout.HORIZONTAL);
+                    row.setGravity(Gravity.CENTER_VERTICAL);
+                    row.setBackground(roundedBox(Color.parseColor("#130E20"), PANEL_LINE, 10));
+                    row.setPadding(dp(12), dp(10), dp(12), dp(10));
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rlp.bottomMargin = dp(8);
+                    row.setLayoutParams(rlp);
+
+                    LinearLayout meta = new LinearLayout(MainActivity.this);
+                    meta.setOrientation(LinearLayout.VERTICAL);
+                    TextView t = new TextView(MainActivity.this);
+                    t.setText((pc.online ? "● " : "○ ") + pc.name);
+                    t.setTextColor(pc.online ? STATUS_GREEN : TEXT_WHITE);
+                    t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+                    t.setTypeface(Typeface.DEFAULT_BOLD);
+                    meta.addView(t);
+
+                    TextView s = new TextView(MainActivity.this);
+                    String own = (pc.owner != null && !pc.owner.isEmpty()) ? ("Owner: " + pc.owner + " · ") : "";
+                    s.setText(own + (pc.online ? "Online" : "Offline"));
+                    s.setTextColor(TEXT_MUTED);
+                    s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                    meta.addView(s);
+                    row.addView(meta, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+                    Button askBtn = makeCompactButton("Ask Access", PURPLE_DEEP, 0);
+                    askBtn.setOnClickListener(v -> {
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                        String phoneName = phoneNameInput != null ? phoneNameInput.getText().toString().trim() : "";
+                        if (phoneName.isEmpty()) {
+                            setupError.setText("First enter your Phone Name above (Step 1) so the PC owner knows who is asking!");
+                            setupError.setVisibility(View.VISIBLE);
+                            if (phoneNameInput != null) phoneNameInput.requestFocus();
+                            return;
+                        }
+                        setupError.setVisibility(View.GONE);
+                        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_PHONE_NAME, phoneName).apply();
+                        startAccessRequestFlow(pc.id, pc.name, pc.url, phoneName);
+                    });
+                    row.addView(askBtn);
+                    setupPcList.addView(row);
+                }
+            });
+        }, "FarmBot6-SetupPcs").start();
+    }
+
+    private void startAccessRequestFlow(String pcId, String pcName, String pcUrl, String phoneName) {
+        final int myGen = ++accessReqPollGen;
+        final String cleanUrl = pcUrl.trim().replaceAll("/+$", "");
+        if (setupReqStatusTv != null) {
+            setupReqStatusTv.setText("⏳ Sending access request to " + pcName + " as \"" + phoneName + "\"...");
+            setupReqStatusTv.setTextColor(PURPLE_LIGHT);
+            setupReqStatusTv.setVisibility(View.VISIBLE);
+        }
+        new Thread(() -> {
+            java.net.HttpURLConnection conn = null;
+            try {
+                conn = (java.net.HttpURLConnection) new java.net.URL(cleanUrl + "/api/access-request").openConnection();
+                conn.setConnectTimeout(8000);
+                conn.setReadTimeout(10000);
+                conn.setRequestMethod("POST");
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                conn.setRequestProperty("Origin", cleanUrl);
+                org.json.JSONObject body = new org.json.JSONObject();
+                body.put("name", phoneName);
+                body.put("device_id", getOrCreateDeviceUuid());
+                try (java.io.OutputStream os = conn.getOutputStream()) {
+                    os.write(body.toString().getBytes("UTF-8"));
+                }
+                int code = conn.getResponseCode();
+                java.io.InputStream is = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+                StringBuilder sb = new StringBuilder();
+                if (is != null) {
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(is, "UTF-8"))) {
+                        String ln;
+                        while ((ln = br.readLine()) != null) sb.append(ln);
+                    }
+                }
+                if (code != 200) {
+                    final String errTxt = sb.toString();
+                    runOnUiThread(() -> {
+                        if (myGen != accessReqPollGen) return;
+                        if (setupReqStatusTv != null) {
+                            setupReqStatusTv.setText("✕ Could not request access: " + errTxt);
+                            setupReqStatusTv.setTextColor(STATUS_RED);
+                        }
+                    });
+                    return;
+                }
+                org.json.JSONObject resp = new org.json.JSONObject(sb.toString());
+                final String reqId = resp.optString("req_id", "");
+                final String claimSecret = resp.optString("claim_secret", "");
+                runOnUiThread(() -> {
+                    if (myGen != accessReqPollGen) return;
+                    if (setupReqStatusTv != null) {
+                        setupReqStatusTv.setText("⏳ Waiting for " + pcName + " owner to approve \"" + phoneName + "\"...");
+                        setupReqStatusTv.setTextColor(STATUS_GREEN);
+                    }
+                });
+
+                // Poll /api/access-request/claim every 2 seconds until PC Owner clicks Approve or Remove
+                for (int tries = 0; tries < 180 && myGen == accessReqPollGen; tries++) {
+                    Thread.sleep(2000);
+                    if (myGen != accessReqPollGen) return;
+                    java.net.HttpURLConnection c2 = null;
+                    try {
+                        c2 = (java.net.HttpURLConnection) new java.net.URL(cleanUrl + "/api/access-request/claim").openConnection();
+                        c2.setConnectTimeout(6000);
+                        c2.setReadTimeout(6000);
+                        c2.setRequestMethod("POST");
+                        c2.setDoOutput(true);
+                        c2.setRequestProperty("Content-Type", "application/json");
+                        c2.setRequestProperty("Origin", cleanUrl);
+                        org.json.JSONObject cb = new org.json.JSONObject();
+                        cb.put("req_id", reqId);
+                        cb.put("claim_secret", claimSecret);
+                        try (java.io.OutputStream os = c2.getOutputStream()) {
+                            os.write(cb.toString().getBytes("UTF-8"));
+                        }
+                        if (c2.getResponseCode() != 200) continue;
+                        StringBuilder sb2 = new StringBuilder();
+                        try (java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(c2.getInputStream(), "UTF-8"))) {
+                            String ln;
+                            while ((ln = br.readLine()) != null) sb2.append(ln);
+                        }
+                        org.json.JSONObject cr = new org.json.JSONObject(sb2.toString());
+                        String st = cr.optString("status", "pending");
+                        if ("approved".equals(st)) {
+                            String setCookie = c2.getHeaderField("Set-Cookie");
+                            String sessionPair = "";
+                            if (setCookie != null) {
+                                for (String part : setCookie.split(";")) {
+                                    String tr = part.trim();
+                                    if (tr.startsWith("fb_session=")) {
+                                        sessionPair = tr;
+                                        break;
+                                    }
+                                }
+                            }
+                            final String finalCookie = sessionPair;
+                            org.json.JSONObject health = FarmBotApi.fetchHealthIdentity(cleanUrl);
+                            final String hid = health != null ? health.optString("host_id", "") : "";
+                            final String pid = health != null ? health.optString("pc_id", pcId) : pcId;
+                            runOnUiThread(() -> {
+                                if (myGen != accessReqPollGen) return;
+                                SharedPreferences.Editor ed = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit();
+                                ed.putString(KEY_URL, cleanUrl);
+                                if (!finalCookie.isEmpty()) ed.putString(AlertService.KEY_COOKIE, finalCookie);
+                                if (!hid.isEmpty()) ed.putString(FarmBotApi.KEY_HOST_ID, hid);
+                                if (!pid.isEmpty()) ed.putString(FarmBotApi.KEY_PC_ID, pid);
+                                ed.apply();
+                                if (!finalCookie.isEmpty()) {
+                                    CookieManager cm = CookieManager.getInstance();
+                                    cm.setCookie(cleanUrl, finalCookie + "; Path=/");
+                                    cm.flush();
+                                }
+                                currentUrl = cleanUrl;
+                                urlInput.setText(cleanUrl);
+                                persistCurrentIntoActiveProfile();
+                                if (setupReqStatusTv != null) setupReqStatusTv.setVisibility(View.GONE);
+                                Toast.makeText(MainActivity.this, "Approved by " + pcName + "!", Toast.LENGTH_LONG).show();
+                                openDashboard(cleanUrl);
+                            });
+                            return;
+                        } else if ("denied".equals(st) || "blocked".equals(st)) {
+                            final String reason = "blocked".equals(st)
+                                ? "🚫 Access blocked by " + pcName + " owner."
+                                : "✕ Access request removed / denied by " + pcName + " owner.";
+                            runOnUiThread(() -> {
+                                if (myGen != accessReqPollGen) return;
+                                if (setupReqStatusTv != null) {
+                                    setupReqStatusTv.setText(reason);
+                                    setupReqStatusTv.setTextColor(STATUS_RED);
+                                }
+                            });
+                            return;
+                        }
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (c2 != null) c2.disconnect();
+                    }
+                }
+            } catch (Exception e) {
+                final String em = e.getMessage() != null ? e.getMessage() : "Unreachable";
+                runOnUiThread(() -> {
+                    if (myGen != accessReqPollGen) return;
+                    if (setupReqStatusTv != null) {
+                        setupReqStatusTv.setText("✕ Could not reach " + pcName + " (" + em + ")");
+                        setupReqStatusTv.setTextColor(STATUS_RED);
+                    }
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "FarmBot6-AccessReq").start();
+    }
+
     private void connectToSystemPc(String pcId, String pcName, String pcUrl) {
         persistCurrentIntoActiveProfile();
         org.json.JSONArray arr = loadPcProfiles();
@@ -1379,17 +1675,22 @@ public class MainActivity extends Activity {
                 break;
             }
         }
-        if (matched == null) {
-            matched = new org.json.JSONObject();
-            try {
-                matched.put("id", pcId);
-                matched.put("pc_id", pcId);
-                matched.put("host_id", "");
-                matched.put("name", pcName);
-                matched.put("url", pcUrl);
-                matched.put("cookie", "");
-                arr.put(matched);
-            } catch (Exception ignored) {}
+        // If this phone has NO paired session cookie for this PC yet -> ask for phone name & request access!
+        String existingCookie = matched != null ? matched.optString("cookie", "") : "";
+        if (existingCookie == null || !existingCookie.contains("fb_session=")) {
+            showSetup(null);
+            String savedName = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString(KEY_PHONE_NAME, "");
+            if (phoneNameInput != null && !savedName.isEmpty()) {
+                phoneNameInput.setText(savedName);
+            }
+            if (!savedName.isEmpty()) {
+                startAccessRequestFlow(pcId, pcName, pcUrl, savedName);
+            } else {
+                setupError.setText("Name your phone (Step 1) then tap Ask Access next to " + pcName + ".");
+                setupError.setVisibility(View.VISIBLE);
+                if (phoneNameInput != null) phoneNameInput.requestFocus();
+            }
+            return;
         }
         savePcProfiles(arr);
         switchToPcProfile(matched);
@@ -1459,6 +1760,8 @@ public class MainActivity extends Activity {
             int remoteCode = info.optInt("version_code", 0);
             boolean avail = info.optBoolean("available", false);
             String remoteName = info.optString("version_name", "");
+            String dlBase = info.optString("download_base", "").trim();
+            if (!dlBase.isEmpty()) apkDownloadBase = dlBase;
             if (avail && remoteCode > getAppVersionCode()) {
                 runOnUiThread(() -> {
                     updateBannerText.setText("FarmBot " + remoteName + " APK available");
@@ -1543,10 +1846,22 @@ public class MainActivity extends Activity {
             return;
         }
         registerApkInstallReceiver();
-        String base = FarmBotApi.getCleanBaseUrl(this);
-        String cookie = FarmBotApi.getCookie(this);
+        String pairedBase = FarmBotApi.getCleanBaseUrl(this);
+        String base = (apkDownloadBase != null && !apkDownloadBase.isEmpty()) ? apkDownloadBase : pairedBase;
+        String cookie = (!pairedBase.isEmpty() && pairedBase.equalsIgnoreCase(base)) ? FarmBotApi.getCookie(this) : "";
         if (base.isEmpty()) {
-            Toast.makeText(this, "PC URL not configured.", Toast.LENGTH_SHORT).show();
+            // Unpaired manual update tap: discover any online PC first and then download!
+            Toast.makeText(this, "Finding latest APK on Cloudflare...", Toast.LENGTH_SHORT).show();
+            new Thread(() -> {
+                org.json.JSONObject info = FarmBotApi.fetchApkVersion(MainActivity.this);
+                String foundBase = info != null ? info.optString("download_base", "").trim() : "";
+                if (!foundBase.isEmpty()) {
+                    apkDownloadBase = foundBase;
+                    runOnUiThread(this::downloadApkUpdate);
+                } else {
+                    runOnUiThread(() -> Toast.makeText(MainActivity.this, "No online PC available for APK update right now.", Toast.LENGTH_LONG).show());
+                }
+            }).start();
             return;
         }
         updateBanner.setVisibility(View.GONE);
@@ -1699,8 +2014,13 @@ public class MainActivity extends Activity {
             setupError.setVisibility(View.GONE);
         }
         setupView.setVisibility(View.VISIBLE);
-        statusLabel.setText("  •  Setup");
+        statusLabel.setText("  •  Choose PC");
         statusLabel.setTextColor(TEXT_MUTED);
+        refreshSetupPcDirectory();
+        if (!updateChecked) {
+            updateChecked = true;
+            checkForApkUpdate(false);
+        }
     }
 
     private void openDashboard(String url) {

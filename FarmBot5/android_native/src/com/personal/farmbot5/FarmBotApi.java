@@ -472,30 +472,66 @@ public class FarmBotApi {
         }
     }
 
-    public static JSONObject fetchApkVersion(Context ctx) {
-        String base = getCleanBaseUrl(ctx);
-        String cookie = getCookie(ctx);
-        if (base.isEmpty() || !cookie.contains("fb_session=")) return null;
+    private static JSONObject fetchApkVersionFromBase(String base, String cookie) {
+        if (base == null || base.isEmpty()) return null;
+        String clean = base.trim().replaceAll("/+$", "");
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(base + "/api/apk/version");
+            URL url = new URL(clean + "/api/apk/version");
             conn = (HttpURLConnection) url.openConnection();
             conn.setConnectTimeout(5000);
             conn.setReadTimeout(5000);
             conn.setRequestMethod("GET");
-            conn.setRequestProperty("Cookie", cookie);
+            if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
             if (conn.getResponseCode() != 200) return null;
             StringBuilder sb = new StringBuilder();
             try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
                 String line;
                 while ((line = br.readLine()) != null) sb.append(line);
             }
-            return new JSONObject(sb.toString());
+            JSONObject obj = new JSONObject(sb.toString());
+            obj.put("download_base", clean);
+            return obj;
         } catch (Exception ignored) {
             return null;
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    /**
+     * Works whether paired into a PC OR completely unpaired!
+     * Checks active PC first, then automatically queries online PCs on Cloudflare to pick the newest signed APK.
+     */
+    public static JSONObject fetchApkVersion(Context ctx) {
+        String base = getCleanBaseUrl(ctx);
+        String cookie = getCookie(ctx);
+        JSONObject best = null;
+        int bestCode = -1;
+        if (!base.isEmpty()) {
+            JSONObject cur = fetchApkVersionFromBase(base, cookie);
+            if (cur != null && cur.optBoolean("available", false)) {
+                best = cur;
+                bestCode = cur.optInt("version_code", 0);
+            }
+        }
+        // Also check online PCs from Cloudflare directory so unpaired phones (or phones on an older PC) can ALWAYS upgrade!
+        java.util.List<SystemPc> pcs = fetchSystemPcs(ctx);
+        if (pcs != null) {
+            for (SystemPc pc : pcs) {
+                if (pc == null || pc.url == null || !pc.url.startsWith("https://")) continue;
+                if (!base.isEmpty() && pc.url.equalsIgnoreCase(base)) continue;
+                JSONObject cand = fetchApkVersionFromBase(pc.url, "");
+                if (cand != null && cand.optBoolean("available", false)) {
+                    int code = cand.optInt("version_code", 0);
+                    if (code > bestCode) {
+                        best = cand;
+                        bestCode = code;
+                    }
+                }
+            }
+        }
+        return best;
     }
 
     public static JSONObject getJson(Context ctx, String path) throws Exception {
