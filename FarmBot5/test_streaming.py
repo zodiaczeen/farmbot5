@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import numpy as np
+import host
 from host import Handler
 from stream_runtime import CaptureSlot, run_video
 from test_host_unit import HostStep2Tests, dispatch
@@ -211,6 +212,20 @@ class StreamingControllerTests(unittest.TestCase):
             self.ctrl.map_device(self.s0, 'emulator-5558')
         self.assertEqual(self.ctrl.device_serial(self.s0), 'emulator-5558')
         self.assertEqual(self.ctrl.serials[0], self.s0)
+
+    def test_audio_route_dispatches_and_session_exposes_lan_urls(self):
+        self.ctrl.set_remote_desktop(True)
+        fake_aud = Mock()
+        fake_aud.set_pc_audio_route.return_value = True
+        with patch.object(host, '_audio', return_value=fake_aud):
+            res = self.ctrl.session_stream_input(object(), 'monitor:0', {'type': 'audio_route', 'mode': 'mute'})
+        fake_aud.set_pc_audio_route.assert_called_once_with('mute')
+        self.assertTrue(res.get('applied'))
+        st, body, _ = dispatch(self.ctrl, 'GET', '/api/session', headers=self.auth)
+        self.assertEqual(st, 200)
+        data = json.loads(body)
+        self.assertIn('lan_url', data)
+        self.assertIn('lan_urls', data)
 
 
 class CaptureLifecycleTests(unittest.TestCase):

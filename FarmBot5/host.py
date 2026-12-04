@@ -28,9 +28,53 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 616
-APK_VERSION_NAME = '6.0.0-alpha17'
+APK_VERSION_CODE = 617
+APK_VERSION_NAME = '6.0.0-alpha18'
 _WOL_CACHE = None
+
+
+def _is_private_ipv4(ip):
+    """Return True for RFC1918 LAN IPv4 addresses (10/8, 172.16/12, 192.168/16)."""
+    if not ip or ip.count('.') != 3:
+        return False
+    try:
+        a, b, c, d = (int(x) for x in ip.split('.'))
+    except ValueError:
+        return False
+    if not all(0 <= x <= 255 for x in (a, b, c, d)):
+        return False
+    if a == 10:
+        return True
+    if a == 192 and b == 168:
+        return True
+    if a == 172 and 16 <= b <= 31:
+        return True
+    return False
+
+
+def get_lan_urls(port=8765):
+    """Return ordered list of direct LAN URLs http://<lan_ip>:<port> for <3ms home Wi-Fi streaming."""
+    urls = []
+    seen = set()
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(('8.8.8.8', 80))
+        primary = s.getsockname()[0]
+        s.close()
+        if _is_private_ipv4(primary):
+            seen.add(primary)
+            urls.append(f'http://{primary}:{int(port)}')
+    except Exception:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if _is_private_ipv4(ip) and ip not in seen:
+                seen.add(ip)
+                urls.append(f'http://{ip}:{int(port)}')
+    except Exception:
+        pass
+    return urls
 
 
 def detect_host_wol_info():
@@ -2573,12 +2617,14 @@ class Controller:
                     raise ValueError('Desktop control disabled on PC')
                 mode = str(msg.get('mode', 'both')).lower()
                 # 'phone' silences laptop speakers (vol 0%, unmuted) while WASAPI loopback still sends full audio to phone!
-                # 'mute' silences BOTH laptop speakers & phone; 'both'/'pc' restores laptop speaker volume.
+                # 'mute' hardware-mutes laptop speakers (and phone closes /ws/audio so BOTH are muted);
+                # 'both'/'pc' unmutes & restores laptop speaker volume.
+                ok_route = False
                 try:
-                    _aud().set_pc_audio_route(mode)
+                    ok_route = bool(_audio().set_pc_audio_route(mode))
                 except Exception:
-                    pass
-                return {'ok': True, 'audio_route': mode}
+                    ok_route = False
+                return {'ok': True, 'audio_route': mode, 'applied': ok_route}
             if kind == 'long_press':
                 if not self.remote:
                     raise ValueError('Desktop control disabled on PC')
@@ -3492,10 +3538,15 @@ class Handler(BaseHTTPRequestHandler):
                         c.stream_sessions.pop(self.connection, None)
                         if hasattr(c, 'stream_meta'):
                             c.stream_meta.pop(self.connection, None)
-                    try:
-                        _aud().restore_pc_speaker()
-                    except Exception:
-                        pass
+                        still_fullscreen = any(
+                            (m or {}).get('quality') in ('720', '1080', '1080u')
+                            for m in getattr(c, 'stream_meta', {}).values()
+                        )
+                    if not still_fullscreen:
+                        try:
+                            _audio().restore_pc_speaker()
+                        except Exception:
+                            pass
                 return
             if path == '/ws/audio':
                 self._check_origin()
@@ -3518,10 +3569,6 @@ class Handler(BaseHTTPRequestHandler):
                         c.stream_sessions.pop(self.connection, None)
                         if hasattr(c, 'stream_meta'):
                             c.stream_meta.pop(self.connection, None)
-                    try:
-                        _aud().restore_pc_speaker()
-                    except Exception:
-                        pass
                 return
             if not self.auth():
                 self.send(401, {'error': 'Pair with PC'})
@@ -3544,7 +3591,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(403, {'error': 'Restricted access: Main Admin permission required'})
                     return
             if path == '/api/session':
-                self.send(200, {'role': self.access_role, 'id': self.device_id, 'perms': self.access_perms})
+                lan_urls = get_lan_urls(getattr(c, '_port', 8765))
+                self.send(200, {
+                    'role': self.access_role,
+                    'id': self.device_id,
+                    'perms': self.access_perms,
+                    'lan_url': lan_urls[0] if lan_urls else '',
+                    'lan_urls': lan_urls,
+                })
                 return
             if path == '/api/screen-diagnostics':
                 self.send(200, c.screen_diagnostics())
@@ -4393,11 +4447,15 @@ class Handler(BaseHTTPRequestHandler):
                             other_conn.shutdown(socket.SHUT_RDWR)
                         except OSError:
                             pass
+        client_ip = self.client_address[0] if self.client_address else ''
+        is_proxied = bool(self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For'))
+        is_lan = (not is_proxied) and (client_ip in ('127.0.0.1', '::1') or _is_private_ipv4(client_ip))
         state = {
             'target': q.get('target', ['monitor:0'])[0],
             'quality': req_q,
             'fps': req_fps,
             'codec': req_codec,
+            'is_lan': is_lan,
             'gen': 0,
         }
         import queue
@@ -4567,7 +4625,7 @@ def serve(ctrl, port=8765):
             except Exception:
                 pass
         threading.Thread(target=_auto_cf, daemon=True).start()
-    srv = ThreadingHTTPServer(('127.0.0.1', port), Handler)
+    srv = ThreadingHTTPServer(('0.0.0.0', port), Handler)
     srv.ctrl = ctrl
     return srv
 

@@ -153,6 +153,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile boolean allowPcControl = true;
     private volatile boolean allowBotControl = true;
     private volatile boolean allowFiles = true;
+    private volatile java.util.List<String> lanCandidateUrls = new java.util.ArrayList<>();
+    private volatile String resolvedLanBase = "";
+    private volatile long resolvedLanCheckedMs = 0L;
+    private volatile boolean activeStreamIsLan = false;
     private final java.util.concurrent.ExecutorService sendExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
 
     private volatile boolean running = false;
@@ -980,6 +984,33 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 allowPcControl = isAdmin || (p != null && p.optBoolean("pc_control", false));
                 allowBotControl = isAdmin || (p != null && p.optBoolean("bot_control", false));
                 allowFiles = isAdmin || (p != null && p.optBoolean("files", false));
+                java.util.List<String> lans = new java.util.ArrayList<>();
+                org.json.JSONArray arr = j.optJSONArray("lan_urls");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        String u = arr.optString(i, "").trim();
+                        if (!u.isEmpty() && !lans.contains(u)) lans.add(u);
+                    }
+                }
+                String singleLan = j.optString("lan_url", "").trim();
+                if (!singleLan.isEmpty() && !lans.contains(singleLan)) lans.add(singleLan);
+                if (!lans.isEmpty()) {
+                    lanCandidateUrls = lans;
+                    resolvedLanCheckedMs = 0L;
+                    // If stream already started over WAN Cloudflare while /api/session loaded,
+                    // probe direct LAN immediately and upgrade seamlessly to <3ms local Wi-Fi!
+                    String primary = FarmBotApi.getCleanBaseUrl(NativeConsoleActivity.this);
+                    if (!activeStreamIsLan && !isPrivateLanUrl(primary)) {
+                        String fast = resolveFastStreamBase(primary);
+                        if (isPrivateLanUrl(fast)) {
+                            uiHandler.post(() -> {
+                                if (running && activeSurface != null && !activeStreamIsLan) {
+                                    restartStream();
+                                }
+                            });
+                        }
+                    }
+                }
                 uiHandler.post(() -> {
                     if (ld1BtnRef != null) ld1BtnRef.setVisibility(allowBotControl ? View.VISIBLE : View.GONE);
                     if (ld2BtnRef != null) ld2BtnRef.setVisibility(allowBotControl ? View.VISIBLE : View.GONE);
@@ -1198,10 +1229,54 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         new Thread(() -> runAudioStreamLoop(myAGen), "FarmBot6-Audio").start();
     }
 
+    private static boolean isPrivateLanUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            String h = Uri.parse(url).getHost();
+            if (h == null) return false;
+            return h.startsWith("192.168.") || h.startsWith("10.")
+                || h.matches("^172\\.(1[6-9]|2[0-9]|3[01])\\..*")
+                || "127.0.0.1".equals(h);
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private String resolveFastStreamBase(String primaryBase) {
+        if (primaryBase == null || primaryBase.isEmpty()) return "";
+        if (isPrivateLanUrl(primaryBase)) return primaryBase;
+        long now = System.currentTimeMillis();
+        String cached = resolvedLanBase;
+        if (!cached.isEmpty() && (now - resolvedLanCheckedMs) < 25000L) {
+            return cached;
+        }
+        java.util.List<String> cands = lanCandidateUrls;
+        if (cands != null && !cands.isEmpty()) {
+            for (String cand : cands) {
+                try {
+                    Uri cu = Uri.parse(cand);
+                    String ch = cu.getHost();
+                    int cp = cu.getPort();
+                    if (ch == null || ch.isEmpty()) continue;
+                    if (cp <= 0) cp = 8765;
+                    try (Socket probe = new Socket()) {
+                        probe.connect(new InetSocketAddress(ch, cp), 280);
+                        resolvedLanBase = cand;
+                        resolvedLanCheckedMs = System.currentTimeMillis();
+                        return cand;
+                    }
+                } catch (Exception ignored) {}
+            }
+        }
+        resolvedLanBase = "";
+        resolvedLanCheckedMs = System.currentTimeMillis();
+        return primaryBase;
+    }
+
     private void runAudioStreamLoop(int myAGen) {
-        String base = FarmBotApi.getCleanBaseUrl(this);
+        String primaryBase = FarmBotApi.getCleanBaseUrl(this);
         String cookie = FarmBotApi.getCookie(this);
-        if (base.isEmpty() || !cookie.contains("fb_session=")) return;
+        if (primaryBase.isEmpty() || !cookie.contains("fb_session=")) return;
 
         while (audioRunning && myAGen == audioGen && audioEnabled) {
             Socket sock = null;
@@ -1210,6 +1285,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             Thread drain = null;
             final java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
             try {
+                String base = resolveFastStreamBase(primaryBase);
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
                 String host = u.getHost();
@@ -1357,9 +1433,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void runNativeStreamLoop(int myGen) {
-        String base = FarmBotApi.getCleanBaseUrl(this);
+        String primaryBase = FarmBotApi.getCleanBaseUrl(this);
         String cookie = FarmBotApi.getCookie(this);
-        if (base.isEmpty() || !cookie.contains("fb_session=")) {
+        if (primaryBase.isEmpty() || !cookie.contains("fb_session=")) {
             uiHandler.post(() -> {
                 Toast.makeText(this, "Not paired with PC", Toast.LENGTH_SHORT).show();
                 finish();
@@ -1372,7 +1448,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             MediaCodec codec = null;
             Thread drainThread = null;
             final java.util.concurrent.atomic.AtomicBoolean decoderAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
+            boolean usedLan = false;
             try {
+                String base = resolveFastStreamBase(primaryBase);
+                usedLan = isPrivateLanUrl(base);
+                activeStreamIsLan = usedLan;
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
                 String host = u.getHost();
@@ -1439,6 +1519,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 String expectedAccept = Base64.encodeToString(java.security.MessageDigest.getInstance("SHA-1")
                     .digest((wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").getBytes(StandardCharsets.US_ASCII)), Base64.NO_WRAP);
                 if (!expectedAccept.equals(acceptHeader)) throw new IOException("Invalid WebSocket handshake");
+
+                // Re-sync PC audio route (mute / phone-only) right after stream connects
+                if (!"both".equals(audioRouteMode)) {
+                    try {
+                        JSONObject ar = new JSONObject();
+                        ar.put("type", "audio_route");
+                        ar.put("mode", audioRouteMode);
+                        sendJson(ar);
+                    } catch (Exception ignored) {}
+                }
 
                 // Lazily configure hardware MediaCodec once stream_info tells us exact active codec (HEVC or H.264)
                 int initW = "720".equals(currentQuality) ? 1280 : 1920;
@@ -1522,37 +1612,45 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
                         final MediaCodec dec = codec;
                         final String codecTag = "hevc".equals(negotiatedCodec) ? "HEVC" : "H264";
+                        final String linkTag = usedLan ? "LAN" : "WAN";
+                        final int badgeColor = usedLan ? Color.parseColor("#34D399") : Color.parseColor("#6EE7B7");
                         drainThread = new Thread(() -> {
                             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                             int frames = 0;
                             long stamp = System.currentTimeMillis();
-                            // Zero-starvation immediate VSync render (matches scrcpy / Moonlight Low-Latency):
-                            // Never traps scarce KEY_LOW_LATENCY output buffers in future timestamps!
+                            int[] ready = new int[8];
+                            // Smooth movie-grade drain: renders 1-2 queued frames cleanly (zero micro-stutter/stop-motion!)
+                            // and only skips stale oldest frames if >= 3 frames pile up in a network burst.
                             while (decoderAlive.get() && running && myGen == sessionGen) {
                                 try {
                                     int outIdx = dec.dequeueOutputBuffer(info, 20000);
                                     if (outIdx >= 0) {
-                                        // If TCP burst already decoded a newer frame behind this one, skip stale frame cleanly
-                                        int latestIdx = outIdx;
-                                        while (true) {
+                                        int readyCount = 0;
+                                        ready[readyCount++] = outIdx;
+                                        while (readyCount < ready.length) {
                                             int nextIdx = dec.dequeueOutputBuffer(info, 0);
                                             if (nextIdx >= 0) {
-                                                dec.releaseOutputBuffer(latestIdx, false);
-                                                latestIdx = nextIdx;
+                                                ready[readyCount++] = nextIdx;
                                             } else {
                                                 break;
                                             }
                                         }
-                                        dec.releaseOutputBuffer(latestIdx, true);
-                                        frames++;
+                                        int startIdx = readyCount >= 3 ? (readyCount - 2) : 0;
+                                        for (int i = 0; i < startIdx; i++) {
+                                            dec.releaseOutputBuffer(ready[i], false);
+                                        }
+                                        for (int i = startIdx; i < readyCount; i++) {
+                                            dec.releaseOutputBuffer(ready[i], true);
+                                            frames++;
+                                        }
                                         long now = System.currentTimeMillis();
                                         if (now - stamp >= 1000L) {
                                             final int fps = Math.round(frames * 1000f / (now - stamp));
                                             final int cw = videoWidth;
                                             final int ch = videoHeight;
                                             uiHandler.post(() -> {
-                                                hudBadge.setText(String.format(Locale.US, "%s · %d FPS · %dx%d", codecTag, fps, cw, ch));
-                                                hudBadge.setTextColor(Color.parseColor("#6EE7B7"));
+                                                hudBadge.setText(String.format(Locale.US, "%s · %s · %d FPS · %dx%d", linkTag, codecTag, fps, cw, ch));
+                                                hudBadge.setTextColor(badgeColor);
                                             });
                                             frames = 0;
                                             stamp = now;
@@ -1581,7 +1679,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         | ((long) (frame.data[3] & 0xFF) << 8)
                         | ((long) (frame.data[4] & 0xFF));
                     int auLen = frame.data.length - 5;
-                    int inIdx = codec.dequeueInputBuffer(100000);
+                    int inIdx = codec.dequeueInputBuffer(150000);
+                    if (inIdx < 0) {
+                        inIdx = codec.dequeueInputBuffer(150000);
+                    }
                     if (inIdx < 0) {
                         // Decoder momentarily saturated; only wait for keyframe if a delta is dropped
                         seenKey = false;
@@ -1602,6 +1703,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 }
                 decoderAlive.set(false);
             } catch (Exception e) {
+                if (usedLan) {
+                    // Invalidate cached LAN IP on socket failure so next retry seamlessly falls back to WAN
+                    resolvedLanBase = "";
+                    resolvedLanCheckedMs = 0L;
+                    activeStreamIsLan = false;
+                }
                 if (running && myGen == sessionGen) {
                     final String em = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                     uiHandler.post(() -> {

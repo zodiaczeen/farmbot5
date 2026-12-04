@@ -24,6 +24,7 @@ def _find_ffmpeg():
 
 _SAVED_PC_VOL = None
 _PC_SILENCED_BY_US = False
+_PC_MUTED_BY_US = False
 
 
 def _get_endpoint_volume():
@@ -84,28 +85,35 @@ def set_pc_audio_route(mode):
 
     - 'phone': sets laptop speaker scalar volume to 0.0 (unmuted!) so laptop is silent while WASAPI
                loopback STILL sends 100% full-amplitude digital audio to the phone!
-    - 'both' / 'pc': restores saved laptop speaker volume and ensures unmuted.
-    - 'mute': silences laptop speakers (and phone closes /ws/audio so both are off).
+    - 'mute': hardware-mutes laptop speakers via SetMute(1) (phone closes /ws/audio so BOTH are silent).
+    - 'both' / 'pc': unmutes laptop speakers and restores saved volume if we lowered it.
     """
-    global _SAVED_PC_VOL, _PC_SILENCED_BY_US
+    global _SAVED_PC_VOL, _PC_SILENCED_BY_US, _PC_MUTED_BY_US
     if os.name != 'nt':
         return False
     mode = str(mode or 'both').lower()
     try:
         ep = _get_endpoint_volume()
         cur_vol = float(ep.GetMasterVolumeLevelScalar())
-        if mode in ('phone', 'mute'):
+        if mode == 'phone':
             if not _PC_SILENCED_BY_US and cur_vol > 0.02:
                 _SAVED_PC_VOL = cur_vol
             # Keep unmuted on 'phone' so WASAPI loopback keeps sending full signal even with laptop silent!
-            ep.SetMute(1 if mode == 'mute' else 0, None)
+            ep.SetMute(0, None)
             ep.SetMasterVolumeLevelScalar(0.0, None)
             _PC_SILENCED_BY_US = True
+            _PC_MUTED_BY_US = False
+        elif mode == 'mute':
+            if not _PC_SILENCED_BY_US and cur_vol > 0.02:
+                _SAVED_PC_VOL = cur_vol
+            ep.SetMute(1, None)
+            _PC_MUTED_BY_US = True
         else:
             ep.SetMute(0, None)
+            _PC_MUTED_BY_US = False
             if _PC_SILENCED_BY_US:
-                restore = _SAVED_PC_VOL if (_SAVED_PC_VOL is not None and _SAVED_PC_VOL > 0.02) else 0.5
-                ep.SetMasterVolumeLevelScalar(float(restore), None)
+                if _SAVED_PC_VOL is not None and _SAVED_PC_VOL > 0.02:
+                    ep.SetMasterVolumeLevelScalar(float(_SAVED_PC_VOL), None)
                 _PC_SILENCED_BY_US = False
         return True
     except Exception:
@@ -113,8 +121,8 @@ def set_pc_audio_route(mode):
 
 
 def restore_pc_speaker():
-    """Restore laptop speaker volume if we silenced it for Phone-only / Mute mode."""
-    if _PC_SILENCED_BY_US:
+    """Restore laptop speaker volume/mute if we changed it for Phone-only / Mute mode."""
+    if _PC_SILENCED_BY_US or _PC_MUTED_BY_US:
         set_pc_audio_route('both')
 
 

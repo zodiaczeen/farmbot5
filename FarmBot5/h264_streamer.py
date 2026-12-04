@@ -56,6 +56,7 @@ def _probe_backend(ffmpeg_exe, backend):
             args = [
                 '-pix_fmt', 'nv12', '-c:v', 'hevc_qsv', '-preset', 'faster',
                 '-profile:v', 'main', '-async_depth', '1', '-look_ahead', '0',
+                '-scenario', 'displayremoting', '-low_delay_brc', '1',
                 '-bf', '0', '-aud', '1', '-f', 'hevc', 'pipe:1',
             ]
             aud = AUD_HEVC
@@ -70,6 +71,7 @@ def _probe_backend(ffmpeg_exe, backend):
             args = [
                 '-pix_fmt', 'nv12', '-c:v', 'h264_qsv', '-preset', 'faster',
                 '-profile:v', 'high', '-async_depth', '1', '-look_ahead', '0',
+                '-scenario', 'displayremoting', '-low_delay_brc', '1',
                 '-bf', '0', '-aud', '1', '-f', 'h264', 'pipe:1',
             ]
             aud = AUD_H264
@@ -141,9 +143,9 @@ class H264Encoder:
         self.fps = max(5, min(60, int(fps)))
         self.bitrate = max(350, min(25000, int(bitrate_kbps)))
         # Smooth VBV keeps sharp details without QP pumping or multi-frame TCP stalls
-        self.maxrate = int(self.bitrate * 1.25)
-        self.bufsize = max(500, int(self.bitrate * 0.65))
-        self.gop = max(self.fps, min(120, self.fps * 2))
+        self.maxrate = int(self.bitrate * 1.2)
+        self.bufsize = max(500, int(self.bitrate * 0.55))
+        self.gop = max(self.fps, min(180, self.fps * 3))
         self.closed = False
         self.start_ts = time.monotonic()
         self._pts_queue = collections.deque(maxlen=128)
@@ -195,6 +197,8 @@ class H264Encoder:
                 '-profile:v', 'main',
                 '-async_depth', '1',
                 '-look_ahead', '0',
+                '-scenario', 'displayremoting',
+                '-low_delay_brc', '1',
                 '-bf', '0',
                 '-g', str(self.gop),
                 '-aud', '1',
@@ -233,6 +237,8 @@ class H264Encoder:
                 '-profile:v', 'high',
                 '-async_depth', '1',
                 '-look_ahead', '0',
+                '-scenario', 'displayremoting',
+                '-low_delay_brc', '1',
                 '-bf', '0',
                 '-g', str(self.gop),
                 '-aud', '1',

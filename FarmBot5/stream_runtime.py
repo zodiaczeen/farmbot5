@@ -108,17 +108,31 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         fps = state['fps']
         quality = state['quality']
         is_hevc = (state['codec'] == 'hevc')
-        presets = {
-            '360': (640, 360, 450 if is_hevc else 550),
-            '720': (1280, 720, 2200 if is_hevc else 3000),
-            '1080': (1920, 1080, 4200 if is_hevc else 6000),
-            '1080u': (1920, 1080, 6200 if is_hevc else 8500),
-        }
-        w, h, kbps = presets.get(quality, (1920, 1080, 4200 if is_hevc else 6000))
+        is_lan = bool(state.get('is_lan', False))
+        # Direct LAN has zero Cloudflare proxy hop -> Blu-ray bitrate!
+        # WAN/Cloudflare uses smooth low-delay bitrate to prevent TCP HoL movie stop-motion!
+        if is_lan:
+            presets = {
+                '360': (640, 360, 500 if is_hevc else 650),
+                '720': (1280, 720, 3200 if is_hevc else 4500),
+                '1080': (1920, 1080, 5500 if is_hevc else 7500),
+                '1080u': (1920, 1080, 8000 if is_hevc else 11000),
+            }
+        else:
+            presets = {
+                '360': (640, 360, 450 if is_hevc else 550),
+                '720': (1280, 720, 2000 if is_hevc else 2800),
+                '1080': (1920, 1080, 3400 if is_hevc else 4800),
+                '1080u': (1920, 1080, 4800 if is_hevc else 6500),
+            }
+        w, h, kbps = presets.get(quality, (1920, 1080, 3400 if is_hevc else 4800))
         stop = threading.Event()
         enc = None
         threads = []
-        activity = {'output': time.monotonic(), 'sending': None, 'failed': ''}
+        activity = {
+            'output': time.monotonic(), 'sending': None, 'failed': '',
+            'pkts': 0, 'last_send_ms': 0.0, 'max_send_ms': 0.0,
+        }
         slot = CaptureSlot(lambda: ctrl.fast_stream_bgra(target), stop, 1.0 / fps)
         try:
             enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
@@ -126,17 +140,24 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
             send(json.dumps({'type': 'stream_info', 'codec': enc.active_codec,
                              'codec_string': 'avc1.64002a' if enc.active_codec == 'h264' else '',
                              'backend': enc.backend, 'width': w, 'height': h,
-                             'fps': fps, 'quality': quality, 'bitrate_kbps': kbps}), opcode=1)
+                             'fps': fps, 'quality': quality, 'bitrate_kbps': kbps,
+                             'link': 'lan' if is_lan else 'wan'}), opcode=1)
 
             def output(encoder=enc):
                 try:
                     for packet in encoder.iter_packets():
                         if stop.is_set() or closed.is_set():
                             break
-                        activity['sending'] = time.monotonic()
+                        t_s = time.monotonic()
+                        activity['sending'] = t_s
                         send(packet, opcode=2)
+                        dt_ms = (time.monotonic() - t_s) * 1000.0
                         activity['sending'] = None
                         activity['output'] = time.monotonic()
+                        activity['pkts'] += 1
+                        activity['last_send_ms'] = dt_ms
+                        if dt_ms > activity['max_send_ms']:
+                            activity['max_send_ms'] = dt_ms
                     if not stop.is_set():
                         activity['failed'] = 'Encoder stopped producing video'
                         slot.wake()
@@ -170,18 +191,27 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                        threading.Thread(target=watchdog, daemon=True)]
             for thread in threads:
                 thread.start()
-            last_status = 0.0
+            last_status = time.monotonic()
+            last_pkts = 0
             last_seq = 0
             supports_cap_ts = bool(getattr(enc, 'supports_cap_ts', False))
             while not closed.is_set() and state['gen'] == gen:
                 # Frame-driven wake: pushes each unique captured frame exactly once with zero beat judder!
                 frame, cap_ts, seq, age, error = slot.wait_next(last_seq, timeout=0.2)
                 now = time.monotonic()
-                if now - last_status >= 1.0:
+                dt_st = now - last_status
+                if dt_st >= 1.0:
+                    cur_pkts = activity['pkts']
+                    enc_fps = round((cur_pkts - last_pkts) / max(0.01, dt_st), 1)
+                    last_pkts = cur_pkts
+                    max_s_ms = round(activity['max_send_ms'], 1)
+                    activity['max_send_ms'] = 0.0
                     status = {'type': 'stream_status', 'target': target,
                               'frame_age': age, 'error': error if frame is None else '',
                               'backend': enc.backend, 'codec': enc.active_codec,
-                              'quality': quality, 'retries': failures}
+                              'quality': quality, 'retries': failures,
+                              'enc_fps': enc_fps, 'max_send_ms': max_s_ms,
+                              'link': 'lan' if is_lan else 'wan'}
                     if on_status:
                         on_status(status)
                     send(json.dumps(status), opcode=1)
