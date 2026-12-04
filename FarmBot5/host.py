@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 628
-APK_VERSION_NAME = '6.0.0-alpha29'
+APK_VERSION_CODE = 629
+APK_VERSION_NAME = '6.0.0-alpha30'
 _WOL_CACHE = None
 
 
@@ -4422,6 +4422,9 @@ class Handler(BaseHTTPRequestHandler):
                         game_name=b.get('game_name', ''),
                     ))
                     return
+                if path == '/api/gaming/move-to-monitor':
+                    self.send(200, rm.move_active_game_to_monitor(b.get('monitor', '')))
+                    return
                 if path == '/api/gaming/assign-seat':
                     self.send(200, rm.assign_seat(b.get('device_id', ''), b.get('seat', 0)))
                     return
@@ -4716,7 +4719,7 @@ class Handler(BaseHTTPRequestHandler):
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-            self.connection.settimeout(8.0)
+            self.connection.settimeout(12.0)
         except OSError:
             pass
         self.close_connection = True
@@ -4730,7 +4733,11 @@ class Handler(BaseHTTPRequestHandler):
         def reader():
             try:
                 while not closed.is_set():
-                    op, data = _ws_read_frame(self.connection)
+                    try:
+                        op, data = _ws_read_frame(self.connection)
+                    except socket.timeout:
+                        # Audio WS is one-way PC->Phone; read timeout just means client is listening!
+                        continue
                     if op is None or op == 0x8:
                         break
                     if op == 0x9:
@@ -4752,10 +4759,15 @@ class Handler(BaseHTTPRequestHandler):
                 'channels': 2,
                 'device': streamer.device_name,
             }), opcode=0x1)
+            last_ping = time.monotonic()
             for adts_frame in streamer.iter_adts_frames():
                 if closed.is_set():
                     break
                 ws_send(adts_frame, opcode=0x2)
+                now_a = time.monotonic()
+                if now_a - last_ping >= 15.0:
+                    last_ping = now_a
+                    ws_send(b'ka', opcode=0x9)
         except Exception as exc:
             try:
                 ws_send(json.dumps({'type': 'error', 'error': str(exc)}), opcode=0x1)

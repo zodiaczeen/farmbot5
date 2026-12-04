@@ -2168,6 +2168,7 @@ $('pairedDevices').addEventListener('click', async ev => {
 
 // Diagnostics Tab
 async function loadDiagnostics(forceProbe = false) {
+  refreshSessionReportsPanel().catch(() => {});
   loadStreamDiagnostics().catch(e => { $('streamHealth').textContent = e.message; });
   try {
     const d = await api('/api/diagnostics' + (forceProbe ? '?refresh=1' : ''));
@@ -3209,20 +3210,43 @@ async function refreshSessionReportsPanel() {
     const res = await api('/api/session-reports');
     const items = res?.reports || [];
     if (!items.length) {
-      listEl.innerHTML = '<div class="small-note">No session reports recorded yet. Stream for 3+ seconds or tap Copy Report.</div>';
+      listEl.innerHTML = '<div class="small-note">No session reports recorded yet. Stream for 3+ seconds on Phone or Browser and reports will appear here automatically.</div>';
       return;
     }
-    listEl.innerHTML = items.slice(0, 10).map((it) => {
+    listEl.innerHTML = items.slice(0, 15).map((it) => {
       const ok = String(it.summary || '').startsWith('OK:');
       const cls = ok ? 'ok' : 'err';
-      return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;background:rgba(255,255,255,0.03);border-radius:6px;">
-        <div style="min-width:0;flex:1;">
-          <div style="font:600 12px monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.file)}</div>
-          <div class="tag ${cls}" style="margin-top:3px;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.summary || 'Saved')}</div>
+      return `<div class="stack" style="gap:6px;padding:8px 10px;background:rgba(255,255,255,0.03);border:1px solid var(--line);border-radius:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+          <div style="min-width:0;flex:1;">
+            <div style="font:600 12px monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.file)}</div>
+            <div class="tag ${cls}" style="margin-top:3px;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.summary || 'Saved')}</div>
+          </div>
+          <div style="display:flex;gap:6px;">
+            <button type="button" class="secondary small-btn" data-view-report="${esc(it.file)}">View</button>
+            <button type="button" class="secondary small-btn" data-copy-report="${esc(it.file)}">Copy</button>
+          </div>
         </div>
-        <button type="button" class="secondary small-btn" data-copy-report="${esc(it.file)}">Copy</button>
+        <pre class="report-preview" data-preview-for="${esc(it.file)}" hidden style="margin:0;padding:8px;background:rgba(0,0,0,0.35);border-radius:6px;font:11px/1.4 monospace;white-space:pre-wrap;max-height:260px;overflow:auto;"></pre>
       </div>`;
     }).join('');
+    listEl.querySelectorAll('[data-view-report]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const fname = btn.getAttribute('data-view-report');
+        const pre = listEl.querySelector(`[data-preview-for="${CSS.escape(fname)}"]`);
+        if (!pre) return;
+        if (!pre.hidden) { pre.hidden = true; btn.textContent = 'View'; return; }
+        pre.textContent = 'Loading...';
+        pre.hidden = false;
+        btn.textContent = 'Hide';
+        try {
+          const r = await api('/api/session-reports/file?name=' + encodeURIComponent(fname));
+          pre.textContent = r?.text || '(empty report)';
+        } catch (e) {
+          pre.textContent = 'Failed to load: ' + e.message;
+        }
+      });
+    });
     listEl.querySelectorAll('[data-copy-report]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const fname = btn.getAttribute('data-copy-report');
@@ -3242,17 +3266,7 @@ async function refreshSessionReportsPanel() {
   }
 }
 
-$('viewReportsBtn')?.addEventListener('click', () => {
-  const p = $('sessionReportsPanel');
-  if (!p) return;
-  p.hidden = !p.hidden;
-  if (!p.hidden) refreshSessionReportsPanel();
-});
 $('refreshReportsBtn')?.addEventListener('click', refreshSessionReportsPanel);
-$('closeReportsBtn')?.addEventListener('click', () => {
-  const p = $('sessionReportsPanel');
-  if (p) p.hidden = true;
-});
 
 function bindSurfaceGestures(surfaceEl) {
   if (!surfaceEl) return;
@@ -4621,7 +4635,8 @@ function renderGamingRoom(rm, isAdmin) {
       : 'No game selected yet — click "Auto-Scan PC Games" or "Browse PC Files" below.';
   }
 
-  // Buddy Hero banner (non-admin Gaming Buddy)
+  // Top Dedicated Game Shelf is for Host/Admin; Buddy Hero is for Gaming Buddy
+  if ($('grTopShelfPanel')) $('grTopShelfPanel').hidden = !isAdmin;
   if ($('grBuddyHero')) {
     $('grBuddyHero').hidden = isAdmin;
     if (!isAdmin) {
@@ -4853,6 +4868,23 @@ $('grTestRumbleBtn')?.addEventListener('click', async () => {
     try { navigator.vibrate(200); } catch (_) {}
   }
 });
+$('grTopScanBtn')?.addEventListener('click', () => {
+  $('grScanGamesBtn')?.click();
+  $('grScanResults')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+});
+$('grTopBrowseBtn')?.addEventListener('click', () => {
+  const box = $('grFileBrowserBox');
+  if (box && box.hidden) $('grToggleBrowserBtn')?.click();
+  box?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+});
+$('grMoveMonitorBtn')?.addEventListener('click', async () => {
+  const mon = $('grMonitorSelect')?.value || 'monitor:1';
+  const r = await post('/api/gaming/move-to-monitor', { monitor: mon },
+    mon === 'monitor:1' ? 'Moved game window to Monitor 2!' : 'Moved game window to Monitor 1!');
+  if (r && !r.ok) {
+    msg(r.error || 'Could not locate active game window — switch game to Borderless/Windowed once.');
+  }
+});
 $('grScanGamesBtn')?.addEventListener('click', async () => {
   const box = $('grScanResults');
   if (!box) return;
@@ -4883,10 +4915,11 @@ $('grScanGamesBtn')?.addEventListener('click', async () => {
       b.onclick = async () => {
         const added = await post('/api/gaming/library/add', { path: b.dataset.path, name: b.dataset.name }, `Added ${b.dataset.name} to Game Shelf!`);
         if (added) {
-          gamingDraftGame = { path: b.dataset.path, name: b.dataset.name };
-          b.textContent = '✓ Added';
+          gamingDraftGame = { path: b.dataset.path, name: added.item?.name || b.dataset.name };
+          b.textContent = '✓ In Top Shelf';
           b.disabled = true;
-          loadGamingRoom(true);
+          await loadGamingRoom(true);
+          $('grTopShelfPanel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
       };
     });

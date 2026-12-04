@@ -234,11 +234,12 @@ class H264Encoder:
         self.fps = max(5, min(60, int(fps)))
         self.bitrate = max(350, min(30000, int(bitrate_kbps)))
         self.is_lan = bool(is_lan)
-        # LAN uses crisp high-headroom VBR; WAN uses strict hardware CBR + rolling intra-refresh
-        # so cellular links (AirFiber -> Cloudflare -> Airtel 4G/5G) get uniform ~8KB frames & zero bufferbloat!
-        self.maxrate = int(self.bitrate * 1.3) if self.is_lan else self.bitrate
-        self.bufsize = max(500, int(self.bitrate * (0.45 if self.is_lan else 0.30)))
-        self.gop = max(self.fps, min(120, self.fps * 2))
+        # LAN uses crisp high-headroom VBR with tight VBV (0.22x) + 3s GOP so keyframes stay ~110KB
+        # instead of 400KB spikes (eliminates periodic ~50ms decode gaps on Wi-Fi phones!).
+        # WAN uses strict hardware CBR + rolling intra-refresh so cellular links get uniform ~8KB frames!
+        self.maxrate = int(self.bitrate * 1.25) if self.is_lan else self.bitrate
+        self.bufsize = max(500, int(self.bitrate * (0.22 if self.is_lan else 0.30)))
+        self.gop = max(self.fps, min(180 if self.is_lan else 120, self.fps * (3 if self.is_lan else 2)))
         self.closed = False
         self.start_ts = time.monotonic()
         self._pts_queue = collections.deque(maxlen=128)

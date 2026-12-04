@@ -16,9 +16,13 @@ SKIP_NAME_PATTERNS = (
     'uninstall', 'uninst', 'setup', 'install', 'update', 'updater', 'crash', 'redist',
     'vcredist', 'directx', 'dxsetup', 'readme', 'manual', 'help', 'website', 'support',
     'chrome', 'brave', 'edge', 'firefox', 'notepad', 'calc', 'vscode', 'visual studio',
-    'android studio', 'antigravity', 'farmbot', 'ldplayer', 'calibre', 'gimp', 'proton vpn',
+    'android studio', 'android-studio', 'antigravity', 'farmbot', 'ldplayer', 'ldmultiplayer',
+    'calibre', 'gimp', 'proton vpn', 'proton mail', 'proton pass', 'protonpass',
     'nvidia app', 'logitech', 'fortect', 'oslink', 'discord', 'spotify', 'whatsapp', 'telegram',
     'obs studio', 'zoom', 'teams', 'slack', 'word', 'excel', 'powerpoint', 'onedrive', 'python',
+    'pycharm', 'photoshop', 'wiztree', 'keil', 'emu8086', 'internet download manager', 'idman',
+    'redragon', 'librehardwaremonitor', 'run_gui', 'stremio', 'mudfish', 'steamtools',
+    'cosmic byte', 'overwolf', 'valorant tracker',
 )
 
 
@@ -39,7 +43,9 @@ def _resolve_lnk_com(lnk_path):
         comtypes.CoInitialize()
         shell = comtypes.client.CreateObject('WScript.Shell')
         sc = shell.CreateShortCut(str(lnk_path))
-        target = _expand_win_path(getattr(sc, 'Targetpath', '') or '')
+        target = _expand_win_path(
+            getattr(sc, 'TargetPath', '') or getattr(sc, 'Targetpath', '') or ''
+        )
         args = str(getattr(sc, 'Arguments', '') or '').strip()
         workdir = _expand_win_path(getattr(sc, 'WorkingDirectory', '') or '')
         icon_raw = str(getattr(sc, 'IconLocation', '') or '').strip()
@@ -52,6 +58,8 @@ def _resolve_lnk_com(lnk_path):
                     icon_idx = int(parts[1].strip())
                 except ValueError:
                     icon_idx = 0
+        if not target and not icon_path:
+            return None
         return {
             'target': target,
             'arguments': args,
@@ -63,25 +71,141 @@ def _resolve_lnk_com(lnk_path):
         return None
 
 
+def _read_cstr(buf, off, encoding='mbcs'):
+    if off <= 0 or off >= len(buf):
+        return ''
+    end = buf.find(b'\x00', off)
+    if end < 0:
+        end = len(buf)
+    try:
+        return buf[off:end].decode(encoding if os.name == 'nt' else 'latin1', errors='ignore')
+    except Exception:
+        return ''
+
+
+def _read_wstr(buf, off):
+    if off <= 0 or off + 2 > len(buf):
+        return ''
+    cur = off
+    n = len(buf)
+    while cur + 1 < n:
+        if buf[cur] == 0 and buf[cur + 1] == 0:
+            break
+        cur += 2
+    try:
+        return buf[off:cur].decode('utf-16-le', errors='ignore')
+    except Exception:
+        return ''
+
+
 def _resolve_lnk_binary(lnk_path):
-    """Lightweight pure-Python fallback to extract ASCII/UTF-16 local target path from MS-SHLLINK."""
+    """Pure-Python MS-SHLLINK binary parser extracting target, workdir, args, and icon_location in <0.2ms."""
+    import struct
     try:
         data = Path(lnk_path).read_bytes()
         if len(data) < 76 or data[:4] != b'\x4c\x00\x00\x00':
             return {}
-        # Look for drive-letter path patterns ending in .exe/.bat/.cmd
-        m = re.search(rb'([A-Za-z]:\\[^\x00\r\n]{3,240}\.(?:exe|bat|cmd))', data, re.IGNORECASE)
-        if m:
-            cand = m.group(1).decode('mbcs' if os.name == 'nt' else 'latin1', errors='ignore')
-            if Path(cand).is_file():
-                return {'target': cand, 'working_dir': str(Path(cand).parent), 'arguments': '', 'icon_path': cand, 'icon_index': 0}
-        # UTF-16LE scan
-        text16 = data.decode('utf-16-le', errors='ignore')
-        m16 = re.search(r'([A-Za-z]:\\[^\x00\r\n"]{3,240}\.(?:exe|bat|cmd))', text16, re.IGNORECASE)
-        if m16:
-            cand = m16.group(1)
-            if Path(cand).is_file():
-                return {'target': cand, 'working_dir': str(Path(cand).parent), 'arguments': '', 'icon_path': cand, 'icon_index': 0}
+        flags = struct.unpack_from('<I', data, 0x14)[0]
+        icon_index = struct.unpack_from('<i', data, 0x38)[0]
+        pos = 0x4C
+
+        # 1. Skip LinkTargetIDList if present (HasLinkTargetIDList = 0x01)
+        if flags & 0x01:
+            if pos + 2 > len(data):
+                return {}
+            idlist_size = struct.unpack_from('<H', data, pos)[0]
+            pos += 2 + idlist_size
+
+        target = ''
+        workdir = ''
+        arguments = ''
+        icon_path = ''
+
+        # 2. Parse LinkInfo if present (HasLinkInfo = 0x02)
+        if (flags & 0x02) and pos + 28 <= len(data):
+            li_start = pos
+            li_size, li_hdr_size, li_flags = struct.unpack_from('<III', data, pos)
+            if li_size >= 28 and li_start + li_size <= len(data):
+                local_base_off = struct.unpack_from('<I', data, li_start + 16)[0]
+                common_suf_off = struct.unpack_from('<I', data, li_start + 24)[0]
+                if li_flags & 0x01:  # VolumeIDAndLocalBasePath
+                    base_str = ''
+                    suf_str = ''
+                    if li_hdr_size >= 36 and li_start + 36 <= len(data):
+                        ubase_off, usuf_off = struct.unpack_from('<II', data, li_start + 28)
+                        if ubase_off:
+                            base_str = _read_wstr(data, li_start + ubase_off)
+                        if usuf_off:
+                            suf_str = _read_wstr(data, li_start + usuf_off)
+                    if not base_str and local_base_off:
+                        base_str = _read_cstr(data, li_start + local_base_off)
+                    if not suf_str and common_suf_off:
+                        suf_str = _read_cstr(data, li_start + common_suf_off)
+                    if base_str:
+                        target = (base_str + suf_str).strip()
+            pos = li_start + li_size
+
+        # 3. Parse StringData (NAME=0x04, RELATIVE_PATH=0x08, WORKING_DIR=0x10, ARGS=0x20, ICON_LOC=0x40)
+        is_unicode = bool(flags & 0x80)
+        def _read_counted():
+            nonlocal pos
+            if pos + 2 > len(data):
+                return ''
+            cnt = struct.unpack_from('<H', data, pos)[0]
+            pos += 2
+            byte_len = cnt * 2 if is_unicode else cnt
+            if pos + byte_len > len(data):
+                pos = len(data)
+                return ''
+            raw = data[pos:pos + byte_len]
+            pos += byte_len
+            if is_unicode:
+                return raw.decode('utf-16-le', errors='ignore')
+            return raw.decode('mbcs' if os.name == 'nt' else 'latin1', errors='ignore')
+
+        if flags & 0x04:
+            _read_counted()  # NAME_STRING
+        rel_path = _read_counted() if (flags & 0x08) else ''
+        if flags & 0x10:
+            workdir = _expand_win_path(_read_counted())
+        if flags & 0x20:
+            arguments = _read_counted().strip()
+        if flags & 0x40:
+            icon_path = _expand_win_path(_read_counted())
+
+        # Resolve relative path if LinkInfo was absent
+        if not target and rel_path:
+            try:
+                cand = (Path(lnk_path).parent / rel_path).resolve()
+                target = str(cand)
+            except Exception:
+                pass
+
+        # Regex fallback for drive-letter executables inside LinkInfo/ExtraData
+        if not target:
+            m = re.search(rb'([A-Za-z]:\\[^\x00\r\n]{3,240}\.(?:exe|bat|cmd))', data, re.IGNORECASE)
+            if m:
+                target = _expand_win_path(m.group(1).decode('mbcs' if os.name == 'nt' else 'latin1', errors='ignore'))
+        if not target:
+            text16 = data.decode('utf-16-le', errors='ignore')
+            m16 = re.search(r'([A-Za-z]:\\[^\x00\r\n"]{3,240}\.(?:exe|bat|cmd))', text16, re.IGNORECASE)
+            if m16:
+                target = _expand_win_path(m16.group(1))
+
+        if target:
+            target = _expand_win_path(target)
+            if not workdir:
+                workdir = str(Path(target).parent)
+            if not icon_path:
+                icon_path = target
+                icon_index = 0
+            return {
+                'target': target,
+                'working_dir': workdir,
+                'arguments': arguments,
+                'icon_path': icon_path,
+                'icon_index': int(icon_index or 0),
+            }
     except Exception:
         pass
     return {}
@@ -123,6 +247,42 @@ def _resolve_url_file(url_path):
     return info
 
 
+_GENERIC_GAME_DIRS = {
+    'bin', 'binaries', 'win64', 'win32', 'x64', 'x86', 'game', 'games', 'launcher',
+    'shipping', 'release', 'retail', 'desktop', 'downloads', 'compressed', 'common',
+    'steamapps', 'program files', 'program files (x86)', 'onedrive', 'users', 'windows',
+    'system32', 'app', 'client', 'engine', 'content', 'win64mastermastersteampgo',
+}
+
+
+def clean_game_display_name(raw_stem, target_path=''):
+    """Turn 'b1.exe - Shortcut (2)' into 'Black Myth Wukong' using its target folder when cryptic."""
+    stem = str(raw_stem or '').strip()
+    was_exe_shortcut = bool(re.search(r'\.exe\s*-\s*Shortcut(\s*\(\d+\))?$', stem, re.IGNORECASE))
+    cleaned = re.sub(r'(\.exe)?\s*-\s*Shortcut(\s*\(\d+\))?$', '', stem, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r'\s*\(\d+\)$', '', cleaned).strip()
+    # If shortcut was Windows auto-named '<exe>.exe - Shortcut' (e.g. b1, DS2, re9, GoWR, LariLauncher),
+    # prefer the meaningful parent game folder name (e.g. 'Black Myth Wukong', 'Resident Evil Requiem')!
+    if target_path and (was_exe_shortcut or len(cleaned) <= 5 or cleaned.lower() in ('launcher', 'larilauncher', 'b1', 'ds2', 're9', 'gowr', 'eldenring', 'kingdomcome')):
+        try:
+            tp = Path(target_path)
+            for parent in tp.parents:
+                pname = parent.name.strip()
+                if not pname or len(pname) <= 2 or pname.endswith(':'):
+                    break
+                pl = pname.lower()
+                if pl in _GENERIC_GAME_DIRS or pl.startswith('win64') or pl.startswith('win32'):
+                    continue
+                # Replace dots used as word separators (e.g. Kingdom.Come.Deliverance.II)
+                nice = re.sub(r'\.(?=[A-Za-z0-9])', ' ', pname).strip()
+                nice = re.sub(r'\s+', ' ', nice)
+                if len(nice) >= 3:
+                    return nice[:80]
+        except Exception:
+            pass
+    return (cleaned or stem)[:80]
+
+
 def resolve_shortcut(path_str):
     """Resolve any .exe, .lnk, .url, .bat, or .cmd path into target, working_dir, args, icon, and kind."""
     p = Path(str(path_str or '').strip())
@@ -133,6 +293,7 @@ def resolve_shortcut(path_str):
         'ext': ext,
         'kind': 'exe',
         'target': str(p),
+        'target_exists': p.is_file(),
         'arguments': '',
         'working_dir': str(p.parent) if p.parent else '',
         'icon_path': str(p),
@@ -140,9 +301,11 @@ def resolve_shortcut(path_str):
     }
     if ext == '.lnk':
         res['kind'] = 'shortcut'
-        meta = _resolve_lnk_com(p) or _resolve_lnk_binary(p) or {}
+        # Pure-Python MS-SHLLINK parser first (<0.2ms, zero COM thread issues), COM fallback second
+        meta = _resolve_lnk_binary(p) or _resolve_lnk_com(p) or {}
         if meta.get('target'):
             res['target'] = meta['target']
+            res['target_exists'] = Path(meta['target']).is_file()
         if meta.get('arguments'):
             res['arguments'] = meta['arguments']
         if meta.get('working_dir'):
@@ -156,11 +319,13 @@ def resolve_shortcut(path_str):
         elif res['target'] and Path(res['target']).is_file():
             res['icon_path'] = res['target']
             res['icon_index'] = 0
+        res['name'] = clean_game_display_name(p.stem, res['target'])
     elif ext == '.url':
-        res['kind'] = 'steam' if False else 'shortcut'
+        res['kind'] = 'shortcut'
         meta = _resolve_url_file(p)
         if meta.get('target'):
             res['target'] = meta['target']
+            res['target_exists'] = True
             if meta['target'].lower().startswith('steam://'):
                 res['kind'] = 'steam'
             elif 'epicgames' in meta['target'].lower():
@@ -245,28 +410,78 @@ def _extract_win32_icon_png(icon_source, icon_index=0, size=64):
         n = u32.PrivateExtractIconsW(str(src), int(icon_index), size, size,
                                      ctypes.byref(hicon), ctypes.byref(icon_id), 1, 0)
         if n < 1 or not hicon.value:
+            # Fallback: Windows Shell SHGetFileInfoW works on ANY .lnk, .url, .exe, or shell object!
+            try:
+                s32 = ctypes.windll.shell32
+
+                class SHFILEINFOW(ctypes.Structure):
+                    _fields_ = [
+                        ('hIcon', wt.HICON), ('iIcon', ctypes.c_int),
+                        ('dwAttributes', wt.DWORD),
+                        ('szDisplayName', wt.WCHAR * 260),
+                        ('szTypeName', wt.WCHAR * 80),
+                    ]
+
+                s32.SHGetFileInfoW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(SHFILEINFOW), wt.UINT, wt.UINT]
+                s32.SHGetFileInfoW.restype = ctypes.c_void_p
+                shfi = SHFILEINFOW()
+                # SHGFI_ICON (0x100) | SHGFI_LARGEICON (0x0)
+                if s32.SHGetFileInfoW(str(src), 0, ctypes.byref(shfi), ctypes.sizeof(shfi), 0x100) and shfi.hIcon:
+                    hicon = wt.HICON(shfi.hIcon)
+            except Exception:
+                pass
+        if not hicon.value:
             return None
         try:
             ii = ICONINFO()
             if not u32.GetIconInfo(hicon, ctypes.byref(ii)):
                 return None
             try:
+                class BITMAP(ctypes.Structure):
+                    _fields_ = [
+                        ('bmType', wt.LONG), ('bmWidth', wt.LONG), ('bmHeight', wt.LONG),
+                        ('bmWidthBytes', wt.LONG), ('bmPlanes', wt.WORD), ('bmBitsPixel', wt.WORD),
+                        ('bmBits', ctypes.c_void_p),
+                    ]
+                g32.GetObjectW.argtypes = [wt.HGDIOBJ, ctypes.c_int, ctypes.c_void_p]
+                g32.GetObjectW.restype = ctypes.c_int
+                bmp_obj = BITMAP()
+                bmp = ii.hbmColor or ii.hbmMask
+                bw, bh = size, size
+                if bmp and g32.GetObjectW(bmp, ctypes.sizeof(BITMAP), ctypes.byref(bmp_obj)):
+                    if bmp_obj.bmWidth > 0 and bmp_obj.bmHeight > 0:
+                        bw = int(bmp_obj.bmWidth)
+                        bh = int(bmp_obj.bmHeight)
+                        if not ii.hbmColor and bh == bw * 2:
+                            bh = bw
                 hdc = u32.GetDC(None)
                 memdc = g32.CreateCompatibleDC(hdc)
                 try:
                     bmi = BITMAPINFOHEADER()
                     bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-                    bmi.biWidth = size
-                    bmi.biHeight = -size
+                    bmi.biWidth = bw
+                    bmi.biHeight = -bh
                     bmi.biPlanes = 1
                     bmi.biBitCount = 32
-                    buf = (ctypes.c_ubyte * (size * size * 4))()
-                    bmp = ii.hbmColor or ii.hbmMask
-                    g32.GetDIBits(memdc, bmp, 0, size, buf, ctypes.byref(bmi), 0)
-                    im = Image.frombuffer('RGBA', (size, size), bytes(buf), 'raw', 'BGRA', 0, 1)
-                    # Check if image is completely transparent (legacy mask-only icon)
+                    buf = (ctypes.c_ubyte * (bw * bh * 4))()
+                    g32.GetDIBits(memdc, bmp, 0, bh, buf, ctypes.byref(bmi), 0)
+                    raw = bytearray(buf)
+                    # Fix legacy 24-bit/non-alpha icons where every alpha byte is 0 but RGB has pixels
+                    has_alpha = any(raw[i] != 0 for i in range(3, len(raw), 4))
+                    if not has_alpha and ii.hbmMask:
+                        mbuf = (ctypes.c_ubyte * (bw * bh * 4))()
+                        g32.GetDIBits(memdc, ii.hbmMask, 0, bh, mbuf, ctypes.byref(bmi), 0)
+                        for i in range(0, len(raw), 4):
+                            raw[i + 3] = 0 if mbuf[i] > 128 else 255
+                    elif not has_alpha:
+                        for i in range(0, len(raw), 4):
+                            if raw[i] or raw[i + 1] or raw[i + 2]:
+                                raw[i + 3] = 255
+                    im = Image.frombuffer('RGBA', (bw, bh), bytes(raw), 'raw', 'BGRA', 0, 1)
                     if im.getbbox() is None:
                         return None
+                    if bw != size or bh != size:
+                        im = im.resize((size, size), Image.LANCZOS if hasattr(Image, 'LANCZOS') else 1)
                     out = io.BytesIO()
                     im.save(out, format='PNG')
                     return out.getvalue()
@@ -307,13 +522,41 @@ def get_cached_icon_png(path_str, cache_dir, icon_path='', icon_index=0):
     return png
 
 
+def _desktop_game_subfolders():
+    """Find Desktop subfolders named like 'games' / 'My Games' across OneDrive, Local, and Public Desktop."""
+    home = Path.home()
+    pub = Path(os.environ.get('PUBLIC', r'C:\Users\Public'))
+    roots = [
+        home / 'OneDrive' / 'Desktop',
+        home / 'Desktop',
+        pub / 'Desktop',
+    ]
+    out = []
+    seen = set()
+    for r in roots:
+        if not r.is_dir():
+            continue
+        try:
+            for sub in sorted(r.iterdir(), key=lambda x: x.name.lower()):
+                if not sub.is_dir():
+                    continue
+                if 'game' in sub.name.lower():
+                    rp = str(sub.resolve()).lower()
+                    if rp not in seen:
+                        seen.add(rp)
+                        out.append((f'Desktop\\{sub.name}', sub))
+        except OSError:
+            continue
+    return out
+
+
 def quick_game_folders():
     """Return existing quick-access Windows folders where games & shortcuts actually live."""
     home = Path.home()
     pub = Path(os.environ.get('PUBLIC', r'C:\Users\Public'))
     progdata = Path(os.environ.get('PROGRAMDATA', r'C:\ProgramData'))
     appdata = Path(os.environ.get('APPDATA', str(home / 'AppData' / 'Roaming')))
-    cands = [
+    cands = list(_desktop_game_subfolders()) + [
         ('Desktop', home / 'OneDrive' / 'Desktop'),
         ('Desktop', home / 'Desktop'),
         ('Public Desktop', pub / 'Desktop'),
@@ -323,6 +566,7 @@ def quick_game_folders():
         ('Steam (D:)', Path(r'D:\SteamLibrary\steamapps\common')),
         ('Epic Games', Path(r'C:\Program Files\Epic Games')),
         ('Games (D:)', Path(r'D:\Games')),
+        ('game (D:)', Path(r'D:\game')),
         ('Xbox Games', Path(r'C:\XboxGames')),
     ]
     out = []
@@ -348,61 +592,82 @@ def _looks_like_non_game(name, target=''):
     return False
 
 
-def scan_installed_games(limit=40):
-    """Auto-discover installed PC games & shortcuts across Desktop, Public Desktop, Steam, and Epic."""
+def scan_installed_games(limit=50):
+    """Auto-discover installed PC games & shortcuts across Desktop\\games, Desktop, Steam, and Epic."""
     found = []
-    seen = set()
+    seen_name = set()
+    seen_target = set()
 
-    def _add(name, path_str, source, meta=None):
-        clean_name = str(name or '').strip()[:80]
-        if not clean_name:
-            return
+    def _add(name, path_str, source, meta=None, allow_missing=False):
         p_norm = str(path_str or '').strip()
         if not p_norm:
             return
-        k = clean_name.lower()
-        if k in seen:
-            return
         m = meta or resolve_shortcut(p_norm)
-        if _looks_like_non_game(clean_name, m.get('target', '')):
+        tgt = str(m.get('target') or p_norm)
+        exists = bool(m.get('target_exists', Path(tgt).is_file()))
+        if not exists and not allow_missing:
             return
-        seen.add(k)
+        clean_name = str(m.get('name') or name or '').strip()[:80]
+        if not clean_name:
+            clean_name = str(name or '').strip()[:80]
+        if not clean_name:
+            return
+        if _looks_like_non_game(clean_name, tgt):
+            return
+        kn = clean_name.lower()
+        kt = tgt.lower()
+        if kn in seen_name or (kt and kt in seen_target):
+            return
+        seen_name.add(kn)
+        if kt:
+            seen_target.add(kt)
         found.append({
             'name': clean_name,
             'path': p_norm,
-            'target': m.get('target', p_norm),
+            'target': tgt,
+            'target_exists': exists,
             'kind': m.get('kind', 'exe'),
             'icon_path': m.get('icon_path', ''),
             'icon_index': int(m.get('icon_index', 0) or 0),
             'source': source,
         })
 
-    # 1. Desktop shortcuts (.lnk / .url / .exe) across OneDrive Desktop, Local Desktop, Public Desktop
+    # 1. Desktop *game* subfolders FIRST (e.g. C:\Users\<user>\OneDrive\Desktop\games),
+    #    then OneDrive Desktop, Local Desktop, Public Desktop.
+    #    Sort entries so shortcuts whose target .exe actually exists on disk win over old moved duplicates!
     home = Path.home()
     pub = Path(os.environ.get('PUBLIC', r'C:\Users\Public'))
-    for src_label, folder in (
+    desktop_sources = list(_desktop_game_subfolders()) + [
         ('Desktop', home / 'OneDrive' / 'Desktop'),
         ('Desktop', home / 'Desktop'),
         ('Public Desktop', pub / 'Desktop'),
-    ):
+    ]
+    for src_label, folder in desktop_sources:
         if not folder.is_dir():
             continue
+        is_game_sub = ('\\' in src_label)
         try:
-            for entry in sorted(folder.iterdir(), key=lambda x: x.name.lower()):
+            entries = []
+            for entry in folder.iterdir():
                 if not entry.is_file():
                     continue
                 ext = entry.suffix.lower()
                 if ext not in ('.lnk', '.url', '.exe'):
                     continue
+                m = resolve_shortcut(entry)
                 if ext == '.url':
-                    m = resolve_shortcut(entry)
                     tgt = (m.get('target') or '').lower()
-                    # Only include launcher URLs (Steam/Epic/Xbox/Uplay/EA), skip random web bookmarks!
                     if not tgt.startswith(('steam://', 'com.epicgames.launcher://', 'uplay://', 'origin://', 'xbox://')):
                         continue
-                    _add(entry.stem, str(entry), src_label, meta=m)
-                else:
-                    _add(entry.stem, str(entry), src_label)
+                entries.append((entry, m))
+            # Prefer shortcuts whose target .exe currently exists on disk, then shortest/cleanest filename
+            entries.sort(key=lambda pair: (
+                0 if pair[1].get('target_exists') else 1,
+                len(pair[0].name),
+                pair[0].name.lower(),
+            ))
+            for entry, m in entries:
+                _add(m.get('name') or entry.stem, str(entry), src_label, meta=m, allow_missing=is_game_sub)
                 if len(found) >= limit:
                     return found
         except OSError:

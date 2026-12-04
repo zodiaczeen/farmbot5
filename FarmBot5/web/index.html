@@ -95,6 +95,20 @@
           </div>
         </div>
 
+        <div id="grTopShelfPanel" class="panel stack" style="margin-bottom:14px;">
+          <div class="heading" style="flex-wrap:wrap;gap:6px;">
+            <div>
+              <small>PINNED GAMES &middot; 1-TAP PLAY ON MONITOR 2</small>
+              <h2>🎮 My Game Shelf</h2>
+            </div>
+            <div class="actions" style="gap:6px;">
+              <button id="grTopScanBtn" class="secondary small-btn" type="button">🔍 Auto-Scan Games</button>
+              <button id="grTopBrowseBtn" class="secondary small-btn" type="button">+ Add from PC</button>
+            </div>
+          </div>
+          <div id="grLibraryList" class="gr-game-grid"></div>
+        </div>
+
         <div class="accounts">
           <!-- LEFT COLUMN: ADMIN ROOM SETUP & GAME LAUNCHER -->
           <div id="grAdminPanel" class="panel stack">
@@ -122,21 +136,21 @@
               <button id="grOpenRoomBtn" type="button">1. Open Room &amp; Plug Controllers</button>
               <button id="grPrepPadsBtn" class="secondary" type="button">Re-Plug Xbox Controllers</button>
               <button id="grStartGameBtn" class="accent-outline" type="button" hidden>2. Launch Game &amp; Lock Fullscreen</button>
+              <button id="grMoveMonitorBtn" class="secondary" type="button">↪ Move Game &rarr; Monitor 2</button>
               <button id="grEndRoomBtn" class="danger secondary" type="button" hidden>End Session</button>
             </div>
             <p id="grControllerStatus" class="hint-line">Controllers: click "Open Room &amp; Plug Controllers" first so Mortal Kombat / FIFA detects all players before launch.</p>
 
             <hr style="border:0;border-top:1px solid var(--line);margin:8px 0;">
             <div class="heading" style="flex-wrap:wrap;gap:6px;">
-              <div><small>GAME LIBRARY · REAL ICONS &amp; SHORTCUTS</small><h2>Game Shelf (.exe / .lnk / Steam / Epic)</h2></div>
+              <div><small>DISCOVER &amp; ADD TO TOP SHELF</small><h2>Add PC Games (.exe / .lnk / Steam / Epic)</h2></div>
               <div class="actions" style="gap:6px;">
                 <button id="grScanGamesBtn" class="small-btn" type="button">🔍 Auto-Scan PC Games</button>
                 <button id="grToggleBrowserBtn" class="secondary small-btn" type="button">Browse PC Files</button>
               </div>
             </div>
-            <div id="grSelectedGameLine" class="small-note">No game selected yet (you can also launch any game manually on Monitor 2).</div>
+            <div id="grSelectedGameLine" class="small-note">No game selected yet (pick a game from your Top Shelf or Auto-Scan below).</div>
             <div id="grScanResults" class="gr-game-grid" hidden style="margin:6px 0;"></div>
-            <div id="grLibraryList" class="gr-game-grid"></div>
 
             <div id="grFileBrowserBox" class="panel stack" hidden style="margin-top:6px;">
               <div id="grQuickFoldersBar" class="actions" style="flex-wrap:wrap;gap:4px;"></div>
@@ -464,18 +478,6 @@
             <span id="liveFpsBadge" class="tag">Idle</span>
             <span id="ctlStatusBadge" class="tag" hidden>Control</span>
             <button id="diagToggleBtn" class="secondary small-btn" type="button">Stats</button>
-            <button id="copySessionReportBtn" class="secondary small-btn" type="button">Copy Report</button>
-            <button id="viewReportsBtn" class="secondary small-btn" type="button">Reports</button>
-          </div>
-          <div id="sessionReportsPanel" class="panel" hidden style="margin-top:8px;padding:10px;border:1px solid rgba(167,139,250,0.35);">
-            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
-              <strong>Recent Session Reports (Intended vs Actual)</strong>
-              <div style="display:flex;gap:6px;">
-                <button id="refreshReportsBtn" class="secondary small-btn" type="button">Refresh</button>
-                <button id="closeReportsBtn" class="secondary small-btn" type="button">&times;</button>
-              </div>
-            </div>
-            <div id="sessionReportsList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;"></div>
           </div>
           <div class="actions">
             <input id="typeText" placeholder="ASCII text to type on active screen">
@@ -593,6 +595,12 @@
             <a href="/api/diagnostics/export" download="farmbot-diagnostics.json">Download diagnostics (secrets removed)</a>
           </div>
           <div id="streamHealth" class="stack"></div>
+          <h2>Session Reports (Intended vs Actual)</h2>
+          <p class="small-note">Automatic FPS, jitter, freeze, and input-latency reports saved from all Android &amp; Browser streaming sessions.</p>
+          <div class="actions">
+            <button id="refreshReportsBtn" type="button" class="secondary">Refresh session reports</button>
+          </div>
+          <div id="sessionReportsList" class="stack" style="max-height:340px;overflow-y:auto;"></div>
           <h2>Account to emulator assignments</h2>
           <p class="small-note">Stop workers before changing assignments. Each account must have its own online LDPlayer device.</p>
           <div id="deviceDiscovery" class="stack"></div>
@@ -764,7 +772,7 @@
     </div>
   </div>
 
-  <script src="/stream_client.js?v=605"></script>
-  <script src="/app.js?v=605"></script>
+  <script src="/stream_client.js?v=629"></script>
+  <script src="/app.js?v=629"></script>
 </body>
 </html>

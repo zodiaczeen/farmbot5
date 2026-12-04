@@ -345,7 +345,8 @@ class _AudioSubscription:
     def __init__(self, hub, device_name):
         self._hub = hub
         self.device_name = device_name
-        self._q = queue.Queue(maxsize=32)
+        # 96 ADTS frames (~2.0s) absorbs 4G/5G cellular TCP jitter bursts without dropping audio frames
+        self._q = queue.Queue(maxsize=96)
         self._closed = False
 
     def push(self, frame):

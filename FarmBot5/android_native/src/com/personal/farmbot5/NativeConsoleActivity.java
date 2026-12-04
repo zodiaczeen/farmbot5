@@ -499,9 +499,24 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 Color.parseColor("#4C3B6E"), 8));
             updateDiagOverlayUi();
         });
-        Button reportBtn = hudBtn("Report", Color.parseColor("#1D4E4A"));
-        reportBtn.setOnClickListener(v -> exportSessionReport(true));
-        hudBar.addView(hudPairRow(statsBtn, reportBtn));
+        Button moveM2Btn = hudBtn("Game→M2", Color.parseColor("#1D4E4A"));
+        moveM2Btn.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
+        moveM2Btn.setOnClickListener(v -> {
+            new Thread(() -> {
+                try {
+                    JSONObject body = new JSONObject();
+                    body.put("monitor", currentTarget.startsWith("monitor:") ? currentTarget : "monitor:1");
+                    JSONObject r = FarmBotApi.postJson(NativeConsoleActivity.this, "/api/gaming/move-to-monitor", body);
+                    boolean ok = r != null && r.optBoolean("ok", false);
+                    uiHandler.post(() -> Toast.makeText(
+                        NativeConsoleActivity.this,
+                        ok ? "Game moved to Monitor 2!" : "Move requested — switch game to Borderless/Windowed if needed",
+                        Toast.LENGTH_SHORT
+                    ).show());
+                } catch (Exception ignored) {}
+            }, "FarmBot6-MoveM2").start();
+        });
+        hudBar.addView(hudPairRow(statsBtn, moveM2Btn));
 
         penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#251D38"));
         penModeBtnRef.setOnClickListener(v -> {
@@ -1698,6 +1713,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             final java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
             try {
                 String base = resolveFastStreamBase(primaryBase);
+                final boolean audioIsLan = isPrivateLanUrl(base);
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
                 String host = u.getHost();
@@ -1713,14 +1729,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     params.setEndpointIdentificationAlgorithm("HTTPS");
                     ss.setSSLParameters(params);
                     ss.setTcpNoDelay(true);
-                    ss.setSoTimeout(15000);
+                    ss.setSoTimeout(25000);
                     ss.startHandshake();
                     sock = ss;
                 } else {
                     sock = new Socket();
                     sock.connect(new InetSocketAddress(host, port), 8000);
                     sock.setTcpNoDelay(true);
-                    sock.setSoTimeout(15000);
+                    sock.setSoTimeout(25000);
                 }
                 audioSocket = sock;
                 OutputStream out = sock.getOutputStream();
@@ -1730,7 +1746,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 rng.nextBytes(keyBytes);
                 String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
                 String hostHeader = (port == 80 || port == 443) ? host : (host + ":" + port);
-                String req = "GET /ws/audio?bitrate=128 HTTP/1.1\r\n"
+                int reqAudioBitrate = audioIsLan ? 128 : 96;
+                String req = "GET /ws/audio?bitrate=" + reqAudioBitrate + " HTTP/1.1\r\n"
                     + "Host: " + hostHeader + "\r\n"
                     + "Upgrade: websocket\r\n"
                     + "Connection: Upgrade\r\n"
@@ -1748,7 +1765,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (hdr == null || hdr.isEmpty()) break;
                 }
 
-                // Configure hardware AAC-LC decoder (48 kHz Stereo ADTS) -> Low-Latency Game AudioTrack
+                // Configure hardware AAC-LC decoder (48 kHz Stereo ADTS) -> Adaptive LAN/Mobile-Data AudioTrack
                 MediaFormat afmt = MediaFormat.createAudioFormat("audio/mp4a-latm", 48000, 2);
                 afmt.setInteger(MediaFormat.KEY_IS_ADTS, 1);
                 afmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
@@ -1758,7 +1775,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 acodec.start();
 
                 int minBuf = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-                int audioBuf = isPrivateLanUrl(base) ? Math.max(minBuf, 4096) : Math.max(minBuf * 2, 16384);
+                // LAN: ultra-low-latency 21ms buffer. Mobile data/WAN: 256ms anti-chop jitter cushion!
+                int audioBuf = audioIsLan ? Math.max(minBuf, 4096) : Math.max(minBuf * 4, 49152);
                 AudioTrack.Builder tb = new AudioTrack.Builder()
                     .setAudioAttributes(new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_GAME)
@@ -1771,17 +1789,21 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         .build())
                     .setBufferSizeInBytes(audioBuf)
                     .setTransferMode(AudioTrack.MODE_STREAM);
-                if (Build.VERSION.SDK_INT >= 26) {
+                if (Build.VERSION.SDK_INT >= 26 && audioIsLan) {
                     tb.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
                 }
                 track = tb.build();
-                track.play();
+                if (audioIsLan) {
+                    track.play();
+                }
 
                 final MediaCodec dec = acodec;
                 final AudioTrack trk = track;
                 drain = new Thread(() -> {
                     MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                     byte[] pcmTmp = new byte[8192];
+                    boolean started = audioIsLan;
+                    int prebufFrames = 0;
                     while (alive.get() && audioRunning && myAGen == audioGen) {
                         try {
                             int outIdx = dec.dequeueOutputBuffer(info, 20000);
@@ -1792,6 +1814,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                     ob.position(info.offset);
                                     ob.get(pcmTmp, 0, info.size);
                                     trk.write(pcmTmp, 0, info.size);
+                                    if (!started) {
+                                        prebufFrames++;
+                                        // Prime ~85ms (4 AAC frames) before starting playback on mobile data
+                                        if (prebufFrames >= 4) {
+                                            trk.play();
+                                            started = true;
+                                        }
+                                    }
                                 }
                                 dec.releaseOutputBuffer(outIdx, false);
                             }
@@ -1806,6 +1836,21 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 while (audioRunning && myAGen == audioGen) {
                     WsFrame frame = readWsFrame(in);
                     if (frame == null || frame.opcode == 0x8) break;
+                    if (frame.opcode == 0x9) {
+                        // Reply to host/Cloudflare WebSocket Ping with masked Pong (0xA) so audio WS never drops!
+                        byte[] pdata = frame.data != null ? frame.data : new byte[0];
+                        int plen = Math.min(pdata.length, 125);
+                        byte[] mask = new byte[4];
+                        rng.nextBytes(mask);
+                        byte[] pong = new byte[6 + plen];
+                        pong[0] = (byte) 0x8A;
+                        pong[1] = (byte) (0x80 | plen);
+                        System.arraycopy(mask, 0, pong, 2, 4);
+                        for (int i = 0; i < plen; i++) pong[6 + i] = (byte) (pdata[i] ^ mask[i & 3]);
+                        out.write(pong);
+                        out.flush();
+                        continue;
+                    }
                     if (frame.opcode == 0x2 && frame.data.length > 7) {
                         int inIdx = acodec.dequeueInputBuffer(30000);
                         if (inIdx >= 0) {
@@ -1840,7 +1885,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (audioSocket == sock) audioSocket = null;
             }
             if (audioRunning && myAGen == audioGen) {
-                try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(400); } catch (InterruptedException ignored) {}
             }
         }
     }

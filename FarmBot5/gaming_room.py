@@ -20,34 +20,173 @@ from pathlib import Path
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
+_U32_SIGS_READY = False
+_SKIP_WINDOW_TITLES = (
+    'farmbot', 'program manager', 'windows input experience', 'settings',
+    'task manager', 'microsoft text input', 'nvidia geforce overlay',
+)
+
+
+def _init_win32_move_sigs():
+    global _U32_SIGS_READY
+    if _U32_SIGS_READY or os.name != 'nt':
+        return
+    u32 = ctypes.windll.user32
+    u32.IsWindowVisible.argtypes = [wt.HWND]
+    u32.IsWindowVisible.restype = wt.BOOL
+    u32.IsIconic.argtypes = [wt.HWND]
+    u32.IsIconic.restype = wt.BOOL
+    u32.IsZoomed.argtypes = [wt.HWND]
+    u32.IsZoomed.restype = wt.BOOL
+    u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+    u32.ShowWindow.restype = wt.BOOL
+    u32.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+    u32.SetWindowPos.restype = wt.BOOL
+    u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+    u32.GetWindowRect.restype = wt.BOOL
+    u32.SetForegroundWindow.argtypes = [wt.HWND]
+    u32.SetForegroundWindow.restype = wt.BOOL
+    u32.GetForegroundWindow.argtypes = []
+    u32.GetForegroundWindow.restype = wt.HWND
+    u32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
+    u32.GetWindowLongW.restype = ctypes.c_long
+    u32.GetWindowTextLengthW.argtypes = [wt.HWND]
+    u32.GetWindowTextLengthW.restype = ctypes.c_int
+    u32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+    u32.GetWindowTextW.restype = ctypes.c_int
+    u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    u32.GetWindowThreadProcessId.restype = wt.DWORD
+    _U32_SIGS_READY = True
+
+
+def _window_rect(hwnd):
+    if os.name != 'nt' or not hwnd:
+        return None
+    _init_win32_move_sigs()
+    r = wt.RECT()
+    if not ctypes.windll.user32.GetWindowRect(wt.HWND(int(hwnd)), ctypes.byref(r)):
+        return None
+    return (int(r.left), int(r.top), int(r.right - r.left), int(r.bottom - r.top))
+
+
+def _is_on_monitor(rect, mon):
+    if not rect or not mon:
+        return False
+    rx, ry, rw, rh = rect
+    cx = rx + rw // 2
+    cy = ry + rh // 2
+    mx, my, mw, mh = int(mon['x']), int(mon['y']), int(mon['width']), int(mon['height'])
+    return (mx <= cx < mx + mw) and (my <= cy < my + mh)
+
+
+def _send_win_shift_arrow(direction='right'):
+    """Send Windows native Win+Shift+Right/Left to shift DirectX/Vulkan fullscreen windows across monitors."""
+    if os.name != 'nt':
+        return
+    u32 = ctypes.windll.user32
+    VK_LWIN = 0x5B
+    VK_LSHIFT = 0xA0
+    VK_ARROW = 0x27 if direction == 'right' else 0x25
+    KEYEVENTF_KEYUP = 0x0002
+    u32.keybd_event(VK_LWIN, 0, 0, 0)
+    u32.keybd_event(VK_LSHIFT, 0, 0, 0)
+    u32.keybd_event(VK_ARROW, 0, 0, 0)
+    time.sleep(0.03)
+    u32.keybd_event(VK_ARROW, 0, KEYEVENTF_KEYUP, 0)
+    u32.keybd_event(VK_LSHIFT, 0, KEYEVENTF_KEYUP, 0)
+    u32.keybd_event(VK_LWIN, 0, KEYEVENTF_KEYUP, 0)
+
+
 def _move_window_to_monitor(hwnd, mon):
-    """Move and maximize a game window cleanly onto the target physical monitor (e.g. Monitor 2)."""
+    """Move a game window (windowed, borderless, or DirectX fullscreen) cleanly onto the target monitor."""
     if os.name != 'nt' or not hwnd or not mon:
         return False
     try:
+        _init_win32_move_sigs()
         u32 = ctypes.windll.user32
+        h = wt.HWND(int(hwnd))
         SW_RESTORE = 9
         SW_MAXIMIZE = 3
+        GWL_STYLE = -16
+        WS_CAPTION = 0x00C00000
         SWP_NOZORDER = 0x0004
+        SWP_FRAMECHANGED = 0x0020
         SWP_SHOWWINDOW = 0x0040
-        u32.ShowWindow(hwnd, SW_RESTORE)
+
+        cur = _window_rect(hwnd)
+        if _is_on_monitor(cur, mon) and cur[2] >= int(mon['width']) - 32:
+            return True
+
+        style = u32.GetWindowLongW(h, GWL_STYLE)
+        has_caption = bool(style & WS_CAPTION)
+
+        # Stage 1: Direct Win32 SetWindowPos onto target monitor (works for windowed & borderless DX games)
+        if u32.IsIconic(h) or u32.IsZoomed(h):
+            u32.ShowWindow(h, SW_RESTORE)
+            time.sleep(0.05)
         u32.SetWindowPos(
-            hwnd, 0,
+            h, wt.HWND(0),
             int(mon['x']), int(mon['y']),
             int(mon['width']), int(mon['height']),
-            SWP_NOZORDER | SWP_SHOWWINDOW,
+            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
         )
-        u32.ShowWindow(hwnd, SW_MAXIMIZE)
-        u32.SetForegroundWindow(hwnd)
-        return True
+        if has_caption:
+            u32.ShowWindow(h, SW_MAXIMIZE)
+        u32.SetForegroundWindow(h)
+        time.sleep(0.12)
+
+        after = _window_rect(hwnd)
+        if _is_on_monitor(after, mon):
+            return True
+
+        # Stage 2: DirectX/Vulkan fullscreen fallback -> Windows DWM native Win+Shift+Arrow!
+        u32.SetForegroundWindow(h)
+        time.sleep(0.05)
+        cur_x = after[0] if after else 0
+        direction = 'right' if int(mon['x']) >= cur_x else 'left'
+        _send_win_shift_arrow(direction)
+        time.sleep(0.18)
+
+        after2 = _window_rect(hwnd)
+        if _is_on_monitor(after2, mon):
+            if not has_caption:
+                u32.SetWindowPos(
+                    h, wt.HWND(0),
+                    int(mon['x']), int(mon['y']),
+                    int(mon['width']), int(mon['height']),
+                    SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                )
+            return True
+
+        # Stage 3: Exclusive DX fullscreen -> toggle Alt+Enter to borderless/windowed, shift, then fill Monitor 2!
+        VK_MENU = 0x12
+        VK_RETURN = 0x0D
+        KEYEVENTF_KEYUP = 0x0002
+        u32.SetForegroundWindow(h)
+        u32.keybd_event(VK_MENU, 0, 0, 0)
+        u32.keybd_event(VK_RETURN, 0, 0, 0)
+        time.sleep(0.04)
+        u32.keybd_event(VK_RETURN, 0, KEYEVENTF_KEYUP, 0)
+        u32.keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, 0)
+        time.sleep(0.35)
+        u32.SetWindowPos(
+            h, wt.HWND(0),
+            int(mon['x']), int(mon['y']),
+            int(mon['width']), int(mon['height']),
+            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        )
+        _send_win_shift_arrow(direction)
+        time.sleep(0.15)
+        return _is_on_monitor(_window_rect(hwnd), mon)
     except Exception:
         return False
 
 
 def _enum_visible_top_windows():
-    """Return dict of {hwnd: (pid, title)} for all visible top-level windows."""
+    """Return dict of {hwnd: (pid, title, rect)} for all visible top-level windows."""
     if os.name != 'nt':
         return {}
+    _init_win32_move_sigs()
     out = {}
     u32 = ctypes.windll.user32
     WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
@@ -60,11 +199,22 @@ def _enum_visible_top_windows():
                 u32.GetWindowTextW(hwnd, buf, n + 1)
                 pid = wt.DWORD(0)
                 u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-                out[int(hwnd)] = (int(pid.value), buf.value)
+                rect = _window_rect(hwnd) or (0, 0, 0, 0)
+                out[int(hwnd)] = (int(pid.value), buf.value, rect)
         return True
 
     u32.EnumWindows(WNDENUMPROC(_cb), 0)
     return out
+
+
+def _is_candidate_game_window(title, rect, game_name=''):
+    low = (title or '').strip().lower()
+    if not low or any(tok in low for tok in _SKIP_WINDOW_TITLES):
+        return False
+    _, _, rw, rh = rect
+    if rw < 360 or rh < 220:
+        return False
+    return True
 
 
 class GamingRoomManager:
@@ -227,7 +377,11 @@ class GamingRoomManager:
             raise ValueError('Select a game executable or shortcut (.exe, .lnk, .url)')
         gc = self._catalog()
         meta = gc.resolve_shortcut(str(p))
-        clean_name = str(name or meta.get('name') or p.stem).strip()[:80] or p.stem
+        raw_name = str(name or '').strip()
+        if not raw_name or raw_name.lower() == p.stem.lower() or '- shortcut' in raw_name.lower():
+            clean_name = str(meta.get('name') or raw_name or p.stem).strip()[:80] or p.stem
+        else:
+            clean_name = raw_name[:80]
         png = gc.get_cached_icon_png(str(p), self.icon_cache_dir,
                                      icon_path=meta.get('icon_path', ''),
                                      icon_index=meta.get('icon_index', 0))
@@ -514,29 +668,89 @@ class GamingRoomManager:
                 launched = True
                 with self.lock:
                     self.game_pid = proc_pid
-                # Background thread catches the newly opened game window & moves it to Monitor 2!
+                # Persistent 45s background relocator: handles launcher->child PID handoffs,
+                # splash screens closing into main DirectX windows, and engines that snap back to Monitor 1!
                 mons = self._list_monitors() or []
                 target_mon = mons[target_mon_idx] if 0 <= target_mon_idx < len(mons) else (mons[0] if mons else None)
+                game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
                 if target_mon is not None:
                     def _relocate():
-                        deadline = time.monotonic() + 12.0
+                        deadline = time.monotonic() + 45.0
+                        moved_hwnds = {}
+                        last_move_at = 0.0
                         while time.monotonic() < deadline:
-                            time.sleep(0.4)
+                            time.sleep(0.45)
                             cur = _enum_visible_top_windows()
-                            for hwnd, (wpid, wtitle) in cur.items():
-                                if hwnd in before_hwnds:
+                            # 1. Prefer exact PID match OR new window matching game title OR any large new non-system window!
+                            candidates = []
+                            for hwnd, (wpid, wtitle, wrect) in cur.items():
+                                if not _is_candidate_game_window(wtitle, wrect, gn):
                                     continue
-                                if proc_pid and wpid == proc_pid:
-                                    _move_window_to_monitor(hwnd, target_mon)
-                                    return
-                                if not proc_pid and wtitle:
-                                    _move_window_to_monitor(hwnd, target_mon)
-                                    return
+                                is_new = hwnd not in before_hwnds
+                                title_low = wtitle.lower()
+                                title_hit = bool(game_tokens and any(tok in title_low for tok in game_tokens))
+                                pid_hit = bool(proc_pid and wpid == proc_pid)
+                                if not (is_new or pid_hit or title_hit):
+                                    continue
+                                if _is_on_monitor(wrect, target_mon):
+                                    moved_hwnds[hwnd] = time.monotonic()
+                                    continue
+                                priority = (3 if pid_hit else 0) + (2 if title_hit else 0) + (1 if is_new else 0)
+                                area = wrect[2] * wrect[3]
+                                candidates.append((priority, area, hwnd, wtitle))
+                            if candidates:
+                                candidates.sort(reverse=True)
+                                _, _, best_hwnd, _ = candidates[0]
+                                if _move_window_to_monitor(best_hwnd, target_mon):
+                                    moved_hwnds[best_hwnd] = time.monotonic()
+                                    last_move_at = time.monotonic()
+                            # Once we moved a real game window and it stayed on Monitor 2 for 10s straight, we're done!
+                            if last_move_at and (time.monotonic() - last_move_at) >= 10.0:
+                                return
                     threading.Thread(target=_relocate, daemon=True).start()
 
         snap = self.snapshot()
         self._broadcast_event({'type': 'gaming_room_start', 'room': snap})
         return {'ok': True, 'launched': launched, 'controllers': prep, 'room': snap}
+
+    def move_active_game_to_monitor(self, monitor=''):
+        """1-tap manual move: snap the active/foreground game window onto Monitor 2 immediately!"""
+        with self.lock:
+            mon_str = str(monitor or self.monitor or 'monitor:1')
+            gn = self.game_name or ''
+            gpid = self.game_pid or 0
+        target_mon_idx = int(mon_str.split(':', 1)[1]) if ':' in mon_str else 1
+        mons = self._list_monitors() or []
+        if not mons:
+            return {'ok': False, 'error': 'No monitors detected'}
+        target_mon = mons[target_mon_idx] if 0 <= target_mon_idx < len(mons) else mons[-1]
+        cur = _enum_visible_top_windows()
+        game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
+        fg = int(ctypes.windll.user32.GetForegroundWindow()) if os.name == 'nt' else 0
+        ranked = []
+        for hwnd, (wpid, wtitle, wrect) in cur.items():
+            if not _is_candidate_game_window(wtitle, wrect, gn):
+                continue
+            if _is_on_monitor(wrect, target_mon):
+                continue
+            tlow = wtitle.lower()
+            score = 0
+            if gpid and wpid == gpid:
+                score += 10
+            if game_tokens and any(tok in tlow for tok in game_tokens):
+                score += 6
+            if hwnd == fg:
+                score += 4
+            # Deprioritize browsers/IDEs if an actual game window is also open
+            if any(b in tlow for b in ('chrome', 'brave', 'edge', 'firefox', 'code', 'antigravity', 'explorer')):
+                score -= 5
+            ranked.append((score, wrect[2] * wrect[3], hwnd, wtitle))
+        if not ranked:
+            return {'ok': True, 'moved': False, 'message': 'Game window is already on ' + target_mon['name']}
+        ranked.sort(reverse=True)
+        _, _, best_hwnd, best_title = ranked[0]
+        ok = _move_window_to_monitor(best_hwnd, target_mon)
+        return {'ok': ok, 'moved': ok, 'title': best_title, 'monitor': target_mon['name']}
 
     def end_room(self):
         with self.lock:

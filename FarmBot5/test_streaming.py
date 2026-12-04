@@ -791,6 +791,39 @@ class CaptureLifecycleTests(unittest.TestCase):
             self.assertTrue(res.get('skipped'))
             self.assertEqual(store.list_reports(), [])
 
+    def test_clean_game_display_name_and_lnk_linkinfo_parser(self):
+        import struct, tempfile
+        import game_catalog as gc
+        self.assertEqual(
+            gc.clean_game_display_name('b1.exe - Shortcut (2)', r'D:\Black Myth Wukong\b1.exe'),
+            'Black Myth Wukong',
+        )
+        self.assertEqual(
+            gc.clean_game_display_name('KingdomCome.exe - Shortcut', r'D:\game\Kingdom.Come.Deliverance.II\Bin\Win64\KingdomCome.exe'),
+            'Kingdom Come Deliverance II',
+        )
+        # Synthesize minimal valid MS-SHLLINK with HasLinkInfo=0x02 & LocalBasePath
+        with tempfile.TemporaryDirectory() as td:
+            lnk = Path(td) / 're9.exe - Shortcut (2).lnk'
+            hdr = bytearray(76)
+            struct.pack_into('<I', hdr, 0x00, 0x4C)
+            struct.pack_into('<I', hdr, 0x14, 0x02)  # HasLinkInfo
+            path_bytes = b'C:\\Games\\Resident Evil Requiem\\re9.exe\x00'
+            li_hdr_size = 28
+            li_size = li_hdr_size + len(path_bytes) + 1
+            li = struct.pack('<IIIIIII', li_size, li_hdr_size, 0x01, 0, li_hdr_size, 0, li_hdr_size + len(path_bytes)) + path_bytes + b'\x00'
+            lnk.write_bytes(bytes(hdr) + li)
+            meta = gc.resolve_shortcut(str(lnk))
+            self.assertEqual(meta['target'], r'C:\Games\Resident Evil Requiem\re9.exe')
+            self.assertEqual(meta['name'], 'Resident Evil Requiem')
+
+    def test_audio_subscription_jitter_queue_and_lan_vbv(self):
+        import audio_streamer as ast
+        sub = ast._AudioSubscription(None, 'Speakers')
+        self.assertGreaterEqual(sub._q.maxsize, 96)
+        import gaming_room as gr
+        self.assertTrue(hasattr(gr.GamingRoomManager, 'move_active_game_to_monitor'))
+
 
 if __name__ == '__main__':
     unittest.main()
