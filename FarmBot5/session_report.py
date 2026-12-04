@@ -234,6 +234,16 @@ class SessionReportStore:
                 })
             return out
 
+    def read_report(self, filename):
+        name = Path(str(filename or '')).name
+        if not name.startswith('session_') or not name.endswith('.txt'):
+            raise ValueError('Invalid session report filename')
+        with self._lock:
+            p = self.dir / name
+            if not p.is_file():
+                raise FileNotFoundError('Session report not found')
+            return {'ok': True, 'file': p.name, 'path': str(p), 'text': p.read_text(encoding='utf-8')}
+
     def latest(self):
         with self._lock:
             if not self.dir.exists():

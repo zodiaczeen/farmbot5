@@ -800,17 +800,20 @@ public class MainActivity extends Activity {
             boolean bioNow = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
             pm.getMenu().add(0, 5, 0, "Native 60 FPS Console (Ultra)");
             pm.getMenu().add(0, 8, 1, "PC Files & Phone Vault");
-            pm.getMenu().add(0, 6, 2, "Wake PC (WoL)");
-            pm.getMenu().add(0, 7, 3, "Wake-on-LAN Settings");
-            pm.getMenu().add(0, 1, 4, "Check for APK Update (v" + getAppVersionName() + ")");
-            pm.getMenu().add(0, 2, 5, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
-            pm.getMenu().add(0, 3, 6, "Available PCs / Change URL");
+            pm.getMenu().add(0, 9, 2, "View Last Session Report");
+            pm.getMenu().add(0, 6, 3, "Wake PC (WoL)");
+            pm.getMenu().add(0, 7, 4, "Wake-on-LAN Settings");
+            pm.getMenu().add(0, 1, 5, "Check for APK Update (v" + getAppVersionName() + ")");
+            pm.getMenu().add(0, 2, 6, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
+            pm.getMenu().add(0, 3, 7, "Available PCs / Change URL");
             pm.setOnMenuItemClickListener(item -> {
                 int id = item.getItemId();
                 if (id == 5) {
                     launchNativeConsole("monitor:0", "1080u", 60);
                 } else if (id == 8) {
                     launchPhoneVault("pc");
+                } else if (id == 9) {
+                    showLatestSessionReportDialog();
                 } else if (id == 6) {
                     triggerWakePc();
                 } else if (id == 7) {
@@ -1937,6 +1940,45 @@ public class MainActivity extends Activity {
                 if (conn != null) conn.disconnect();
             }
         }, "FarmBot5-ApkUpdater").start();
+    }
+
+    private void showLatestSessionReportDialog() {
+        Toast.makeText(this, "Loading latest session report...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                org.json.JSONObject res = FarmBotApi.getJson(MainActivity.this, "/api/session-reports/latest");
+                final String txt = res.optString("text", "");
+                final String fname = res.optString("file", "Latest Report");
+                runOnUiThread(() -> {
+                    if (txt.isEmpty()) {
+                        Toast.makeText(MainActivity.this, res.optString("error", "No session reports yet"), Toast.LENGTH_LONG).show();
+                        return;
+                    }
+                    ScrollView sv = new ScrollView(MainActivity.this);
+                    TextView tv = new TextView(MainActivity.this);
+                    tv.setText(txt);
+                    tv.setTypeface(Typeface.MONOSPACE);
+                    tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+                    tv.setTextIsSelectable(true);
+                    tv.setPadding(dp(16), dp(12), dp(16), dp(12));
+                    sv.addView(tv);
+                    new android.app.AlertDialog.Builder(MainActivity.this)
+                        .setTitle(fname)
+                        .setView(sv)
+                        .setPositiveButton("Copy", (d, w) -> {
+                            try {
+                                android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                                if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("FarmBot5 Session Report", txt));
+                                Toast.makeText(MainActivity.this, "Report copied to clipboard!", Toast.LENGTH_SHORT).show();
+                            } catch (Exception ignored) {}
+                        })
+                        .setNegativeButton("Close", null)
+                        .show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "Report error: " + e.getMessage(), Toast.LENGTH_LONG).show());
+            }
+        }).start();
     }
 
     private void toggleBiometricLock() {

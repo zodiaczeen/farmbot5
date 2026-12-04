@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 626
-APK_VERSION_NAME = '6.0.0-alpha27'
+APK_VERSION_CODE = 627
+APK_VERSION_NAME = '6.0.0-alpha28'
 _WOL_CACHE = None
 
 
@@ -457,6 +457,7 @@ class Controller:
         self.stream_sessions = {}
         self.input_lock = threading.RLock()
         self.input_owners = {}
+        self._held_mods = {}
         self.desktop_touch = None
         self.stream_health = {}
         self.procs = {}
@@ -2153,7 +2154,7 @@ class Controller:
                              'quality': s['stream'].get('quality'),
                              'retries': s['stream'].get('retries', 0)} for s in report['screens']]}
 
-    def release_stream_input(self, connection, expired_only=False):
+    def release_stream_input(self, connection, expired_only=False, release_mods=False):
         with self.input_lock:
             for key, item in list(self.input_owners.items()):
                 owner, target, button, touched = item
@@ -2180,6 +2181,19 @@ class Controller:
                     pass
                 finally:
                     self.input_owners.pop(key, None)
+            if release_mods and not expired_only:
+                hm = getattr(self, '_held_mods', None)
+                held = hm.pop(connection, None) if isinstance(hm, dict) else None
+                if held:
+                    try:
+                        import pyautogui as pg
+                        for mod in list(held):
+                            try:
+                                pg.keyUp(mod)
+                            except Exception:
+                                pass
+                    except Exception:
+                        pass
 
     def session_stream_input(self, connection, target, msg):
         with self.input_lock:
@@ -2226,6 +2240,19 @@ class Controller:
                 self.input_owners[key] = (connection, target, msg.get('button', 'left'), time.monotonic())
             elif kind == 'pen' and msg.get('action') in ('up', 'cancel'):
                 self.input_owners.pop(key, None)
+            if kind == 'mod':
+                mod = str(msg.get('key', '')).lower()
+                if mod in ('alt', 'shift', 'ctrl', 'space'):
+                    hm = getattr(self, '_held_mods', None)
+                    if hm is None:
+                        hm = {}
+                        self._held_mods = hm
+                    if msg.get('down'):
+                        hm.setdefault(connection, set()).add(mod)
+                    else:
+                        s = hm.get(connection)
+                        if s:
+                            s.discard(mod)
             try:
                 return self.dispatch_stream_input(target, msg)
             except Exception:
@@ -2813,6 +2840,13 @@ class Controller:
                     eraser=bool(msg.get('eraser', False)),
                 )
                 return {'ok': True}
+            if kind == 'paste_text':
+                if not self.remote:
+                    raise ValueError('Desktop control disabled on PC')
+                text = str(msg.get('text', ''))[:16384]
+                do_paste = bool(msg.get('paste', True))
+                _fc().set_clipboard_text_and_paste(text, do_paste=do_paste)
+                return {'ok': True, 'pasted': len(text)}
             if kind == 'mod':
                 self.desktop_input({'kind': 'mod', 'key': str(msg.get('key', '')), 'down': bool(msg.get('down', False)), 'monitor': mon_idx})
                 return {'ok': True}
@@ -3797,6 +3831,7 @@ class Handler(BaseHTTPRequestHandler):
                 view_allowed = (
                     '/api/status', '/api/screens', '/api/preview', '/api/emulator-stream',
                     '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
+                    '/api/session-reports', '/api/session-reports/latest', '/api/session-reports/file',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
                     '/api/gaming/room',
                 )
@@ -3842,6 +3877,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/session-reports/latest':
                 self.send(200, c.session_reports().latest())
+                return
+            if path == '/api/session-reports/file':
+                self.send(200, c.session_reports().read_report(q.get('name', [''])[0]))
                 return
             if path == '/api/devices':
                 self.send(200, {
@@ -4658,6 +4696,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            self.connection.settimeout(8.0)
         except OSError:
             pass
         self.close_connection = True
@@ -4725,6 +4765,8 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+            self.connection.settimeout(8.0)
         except OSError:
             pass
         self.close_connection = True
@@ -4892,9 +4934,15 @@ class Handler(BaseHTTPRequestHandler):
                         closed.set()
                         break
                     # Gaming Mode / Gaming Buddy strictly blocks all non-gamepad touch/mouse/keyboard input!
-                    if is_buddy_only or (is_gaming_ws and rm.active and rm.locked_no_touch):
-                        if (payload or {}).get('type') != 'audio_route':
+                    # Also block buddies / view-only guests from muting or silencing the host PC's speakers!
+                    mtype_pl = (payload or {}).get('type')
+                    if is_buddy_only:
+                        continue
+                    if is_gaming_ws and rm.active and rm.locked_no_touch:
+                        if mtype_pl != 'audio_route' or not (self.has_perm('admin') or self.has_perm('pc_control')):
                             continue
+                    if mtype_pl == 'audio_route' and not (self.has_perm('admin') or self.has_perm('pc_control')):
+                        continue
                     if tgt.startswith('monitor:') and not self.has_perm('pc_control'):
                         raise ValueError('Restricted access: PC Control disabled by Admin')
                     if tgt.startswith('emu:') and not self.has_perm('bot_control'):
@@ -4986,7 +5034,7 @@ class Handler(BaseHTTPRequestHandler):
                 closed.set()
                 rm.unregister_rumble_sink(dev_key, _rumble_sink)
                 rm.unregister_event_sink(self.connection)
-                c.release_stream_input(self.connection)
+                c.release_stream_input(self.connection, release_mods=True)
                 # Reset ONLY this disconnecting player's individual gamepad slot (never other co-op players!)
                 if used_gamepad[0]:
                     try:
@@ -5011,6 +5059,8 @@ class Handler(BaseHTTPRequestHandler):
 
         # Monitor streams share ONE 1-to-N NVENC broadcast hub (3-4 players share a single 0.78ms GPU encode!).
         ws_started_at = time.monotonic()
+        stream_sid = secrets.token_hex(4)
+        state['session_id'] = stream_sid
         host_last_st = {}
         host_errors = []
 
@@ -5020,7 +5070,7 @@ class Handler(BaseHTTPRequestHandler):
                 host_last_st.update(status)
                 host_last_st['input_coalesced'] = in_queue.coalesced
                 host_last_st['input_max_depth'] = in_queue.max_depth
-                c.session_reports().record_host_metrics(state['target'], host_last_st)
+                c.session_reports().record_host_metrics(state['target'], host_last_st, session_id=stream_sid)
 
         def _save_host_ws_report():
             dur = time.monotonic() - ws_started_at
@@ -5028,12 +5078,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             host_last_st['input_coalesced'] = in_queue.coalesced
             host_last_st['input_max_depth'] = in_queue.max_depth
-            c.session_reports().record_host_metrics(state['target'], host_last_st)
+            c.session_reports().record_host_metrics(state['target'], host_last_st, session_id=stream_sid)
             q_dim = {'360': (640, 360), '720': (1280, 720), '1080': (1920, 1080), '1080u': (1920, 1080)}.get(
                 state['quality'], (1920, 1080)
             )
             try:
                 c.session_reports().save({
+                    'session_id': stream_sid,
                     'source': 'pc-host',
                     'device_name': dev_key,
                     'duration_sec': round(dur, 1),

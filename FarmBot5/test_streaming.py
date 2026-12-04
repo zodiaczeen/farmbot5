@@ -714,6 +714,58 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertIn("surfaceEl.addEventListener('pointercancel', handlePointerCancel);", app_js)
         self.assertIn('const handlePointerCancel = (e) => {', app_js)
 
+    def test_disconnect_releases_held_modifier_keys(self):
+        ctrl = host.Controller.__new__(host.Controller)
+        ctrl.input_lock = threading.RLock()
+        ctrl.input_owners = {}
+        ctrl._held_mods = {}
+        ctrl.desktop_touch = None
+        ctrl.remote = True
+        ctrl._touch_drivers = {}
+        viewer = object()
+        fake_pg = Mock()
+        with patch.object(ctrl, 'dispatch_stream_input', return_value={'ok': True}), \
+                patch.dict('sys.modules', {'pyautogui': fake_pg}):
+            ctrl.session_stream_input(viewer, 'monitor:0', {'type': 'mod', 'key': 'alt', 'down': True})
+            self.assertIn('alt', ctrl._held_mods.get(viewer, set()))
+            ctrl.release_stream_input(viewer, release_mods=True)
+        fake_pg.keyUp.assert_called_once_with('alt')
+        self.assertNotIn(viewer, ctrl._held_mods)
+
+    def test_paste_text_dispatches_to_windows_clipboard(self):
+        ctrl = host.Controller.__new__(host.Controller)
+        ctrl.remote = True
+        fake_fc = Mock()
+        with patch.object(host, '_fc', return_value=fake_fc):
+            res = ctrl.dispatch_stream_input('monitor:0', {'type': 'paste_text', 'text': 'hello world', 'paste': True})
+        self.assertTrue(res['ok'])
+        fake_fc.set_clipboard_text_and_paste.assert_called_once_with('hello world', do_paste=True)
+
+    def test_session_report_exact_session_id_and_safe_file_read(self):
+        import tempfile
+        import session_report as sr
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.SessionReportStore(td, max_files=10)
+            store.record_host_metrics('monitor:0', {'enc_fps': 59.5, 'backend': 'hevc_nvenc'}, session_id='sid_a')
+            store.record_host_metrics('monitor:0', {'enc_fps': 12.0, 'backend': 'libx264'}, session_id='sid_b')
+            ra = store.save({
+                'session_id': 'sid_a', 'source': 'android', 'device_name': 'Phone A', 'duration_sec': 12.0,
+                'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {'width': 1920, 'height': 1080, 'fps_avg': 59.5, 'frames': 714},
+            })
+            self.assertIn('hevc_nvenc', ra['text'])
+            self.assertNotIn('libx264', ra['text'])
+            read_back = store.read_report(ra['file'])
+            self.assertEqual(read_back['text'], ra['text'])
+            with self.assertRaises(ValueError):
+                store.read_report('../farmbot5_host.json')
+
+    def test_adaptive_wan_bitrate_helper_scales_safely(self):
+        from stream_runtime import _adaptive_wan_bitrate
+        self.assertEqual(_adaptive_wan_bitrate(4500, 1.0), 4500)
+        self.assertEqual(_adaptive_wan_bitrate(4500, 0.62), 2790)
+        self.assertEqual(_adaptive_wan_bitrate(450, 0.38), 400)
+
 
 if __name__ == '__main__':
     unittest.main()

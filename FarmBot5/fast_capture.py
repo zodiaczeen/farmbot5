@@ -611,6 +611,68 @@ def mouse_move_monitor(monitor_index, x_norm, y_norm):
     return px, py
 
 
+def set_clipboard_text_and_paste(text, do_paste=True):
+    """Copy UTF-8/Unicode text to the Windows clipboard and optionally send Ctrl+V."""
+    if os.name != 'nt':
+        raise ValueError('Windows clipboard unavailable')
+    val = str(text or '')
+    if not val:
+        return False
+    u32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
+    CF_UNICODETEXT = 13
+    GMEM_MOVEABLE = 0x0002
+    k32.GlobalAlloc.argtypes = [wt.UINT, ctypes.c_size_t]
+    k32.GlobalAlloc.restype = wt.HGLOBAL
+    k32.GlobalLock.argtypes = [wt.HGLOBAL]
+    k32.GlobalLock.restype = ctypes.c_void_p
+    k32.GlobalUnlock.argtypes = [wt.HGLOBAL]
+    k32.GlobalFree.argtypes = [wt.HGLOBAL]
+    u32.OpenClipboard.argtypes = [wt.HWND]
+    u32.SetClipboardData.argtypes = [wt.UINT, wt.HANDLE]
+    u32.SetClipboardData.restype = wt.HANDLE
+
+    encoded = (val + '\0').encode('utf-16-le')
+    with _WIN32_LOCK:
+        opened = False
+        for _ in range(5):
+            if u32.OpenClipboard(None):
+                opened = True
+                break
+            time.sleep(0.015)
+        if not opened:
+            raise OSError('Could not open Windows clipboard')
+        hmem = None
+        try:
+            u32.EmptyClipboard()
+            hmem = k32.GlobalAlloc(GMEM_MOVEABLE, len(encoded))
+            if not hmem:
+                raise MemoryError('GlobalAlloc failed')
+            ptr = k32.GlobalLock(hmem)
+            if not ptr:
+                raise OSError('GlobalLock failed')
+            try:
+                ctypes.memmove(ptr, encoded, len(encoded))
+            finally:
+                k32.GlobalUnlock(hmem)
+            if not u32.SetClipboardData(CF_UNICODETEXT, hmem):
+                raise OSError('SetClipboardData failed')
+            hmem = None  # Windows owns handle now
+        finally:
+            if hmem:
+                k32.GlobalFree(hmem)
+            u32.CloseClipboard()
+        if do_paste:
+            VK_CONTROL = 0x11
+            VK_V = 0x56
+            KEYEVENTF_KEYUP = 0x0002
+            u32.keybd_event(VK_CONTROL, 0, 0, 0)
+            u32.keybd_event(VK_V, 0, 0, 0)
+            u32.keybd_event(VK_V, 0, KEYEVENTF_KEYUP, 0)
+            u32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
+    return True
+
+
 def mouse_up_monitor(monitor_index, x_norm, y_norm, button='left'):
     """Instant real-time mouse button release on Monitor 0/1 (< 1ms)."""
     if os.name != 'nt':

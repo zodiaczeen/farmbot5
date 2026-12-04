@@ -2586,6 +2586,7 @@ function createBrowserSessionDiag(target, quality, fps, transport) {
   };
   const [iw, ih] = expectedMap[quality] || [1920, 1080];
   return {
+    session_id: '',
     source: 'browser',
     device_name: navigator.userAgent.includes('Android') ? 'Android Browser' : 'Web Browser',
     started_at: Date.now() / 1000,
@@ -2655,6 +2656,7 @@ function buildBrowserSessionReportPayload() {
   const a = liveDiag.actual;
   const dur = Math.max(0.1, (performance.now() - liveDiag.started_ms) / 1000);
   return {
+    session_id: liveDiag.session_id || '',
     source: liveDiag.source,
     device_name: liveDiag.device_name,
     duration_sec: Number(dur.toFixed(1)),
@@ -2752,6 +2754,23 @@ function startDesktopWsStream() {
   mainCanvasStream = createCanvasStream({
     target: activeScreenId, quality: q, fps, canvas,
     onSocket: (ws) => { mainWs = ws; },
+    onInfo: (info) => {
+      if (!liveDiag || !info) return;
+      if (info.session_id) liveDiag.session_id = info.session_id;
+      if (info.codec) liveDiag.actual.codec = info.codec;
+      if (info.backend) liveDiag.actual.backend = info.backend;
+      if (info.link) liveDiag.actual.link = info.link;
+    },
+    onPong: (t) => {
+      if (!liveDiag || !t) return;
+      const rtt = Math.max(0, performance.now() - Number(t));
+      if (rtt < 5000) {
+        liveDiag.actual.input_rtt_sum_ms += rtt;
+        liveDiag.actual.input_rtt_count += 1;
+        if (rtt > liveDiag.actual.input_rtt_max_ms) liveDiag.actual.input_rtt_max_ms = rtt;
+        renderDiagOverlay();
+      }
+    },
     onPaint: () => {
       const now = performance.now();
       if (lastPaintAt > 0) recordDiagFrame(now - lastPaintAt, canvas.width, canvas.height);
@@ -2765,6 +2784,12 @@ function startDesktopWsStream() {
       if (error) recordDiagAnomaly(label);
     },
   });
+  clearInterval(diagPingTimer);
+  diagPingTimer = setInterval(() => {
+    if (mainWs && mainWs.readyState === WebSocket.OPEN) {
+      try { mainWs.send(JSON.stringify({ type: 'room_ping', t: performance.now() })); } catch (_) {}
+    }
+  }, 2000);
 }
 
 function startDesktopView() {
@@ -3174,6 +3199,59 @@ $('diagToggleBtn')?.addEventListener('click', () => {
 });
 $('copySessionReportBtn')?.addEventListener('click', () => {
   flushBrowserSessionReport(true);
+});
+
+async function refreshSessionReportsPanel() {
+  const listEl = $('sessionReportsList');
+  if (!listEl) return;
+  listEl.innerHTML = '<div class="small-note">Loading session reports...</div>';
+  try {
+    const res = await api('/api/session-reports');
+    const items = res?.reports || [];
+    if (!items.length) {
+      listEl.innerHTML = '<div class="small-note">No session reports recorded yet. Stream for 3+ seconds or tap Copy Report.</div>';
+      return;
+    }
+    listEl.innerHTML = items.slice(0, 10).map((it) => {
+      const ok = String(it.summary || '').startsWith('OK:');
+      const cls = ok ? 'ok' : 'err';
+      return `<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:6px 8px;background:rgba(255,255,255,0.03);border-radius:6px;">
+        <div style="min-width:0;flex:1;">
+          <div style="font:600 12px monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.file)}</div>
+          <div class="tag ${cls}" style="margin-top:3px;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.summary || 'Saved')}</div>
+        </div>
+        <button type="button" class="secondary small-btn" data-copy-report="${esc(it.file)}">Copy</button>
+      </div>`;
+    }).join('');
+    listEl.querySelectorAll('[data-copy-report]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const fname = btn.getAttribute('data-copy-report');
+        try {
+          const r = await api('/api/session-reports/file?name=' + encodeURIComponent(fname));
+          if (r?.text) {
+            try { await navigator.clipboard.writeText(r.text); } catch (_) {}
+            msg(`Copied ${fname} to clipboard!`);
+          }
+        } catch (e) {
+          msg('Could not load report: ' + e.message);
+        }
+      });
+    });
+  } catch (e) {
+    listEl.innerHTML = `<div class="small-note">${esc(e.message)}</div>`;
+  }
+}
+
+$('viewReportsBtn')?.addEventListener('click', () => {
+  const p = $('sessionReportsPanel');
+  if (!p) return;
+  p.hidden = !p.hidden;
+  if (!p.hidden) refreshSessionReportsPanel();
+});
+$('refreshReportsBtn')?.addEventListener('click', refreshSessionReportsPanel);
+$('closeReportsBtn')?.addEventListener('click', () => {
+  const p = $('sessionReportsPanel');
+  if (p) p.hidden = true;
 });
 
 function bindSurfaceGestures(surfaceEl) {

@@ -514,7 +514,7 @@ public class FarmBotApi {
         for (String mUrl : metaUrls) {
             HttpURLConnection conn = null;
             try {
-                conn = openGetFollowingRedirects(mUrl, "", 6000, 8000);
+                conn = openGetFollowingRedirects(mUrl, "", 3500, 4500);
                 if (conn.getResponseCode() != 200) continue;
                 StringBuilder sb = new StringBuilder();
                 try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
@@ -543,8 +543,8 @@ public class FarmBotApi {
         try {
             URL url = new URL(clean + "/api/apk/version");
             conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(4500);
-            conn.setReadTimeout(4500);
+            conn.setConnectTimeout(3500);
+            conn.setReadTimeout(3500);
             conn.setRequestMethod("GET");
             if (cookie != null && !cookie.isEmpty()) conn.setRequestProperty("Cookie", cookie);
             if (conn.getResponseCode() != 200) return null;
@@ -566,36 +566,41 @@ public class FarmBotApi {
     }
 
     /**
-     * Standalone app self-updater: works for brand-new users with ZERO PCs paired and ZERO PCs online!
-     * Always checks the public Cloud Release CDN first, then optionally checks paired/online PCs
+     * Standalone app self-updater: queries Cloud CDN and paired PC in PARALLEL (fast on both offline-LAN and internet-only!)
      * and returns whichever verified build has the highest version_code.
      */
     public static JSONObject fetchApkVersion(Context ctx) {
+        final String base = getCleanBaseUrl(ctx);
+        final String cookie = getCookie(ctx);
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+        java.util.concurrent.Future<JSONObject> cloudFut = pool.submit(FarmBotApi::fetchCloudApkVersion);
+        java.util.concurrent.Future<JSONObject> pcFut = !base.isEmpty()
+            ? pool.submit(() -> fetchApkVersionFromBase(base, cookie))
+            : null;
         JSONObject best = null;
         int bestCode = -1;
-
-        // 1. Standalone Cloud Release CDN (works completely independently without any PC!)
-        JSONObject cloud = fetchCloudApkVersion();
-        if (cloud != null && cloud.optBoolean("available", false)) {
-            best = cloud;
-            bestCode = cloud.optInt("version_code", 0);
-        }
-
-        // 2. Active paired PC (optional — wins if PC is running an even newer local dev build)
-        String base = getCleanBaseUrl(ctx);
-        String cookie = getCookie(ctx);
-        if (!base.isEmpty()) {
-            JSONObject cur = fetchApkVersionFromBase(base, cookie);
-            if (cur != null && cur.optBoolean("available", false)) {
-                int code = cur.optInt("version_code", 0);
-                if (code > bestCode) {
-                    best = cur;
-                    bestCode = code;
-                }
+        try {
+            JSONObject cloud = cloudFut.get(5500, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (cloud != null && cloud.optBoolean("available", false)) {
+                best = cloud;
+                bestCode = cloud.optInt("version_code", 0);
             }
+        } catch (Exception ignored) {}
+        if (pcFut != null) {
+            try {
+                JSONObject cur = pcFut.get(3500, java.util.concurrent.TimeUnit.MILLISECONDS);
+                if (cur != null && cur.optBoolean("available", false)) {
+                    int code = cur.optInt("version_code", 0);
+                    if (code > bestCode) {
+                        best = cur;
+                        bestCode = code;
+                    }
+                }
+            } catch (Exception ignored) {}
         }
+        pool.shutdownNow();
 
-        // 3. Other online PCs in Cloudflare directory (optional fallback/mirror)
+        // Fallback to online PCs in Cloudflare directory ONLY if both Cloud CDN and active PC were unreachable
         if (best == null) {
             java.util.List<SystemPc> pcs = fetchSystemPcs(ctx);
             if (pcs != null) {

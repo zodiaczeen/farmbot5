@@ -214,6 +214,8 @@ class WasapiAudioStreamer:
                         pass
             return (None, pa.paContinue)
 
+        self._default_out_name = default_out.get('name', '')
+        self._device_changed = False
         self._stream = self._pa.open(
             format=pa.paInt16,
             channels=self.channels,
@@ -227,8 +229,22 @@ class WasapiAudioStreamer:
         self._pump_thread = threading.Thread(target=self._pump_loop, daemon=True)
         self._pump_thread.start()
 
+    def _check_default_device_changed(self):
+        """Return True if Windows default playback device changed (e.g. Bluetooth headset connected)."""
+        try:
+            wasapi = self._pa.get_host_api_info_by_type(self._pa_mod.paWASAPI)
+            cur = self._pa.get_device_info_by_index(wasapi['defaultOutputDevice'])
+            cur_name = cur.get('name', '')
+            if cur_name and self._default_out_name and cur_name != self._default_out_name:
+                return True
+        except Exception:
+            pass
+        return False
+
     def _pump_loop(self):
+        import time as _t
         silence = b'\x00' * (self._frames_per_buf * self.channels * 2)
+        last_dev_chk = _t.monotonic()
         while not self.closed and self.proc.poll() is None:
             try:
                 data = self._pcm_q.get(timeout=0.025)
@@ -237,6 +253,17 @@ class WasapiAudioStreamer:
                 data = silence
             if self.closed:
                 break
+            now = _t.monotonic()
+            if now - last_dev_chk >= 2.5:
+                last_dev_chk = now
+                if self._check_default_device_changed():
+                    self._device_changed = True
+                    try:
+                        if self.proc.stdin:
+                            self.proc.stdin.close()
+                    except Exception:
+                        pass
+                    break
             try:
                 os.write(self._stdin_fd, data)
             except OSError:
@@ -387,6 +414,8 @@ class AudioBroadcastHub:
             return sub
 
     def _fanout_loop(self, streamer):
+        reopen_bitrate = getattr(streamer, 'bitrate', 128)
+        should_reopen = False
         try:
             for frame in streamer.iter_adts_frames():
                 with self._lock:
@@ -397,14 +426,28 @@ class AudioBroadcastHub:
                     break
                 for sub in targets:
                     sub.push(frame)
+            should_reopen = bool(getattr(streamer, '_device_changed', False))
         finally:
+            stale = []
+            next_streamer = None
             with self._lock:
                 if self._streamer is streamer:
                     self._streamer = None
-                    stale = list(self._subs)
-                    self._subs.clear()
-                else:
-                    stale = []
+                    if should_reopen and self._subs:
+                        try:
+                            next_streamer = WasapiAudioStreamer(bitrate_kbps=reopen_bitrate)
+                            self._streamer = next_streamer
+                            for s in self._subs:
+                                s.device_name = next_streamer.device_name
+                            self._fanout_thread = threading.Thread(
+                                target=self._fanout_loop, args=(next_streamer,), daemon=True,
+                            )
+                            self._fanout_thread.start()
+                        except Exception:
+                            next_streamer = None
+                    if next_streamer is None:
+                        stale = list(self._subs)
+                        self._subs.clear()
             for sub in stale:
                 sub.push(None)
             try:

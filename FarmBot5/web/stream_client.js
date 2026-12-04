@@ -1,10 +1,11 @@
 'use strict';
 
 // Reuse the last painted image during reconnects; never clear to black.
-function createCanvasStream({ target, quality, fps, canvas, onPaint, onState, onSocket }) {
+function createCanvasStream({ target, quality, fps, canvas, onPaint, onState, onSocket, onInfo, onPong }) {
   let stopped = false, socket = null, player = null, retry = null, generation = 0;
   let jpeg = !SUPPORTS_WEBCODECS, failures = 0, lastPaint = 0, openedAt = 0;
   let captureError = '', backend = '', received = 0, frames = 0, painting = false;
+  let lastInfoSig = '';
   let sampleAt = performance.now(), lastChange = 0;
   const automatic = quality === 'auto';
   const levels = ['360', '720', '1080', '1080u'];
@@ -92,10 +93,16 @@ function createCanvasStream({ target, quality, fps, canvas, onPaint, onState, on
       } else {
         try {
           const info = JSON.parse(ev.data);
+          if (info.type === 'room_pong') {
+            if (onPong) onPong(info.t);
+            return;
+          }
           if (info.type === 'stream_info') {
             backend = info.backend || info.codec;
-            // An encoder restart begins a fresh prediction/timestamp sequence.
-            if (player) player.reset();
+            if (onInfo) onInfo(info);
+            const sig = `${info.codec || ''}:${info.width || 0}x${info.height || 0}`;
+            if (player && lastInfoSig && sig !== lastInfoSig) player.reset();
+            lastInfoSig = sig;
           }
           if (info.type === 'stream_status') captureError = info.error || '';
           if (info.error) {

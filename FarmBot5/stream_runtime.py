@@ -103,10 +103,18 @@ class CaptureSlot:
             return frame, age, self.error or ('' if frame is not None else 'Waiting for a fresh capture')
 
 
+def _adaptive_wan_bitrate(base_kbps, scale):
+    """Scale WAN bitrate smoothly during cellular congestion without dropping below crisp readability."""
+    return max(400, int(round(float(base_kbps) * max(0.35, min(1.0, float(scale))))))
+
+
 def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, disconnect=None):
     """Return False to use JPEG after bounded encoder failures; never overlap captures."""
     _enable_1ms_timer()
     failures = 0
+    wan_scale = 1.0
+    wan_high_ticks = 0
+    wan_clean_ticks = 0
     while not closed.is_set():
         if state['codec'] == 'jpeg':
             return False
@@ -125,6 +133,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                 '1080': (1920, 1080, 9000 if is_hevc else 12000),
                 '1080u': (1920, 1080, 14000 if is_hevc else 18000),
             }
+            wan_scale = 1.0
         else:
             presets = {
                 '360': (640, 360, 450 if is_hevc else 550),
@@ -132,7 +141,8 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                 '1080': (1920, 1080, 3200 if is_hevc else 4200),
                 '1080u': (1920, 1080, 4500 if is_hevc else 5500),
             }
-        w, h, kbps = presets.get(quality, (1920, 1080, 3200 if is_hevc else 4200))
+        w, h, base_kbps = presets.get(quality, (1920, 1080, 3200 if is_hevc else 4200))
+        kbps = base_kbps if is_lan else _adaptive_wan_bitrate(base_kbps, wan_scale)
         stop = threading.Event()
         enc = None
         threads = []
@@ -152,6 +162,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                              'codec_string': 'avc1.64002a' if enc.active_codec == 'h264' else '',
                              'backend': enc.backend, 'width': w, 'height': h,
                              'fps': fps, 'quality': quality, 'bitrate_kbps': kbps,
+                             'session_id': state.get('session_id', ''),
                              'link': 'lan' if is_lan else 'wan'}), opcode=1)
 
             def output(encoder=enc):
@@ -227,6 +238,28 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                         on_status(status)
                     send(json.dumps(status), opcode=1)
                     last_status = now
+                    # Adaptive WAN Bitrate Controller: smoothly step down on cellular congestion & recover when clear!
+                    if not is_lan and quality != '360' and cur_pkts > 0:
+                        if max_s_ms >= 65.0:
+                            wan_high_ticks += 1
+                            wan_clean_ticks = 0
+                            if wan_high_ticks >= 2 and wan_scale > 0.40:
+                                wan_scale = 0.62 if wan_scale > 0.70 else 0.38
+                                wan_high_ticks = 0
+                                state['gen'] += 1
+                                break
+                        elif max_s_ms < 20.0 and enc_fps >= fps * 0.85:
+                            wan_high_ticks = 0
+                            if wan_scale < 0.99:
+                                wan_clean_ticks += 1
+                                if wan_clean_ticks >= 10:
+                                    wan_scale = 0.62 if wan_scale < 0.50 else 1.0
+                                    wan_clean_ticks = 0
+                                    state['gen'] += 1
+                                    break
+                        else:
+                            wan_high_ticks = 0
+                            wan_clean_ticks = 0
                 if activity['failed']:
                     raise RuntimeError(activity['failed'])
                 if seq == last_seq:
@@ -521,10 +554,22 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
         sub, ch = _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status)
         sent_info = ''
         last_st = 0.0
+        my_sid = state.get('session_id', '')
+
+        def _with_sid(raw_info):
+            if not my_sid or not raw_info:
+                return raw_info
+            try:
+                d = json.loads(raw_info)
+                d['session_id'] = my_sid
+                return json.dumps(d)
+            except Exception:
+                return raw_info
+
         try:
             while not closed.is_set() and state['gen'] == gen and not ch.stop.is_set():
                 if sub.info_payload and sub.info_payload != sent_info:
-                    send(sub.info_payload, opcode=1)
+                    send(_with_sid(sub.info_payload), opcode=1)
                     sent_info = sub.info_payload
                 pkt = sub.get_packet(timeout=0.15)
                 if pkt is None:
@@ -534,7 +579,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
                         last_st = now
                     continue
                 if sub.info_payload and sub.info_payload != sent_info:
-                    send(sub.info_payload, opcode=1)
+                    send(_with_sid(sub.info_payload), opcode=1)
                     sent_info = sub.info_payload
                 send(pkt, opcode=2)
                 now = time.monotonic()

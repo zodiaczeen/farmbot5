@@ -451,6 +451,17 @@
             <span id="ctlStatusBadge" class="tag" hidden>Control</span>
             <button id="diagToggleBtn" class="secondary small-btn" type="button">Stats</button>
             <button id="copySessionReportBtn" class="secondary small-btn" type="button">Copy Report</button>
+            <button id="viewReportsBtn" class="secondary small-btn" type="button">Reports</button>
+          </div>
+          <div id="sessionReportsPanel" class="panel" hidden style="margin-top:8px;padding:10px;border:1px solid rgba(167,139,250,0.35);">
+            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+              <strong>Recent Session Reports (Intended vs Actual)</strong>
+              <div style="display:flex;gap:6px;">
+                <button id="refreshReportsBtn" class="secondary small-btn" type="button">Refresh</button>
+                <button id="closeReportsBtn" class="secondary small-btn" type="button">&times;</button>
+              </div>
+            </div>
+            <div id="sessionReportsList" style="display:flex;flex-direction:column;gap:6px;max-height:220px;overflow-y:auto;"></div>
           </div>
           <div class="actions">
             <input id="typeText" placeholder="ASCII text to type on active screen">

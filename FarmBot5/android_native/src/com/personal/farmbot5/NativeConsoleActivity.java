@@ -145,6 +145,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile int diagFreezes = 0;
     private volatile int diagLastFps = 0;
     private volatile String diagBackend = "";
+    private volatile String streamSessionId = "";
+    private LinearLayout quickShortcutsRow;
     private volatile double diagInputRttSumMs = 0.0;
     private volatile int diagInputRttCount = 0;
     private volatile double diagInputRttMaxMs = 0.0;
@@ -454,7 +456,36 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         copyBtnRef = hudBtn("Copy→Phone", Color.parseColor("#1D4E4A"));
         copyBtnRef.setOnClickListener(v -> triggerCopyFromPc());
-        hudBar.addView(copyBtnRef);
+        Button pastePcBtn = hudBtn("Paste→PC", Color.parseColor("#1E3A5F"));
+        pastePcBtn.setOnClickListener(v -> triggerPastePhoneToPc());
+        hudBar.addView(hudPairRow(copyBtnRef, pastePcBtn));
+
+        Button shortcutsToggle = hudBtn("Shortcuts ▾", Color.parseColor("#251D38"));
+        quickShortcutsRow = new LinearLayout(this);
+        quickShortcutsRow.setOrientation(LinearLayout.VERTICAL);
+        quickShortcutsRow.setVisibility(View.GONE);
+        Button scAltTab = hudBtn("Alt+Tab", Color.parseColor("#1E293B"));
+        scAltTab.setOnClickListener(v -> sendHotkey("alt", "tab"));
+        Button scWinD = hudBtn("Win+D", Color.parseColor("#1E293B"));
+        scWinD.setOnClickListener(v -> sendHotkey("win", "d"));
+        quickShortcutsRow.addView(hudPairRow(scAltTab, scWinD));
+        Button scTask = hudBtn("TaskMgr", Color.parseColor("#1E293B"));
+        scTask.setOnClickListener(v -> sendHotkey("ctrl", "shift", "esc"));
+        Button scSnip = hudBtn("Snip", Color.parseColor("#1E293B"));
+        scSnip.setOnClickListener(v -> sendHotkey("win", "shift", "s"));
+        quickShortcutsRow.addView(hudPairRow(scTask, scSnip));
+        Button scVolDn = hudBtn("Vol -", Color.parseColor("#1E293B"));
+        scVolDn.setOnClickListener(v -> sendKey("volumedown"));
+        Button scVolUp = hudBtn("Vol +", Color.parseColor("#1E293B"));
+        scVolUp.setOnClickListener(v -> sendKey("volumeup"));
+        quickShortcutsRow.addView(hudPairRow(scVolDn, scVolUp));
+        shortcutsToggle.setOnClickListener(v -> {
+            boolean show = quickShortcutsRow.getVisibility() != View.VISIBLE;
+            quickShortcutsRow.setVisibility(show ? View.VISIBLE : View.GONE);
+            shortcutsToggle.setText(show ? "Shortcuts ▴" : "Shortcuts ▾");
+        });
+        hudBar.addView(shortcutsToggle);
+        hudBar.addView(quickShortcutsRow);
 
         vaultBtnRef = hudBtn("Vault", Color.parseColor("#251D38"));
         vaultBtnRef.setOnClickListener(v -> openPhoneVault("vault"));
@@ -1392,6 +1423,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagFreezes = 0;
         diagLastFps = 0;
         diagBackend = "";
+        streamSessionId = "";
         diagInputRttSumMs = 0.0;
         diagInputRttCount = 0;
         diagInputRttMaxMs = 0.0;
@@ -1439,6 +1471,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             double jit = fc > 0 ? (diagJitterSumMs / fc) : 0.0;
             double rttAvg = diagInputRttCount > 0 ? (diagInputRttSumMs / diagInputRttCount) : 0.0;
 
+            root.put("session_id", streamSessionId != null ? streamSessionId : "");
             root.put("source", "android");
             root.put("device_name", Build.MANUFACTURER + " " + Build.MODEL);
             root.put("duration_sec", Math.round(durSec * 10.0) / 10.0);
@@ -1517,8 +1550,45 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }, "FarmBot6-SessionReport").start();
     }
 
+    private void triggerPastePhoneToPc() {
+        try {
+            android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm == null || !cm.hasPrimaryClip() || cm.getPrimaryClip() == null || cm.getPrimaryClip().getItemCount() == 0) {
+                Toast.makeText(this, "Phone clipboard is empty", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            CharSequence cs = cm.getPrimaryClip().getItemAt(0).coerceToText(this);
+            String txt = cs != null ? cs.toString() : "";
+            if (txt.isEmpty()) {
+                Toast.makeText(this, "Phone clipboard has no text", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            JSONObject j = new JSONObject();
+            j.put("type", "paste_text");
+            j.put("text", txt);
+            j.put("paste", true);
+            sendJson(j);
+            Toast.makeText(this, "Pasted " + txt.length() + " chars to PC!", Toast.LENGTH_SHORT).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Paste failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void stopStream() {
         cancelDirectTouch();
+        if (altHeld) {
+            altHeld = false;
+            try {
+                JSONObject j = new JSONObject();
+                j.put("type", "mod");
+                j.put("key", "alt");
+                j.put("down", false);
+                byte[] b = j.toString().getBytes(StandardCharsets.UTF_8);
+                // Flush synchronously before socket close so Alt never sticks on Windows!
+                new Thread(() -> writeWsFrameNow(0x1, b)).start();
+                try { Thread.sleep(25); } catch (InterruptedException ignored) {}
+            } catch (Exception ignored) {}
+        }
         stopVsyncTracker();
         uiHandler.removeCallbacks(diagPingTask);
         if (running && diagStartMs > 0L) {
@@ -1938,6 +2008,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 negotiatedCodec = "hevc".equals(cName) ? "hevc" : "h264";
                                 negotiatedBackend = j.optString("backend", "").toLowerCase(Locale.US);
                                 diagBackend = negotiatedBackend;
+                                String sid = j.optString("session_id", "").trim();
+                                if (!sid.isEmpty()) streamSessionId = sid;
                                 if ("jpeg".equals(cName)) {
                                     throw new IllegalStateException("Video encoding failed; use the browser JPEG view");
                                 }
@@ -2617,8 +2689,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             return true;
         }
 
-        if (hostTouchscreen && directTouchMode && currentTarget.startsWith("monitor:")
-                && ev.getToolType(0) == MotionEvent.TOOL_TYPE_FINGER) {
+        boolean hasFinger = false;
+        for (int i = 0; i < ev.getPointerCount(); i++) {
+            if (ev.getToolType(i) == MotionEvent.TOOL_TYPE_FINGER) { hasFinger = true; break; }
+        }
+        if (hostTouchscreen && directTouchMode && currentTarget.startsWith("monitor:") && hasFinger) {
             if (!penOnlyMode && System.currentTimeMillis() - lastStylusEventMs >= 700L) {
                 forwardTouchContacts(ev, w, h);
             } else {
@@ -2952,6 +3027,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
+    private static float applyStickCurve(float v) {
+        final float deadzone = 0.08f;
+        float av = Math.abs(v);
+        if (av <= deadzone) return 0f;
+        float norm = (av - deadzone) / (1f - deadzone);
+        float curved = (float) Math.pow(Math.min(1f, norm), 1.35);
+        return v < 0f ? -curved : curved;
+    }
+
     private void sendGamepadState(boolean immediate) {
         if (!currentTarget.startsWith("monitor:") || (!allowPcControl && !allowGamingBuddy)) return;
         long now = System.currentTimeMillis();
@@ -2961,10 +3045,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             JSONObject j = new JSONObject();
             j.put("type", "gamepad");
             j.put("buttons", gpButtons);
-            j.put("lx", gpLx);
-            j.put("ly", gpLy);
-            j.put("rx", gpRx);
-            j.put("ry", gpRy);
+            j.put("lx", applyStickCurve(gpLx));
+            j.put("ly", applyStickCurve(gpLy));
+            j.put("rx", applyStickCurve(gpRx));
+            j.put("ry", applyStickCurve(gpRy));
             j.put("lt", gpLt);
             j.put("rt", gpRt);
             sendJson(j);
