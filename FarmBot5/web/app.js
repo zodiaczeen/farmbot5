@@ -2059,6 +2059,15 @@ $('retryStreams').addEventListener('click', async () => {
   await post('/api/stream/retry', {}, 'Capture reset; viewers will reconnect');
   loadStreamDiagnostics().catch(e => msg(e.message));
 });
+if ($('cleanupStaleBtn')) {
+  $('cleanupStaleBtn').addEventListener('click', async () => {
+    const res = await post('/api/system/cleanup', {}, 'Cleaned stale processes');
+    if (res) {
+      msg(`Cleaned: ${res.killed_cloudflared || 0} stale Cloudflare, ${res.killed_ffmpeg || 0} stale ffmpeg, ${res.closed_streams || 0} bg streams`);
+    }
+    loadDiagnostics().catch(() => {});
+  });
+}
 $('createViewInvite').addEventListener('click', async () => {
   const gSel = $('guestMinutes')?.value ?? '60';
   let gMins;

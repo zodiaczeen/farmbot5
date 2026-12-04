@@ -103,6 +103,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private EditText kbInput;
     private boolean vkbShift = false;
     private boolean vkbSymbols = false;
+    private boolean gboardLiveMode = true; // true = stream every Gboard tap live; false = compose/swipe/voice & Send
+    private Button kbModeBtnRef, kbSendBtnRef;
     private int displayFitMode = 1; // 0=Fit (16:9), 1=Near-Full, 2=Full Screen
     private String audioRouteMode = "both"; // "both", "phone", "pc", "mute"
     private boolean singleFingerScrollMode = true; // Mobile touchscreen: 1-finger swipe scrolls YouTube/Chrome/WhatsApp!
@@ -409,9 +411,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         });
         hudBar.addView(hudPairRow(appsBtnRef, hudPinBtnRef));
 
-        Button bExit = hudBtn("Exit Console", Color.parseColor("#7544D5"));
+        Button bClean = hudBtn("🧹 Clean", Color.parseColor("#2B1F47"));
+        bClean.setOnClickListener(v -> triggerPcCleanup());
+        Button bExit = hudBtn("Exit", Color.parseColor("#7544D5"));
         bExit.setOnClickListener(v -> finish());
-        hudBar.addView(bExit);
+        hudBar.addView(hudPairRow(bClean, bExit));
 
         hudScrollWrap = new ScrollView(this);
         hudScrollWrap.setVerticalScrollBarEnabled(false);
@@ -436,30 +440,49 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         barLp.bottomMargin = dp(8);
         root.addView(hudScrollWrap, barLp);
 
-        // Sleek translucent left-edge grab tab (tap OR swipe Left->Right from left edge to open sidebar!)
+        // Sleek translucent left-edge grab tab (TAP or DRAG RIGHT to open Left Sidebar — works in ALL fit modes!)
         TextView handle = new TextView(this);
         handle.setText("›");
-        handle.setTextColor(Color.parseColor("#CCF7F3FF"));
-        handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        handle.setTextColor(Color.parseColor("#EEF7F3FF"));
+        handle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
         handle.setTypeface(Typeface.DEFAULT_BOLD);
         handle.setGravity(Gravity.CENTER);
-        handle.setBackground(pillBg(Color.parseColor("#66140F21"), Color.parseColor("#887544D5"), 12));
+        handle.setBackground(pillBg(Color.parseColor("#88140F21"), Color.parseColor("#AA7544D5"), 14));
         handle.setVisibility(View.GONE);
-        handle.setOnClickListener(v -> showHudBar(true));
+        if (Build.VERSION.SDK_INT >= 21) handle.setElevation(dp(12));
+        final float[] hDownX = new float[]{0f};
+        handle.setOnTouchListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                hDownX[0] = ev.getRawX();
+                return true;
+            } else if (act == MotionEvent.ACTION_MOVE) {
+                if ((ev.getRawX() - hDownX[0]) > dp(12)) {
+                    showHudBar(true);
+                    return true;
+                }
+            } else if (act == MotionEvent.ACTION_UP) {
+                showHudBar(true);
+                return true;
+            }
+            return true;
+        });
         leftEdgeHandle = handle;
         FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(
-            dp(22), dp(74), Gravity.START | Gravity.CENTER_VERTICAL);
-        hlp.leftMargin = dp(2);
+            dp(30), dp(86), Gravity.START | Gravity.CENTER_VERTICAL);
+        hlp.leftMargin = dp(4);
         root.addView(leftEdgeHandle, hlp);
 
-        // Exclude left-edge swipe band from Android 10+ system Back gesture so Left->Right opens our sidebar cleanly!
+        // Exclude strictly <= 160dp vertical strip on left edge (Android 10+ caps exclusion at 200dp total!)
         if (Build.VERSION.SDK_INT >= 29) {
             root.post(() -> {
                 try {
                     int h = root.getHeight();
                     if (h > 0) {
+                        int cy = h / 2;
+                        int half = Math.min(dp(80), h / 3);
                         java.util.List<Rect> rects = new java.util.ArrayList<>();
-                        rects.add(new Rect(0, Math.round(h * 0.10f), dp(64), Math.round(h * 0.90f)));
+                        rects.add(new Rect(0, Math.max(0, cy - half), dp(64), Math.min(h, cy + half)));
                         root.setSystemGestureExclusionRects(rects);
                     }
                 } catch (Exception ignored) {}
@@ -516,11 +539,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
-        // Intercept Left->Right edge swipe across the ENTIRE window (including Fit/Near letterbox bars!)
+        // Intercept Left->Right edge swipe across left 96dp (avoids Android System Back at x=0..25px!)
         if (hudHidden && ev != null && ev.getPointerCount() == 1) {
             int act = ev.getActionMasked();
             if (act == MotionEvent.ACTION_DOWN) {
-                if (ev.getRawX() < dp(72)) {
+                if (ev.getRawX() < dp(96)) {
                     leftEdgePullActive = true;
                     leftEdgeStartX = ev.getRawX();
                     leftEdgeStartY = ev.getRawY();
@@ -530,7 +553,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             } else if (act == MotionEvent.ACTION_MOVE && leftEdgePullActive) {
                 float dx = ev.getRawX() - leftEdgeStartX;
                 float dy = Math.abs(ev.getRawY() - leftEdgeStartY);
-                if (dx > dp(24) && dx > dy * 1.15f) {
+                if (dx > dp(22) && dx > dy * 1.1f) {
                     leftEdgePullActive = false;
                     showHudBar(true);
                     return true;
@@ -540,6 +563,23 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             }
         }
         return super.dispatchTouchEvent(ev);
+    }
+
+    private void triggerPcCleanup() {
+        Toast.makeText(this, "Cleaning stale Cloudflare tunnels & encoders...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                JSONObject res = FarmBotApi.postJson(NativeConsoleActivity.this, "/api/system/cleanup", new JSONObject());
+                int cf = res.optInt("killed_cloudflared", 0);
+                int ff = res.optInt("killed_ffmpeg", 0);
+                int st = res.optInt("closed_streams", 0);
+                uiHandler.post(() -> Toast.makeText(NativeConsoleActivity.this,
+                    "Cleaned: " + cf + " stale Cloudflare · " + ff + " ffmpeg · " + st + " bg streams",
+                    Toast.LENGTH_LONG).show());
+            } catch (Exception e) {
+                uiHandler.post(() -> Toast.makeText(NativeConsoleActivity.this, "Cleanup error: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        }, "FarmBot6-Cleanup").start();
     }
 
     private Button psBtn(String label, int fill) {
@@ -611,15 +651,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void buildKeyboardBar(FrameLayout root) {
-        // Built-in half-screen virtual PC QWERTY keyboard (bottom ~46%, live PC video stays visible in top half!)
+        // Sleek PC Utility Bar docked directly above REAL Google Keyboard (Gboard) in half-screen landscape!
         kbBar = new LinearLayout(this);
         kbBar.setOrientation(LinearLayout.VERTICAL);
-        kbBar.setBackground(pillBg(Color.parseColor("#F4120D1E"), Color.parseColor("#6D44D5"), 14));
-        kbBar.setPadding(dp(8), dp(6), dp(8), dp(8));
+        kbBar.setBackground(pillBg(Color.parseColor("#F4120D1E"), Color.parseColor("#6D44D5"), 12));
+        kbBar.setPadding(dp(8), dp(5), dp(8), dp(6));
         kbBar.setVisibility(View.GONE);
         kbBar.setClickable(true);
 
-        // Top PC Utility & Close Strip
+        // Row 1: PC Shortcut Keys + Live/Box Mode + Close KB
         LinearLayout topStrip = new LinearLayout(this);
         topStrip.setOrientation(LinearLayout.HORIZONTAL);
         topStrip.setGravity(Gravity.CENTER_VERTICAL);
@@ -659,27 +699,126 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             });
             topStrip.addView(b);
         }
-        Button bCloseKb = makeVkbKey("✕ Close Keyboard", Color.parseColor("#7F1D1D"), 1.9f);
+        kbModeBtnRef = makeVkbKey("Gboard:Live", Color.parseColor("#0E7490"), 1.6f);
+        kbModeBtnRef.setOnClickListener(v -> {
+            gboardLiveMode = !gboardLiveMode;
+            applyGboardInputMode();
+        });
+        topStrip.addView(kbModeBtnRef);
+
+        Button bCloseKb = makeVkbKey("✕ Close KB", Color.parseColor("#7F1D1D"), 1.6f);
         bCloseKb.setOnClickListener(v -> hideKeyboardBar());
         topStrip.addView(bCloseKb);
         kbBar.addView(topStrip, new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // 4-Row Full Virtual QWERTY / Numbers / Symbols Keyboard
-        vkbRowsBox = new LinearLayout(this);
-        vkbRowsBox.setOrientation(LinearLayout.VERTICAL);
-        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+        // Row 2: Native Google Keyboard (Gboard) EditText with IME_FLAG_NO_EXTRACT_UI | IME_FLAG_NO_FULLSCREEN
+        LinearLayout inputRow = new LinearLayout(this);
+        inputRow.setOrientation(LinearLayout.HORIZONTAL);
+        inputRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams irLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vlp.topMargin = dp(4);
-        kbBar.addView(vkbRowsBox, vlp);
-        rebuildVirtualKeyboardRows();
+        irLp.topMargin = dp(4);
+        kbBar.addView(inputRow, irLp);
+
+        kbInput = new EditText(this);
+        kbInput.setHint("Type with Google Keyboard (live to PC)...");
+        kbInput.setHintTextColor(Color.parseColor("#A699BA"));
+        kbInput.setTextColor(Color.WHITE);
+        kbInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        kbInput.setSingleLine(true);
+        kbInput.setImeOptions(EditorInfo.IME_ACTION_SEND
+            | EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            | EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        kbInput.setBackground(pillBg(Color.parseColor("#241B38"), Color.parseColor("#4C3B6E"), 8));
+        kbInput.setPadding(dp(10), dp(6), dp(10), dp(6));
+        kbInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (kbSuppressWatch || !gboardLiveMode) return;
+                String cur = s.toString();
+                if (cur.isEmpty()) {
+                    sendKey("backspace");
+                    resetKbSentinel();
+                } else if (cur.length() > 1) {
+                    String added = cur.startsWith("\u200B") ? cur.substring(1) : cur;
+                    if (!added.isEmpty()) sendVkbText(added);
+                    resetKbSentinel();
+                }
+            }
+        });
+        kbInput.setOnEditorActionListener((v, actionId, event) -> {
+            if (!gboardLiveMode) {
+                flushBoxTextToPc(true);
+            } else {
+                sendKey("enter");
+            }
+            return true;
+        });
+        inputRow.addView(kbInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        kbSendBtnRef = makeVkbKey("Send ↵", Color.parseColor("#7544D5"), 0f);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(74), dp(36));
+        slp.leftMargin = dp(6);
+        kbSendBtnRef.setLayoutParams(slp);
+        kbSendBtnRef.setOnClickListener(v -> {
+            if (!gboardLiveMode) flushBoxTextToPc(true);
+            else sendKey("enter");
+        });
+        inputRow.addView(kbSendBtnRef);
+
+        applyGboardInputMode();
 
         FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
-        klp.leftMargin = dp(8);
-        klp.rightMargin = dp(8);
+        klp.leftMargin = dp(6);
+        klp.rightMargin = dp(6);
         klp.bottomMargin = dp(4);
         root.addView(kbBar, klp);
+    }
+
+    private void applyGboardInputMode() {
+        if (kbInput == null) return;
+        if (gboardLiveMode) {
+            kbInput.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
+            kbInput.setHint("Type with Google Keyboard (live to PC)...");
+            if (kbModeBtnRef != null) kbModeBtnRef.setText("Gboard:Live");
+            if (kbSendBtnRef != null) kbSendBtnRef.setText("Enter ↵");
+            resetKbSentinel();
+        } else {
+            kbInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+            kbInput.setHint("Swipe / voice type with Gboard, then tap Send...");
+            if (kbModeBtnRef != null) kbModeBtnRef.setText("Gboard:Box");
+            if (kbSendBtnRef != null) kbSendBtnRef.setText("Send ↵");
+            kbSuppressWatch = true;
+            try { kbInput.setText(""); } finally { kbSuppressWatch = false; }
+        }
+    }
+
+    private void resetKbSentinel() {
+        if (kbInput == null) return;
+        kbSuppressWatch = true;
+        try {
+            kbInput.setText("\u200B");
+            kbInput.setSelection(1);
+        } finally {
+            kbSuppressWatch = false;
+        }
+    }
+
+    private void flushBoxTextToPc(boolean pressEnter) {
+        if (kbInput == null) return;
+        String txt = kbInput.getText().toString().replace("\u200B", "");
+        if (!txt.isEmpty()) {
+            sendVkbText(txt);
+            kbSuppressWatch = true;
+            try { kbInput.setText(""); } finally { kbSuppressWatch = false; }
+        }
+        if (pressEnter) sendKey("enter");
     }
 
     private Button makeVkbKey(String label, int fillColor, float weight) {
@@ -687,15 +826,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         b.setText(label);
         b.setAllCaps(false);
         b.setTextColor(Color.parseColor("#F7F3FF"));
-        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setMinHeight(0);
-        b.setMinimumHeight(dp(34));
+        b.setMinimumHeight(dp(32));
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setPadding(dp(2), dp(4), dp(2), dp(4));
         b.setBackground(pillBg(fillColor, Color.parseColor("#4C3B6E"), 7));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), weight);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), weight);
         lp.setMargins(dp(2), dp(2), dp(2), dp(2));
         b.setLayoutParams(lp);
         return b;
@@ -711,114 +850,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         } catch (Exception ignored) {}
     }
 
-    private void rebuildVirtualKeyboardRows() {
-        if (vkbRowsBox == null) return;
-        vkbRowsBox.removeAllViews();
-        String[] r1 = vkbSymbols
-            ? new String[]{"1","2","3","4","5","6","7","8","9","0"}
-            : (vkbShift ? new String[]{"Q","W","E","R","T","Y","U","I","O","P"}
-                        : new String[]{"q","w","e","r","t","y","u","i","o","p"});
-        String[] r2 = vkbSymbols
-            ? new String[]{"@","#","$","%","&","-","+","(",")","/"}
-            : (vkbShift ? new String[]{"A","S","D","F","G","H","J","K","L"}
-                        : new String[]{"a","s","d","f","g","h","j","k","l"});
-        String[] r3 = vkbSymbols
-            ? new String[]{"=","*","\"","'",":",";","!","?"}
-            : (vkbShift ? new String[]{"Z","X","C","V","B","N","M"}
-                        : new String[]{"z","x","c","v","b","n","m"});
-
-        // Row 1
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-        for (String k : r1) {
-            Button b = makeVkbKey(k, Color.parseColor("#2A2140"), 1f);
-            final String ch = k;
-            b.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                sendVkbText(ch);
-                if (vkbShift) { vkbShift = false; rebuildVirtualKeyboardRows(); }
-            });
-            row1.addView(b);
-        }
-        vkbRowsBox.addView(row1);
-
-        // Row 2
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-        for (String k : r2) {
-            Button b = makeVkbKey(k, Color.parseColor("#2A2140"), 1f);
-            final String ch = k;
-            b.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                sendVkbText(ch);
-                if (vkbShift) { vkbShift = false; rebuildVirtualKeyboardRows(); }
-            });
-            row2.addView(b);
-        }
-        vkbRowsBox.addView(row2);
-
-        // Row 3: Shift + letters/symbols + Backspace
-        LinearLayout row3 = new LinearLayout(this);
-        row3.setOrientation(LinearLayout.HORIZONTAL);
-        Button bShift = makeVkbKey(vkbShift ? "⬆ SHIFT" : "⇧ Shift",
-            Color.parseColor(vkbShift ? "#7544D5" : "#1F1733"), 1.5f);
-        bShift.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-            vkbShift = !vkbShift;
-            rebuildVirtualKeyboardRows();
-        });
-        row3.addView(bShift);
-        for (String k : r3) {
-            Button b = makeVkbKey(k, Color.parseColor("#2A2140"), 1f);
-            final String ch = k;
-            b.setOnClickListener(v -> {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                sendVkbText(ch);
-                if (vkbShift) { vkbShift = false; rebuildVirtualKeyboardRows(); }
-            });
-            row3.addView(b);
-        }
-        Button bBksp = makeVkbKey("⌫", Color.parseColor("#3B1F2E"), 1.5f);
-        bBksp.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-            sendKey("backspace");
-        });
-        row3.addView(bBksp);
-        vkbRowsBox.addView(row3);
-
-        // Row 4: 123/ABC + , + Space + . + Enter
-        LinearLayout row4 = new LinearLayout(this);
-        row4.setOrientation(LinearLayout.HORIZONTAL);
-        Button bMode = makeVkbKey(vkbSymbols ? "ABC" : "123", Color.parseColor("#1F1733"), 1.5f);
-        bMode.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-            vkbSymbols = !vkbSymbols;
-            vkbShift = false;
-            rebuildVirtualKeyboardRows();
-        });
-        row4.addView(bMode);
-
-        Button bComma = makeVkbKey(",", Color.parseColor("#2A2140"), 1f);
-        bComma.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); sendVkbText(","); });
-        row4.addView(bComma);
-
-        Button bSpace = makeVkbKey("Space", Color.parseColor("#31264D"), 4.5f);
-        bSpace.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); sendKey("space"); });
-        row4.addView(bSpace);
-
-        Button bDot = makeVkbKey(".", Color.parseColor("#2A2140"), 1f);
-        bDot.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); sendVkbText("."); });
-        row4.addView(bDot);
-
-        Button bEnter = makeVkbKey("↵ Enter", Color.parseColor("#7544D5"), 2.0f);
-        bEnter.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); sendKey("enter"); });
-        row4.addView(bEnter);
-        vkbRowsBox.addView(row4);
-    }
-
     private void showKeyboardBar() {
-        if (kbBar == null) return;
+        if (kbBar == null || kbInput == null) return;
         kbBar.setVisibility(View.VISIBLE);
+        if (gboardLiveMode) resetKbSentinel();
+        kbInput.requestFocus();
+        kbInput.postDelayed(() -> {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(kbInput, InputMethodManager.SHOW_FORCED);
+        }, 60);
     }
 
     private void toggleKeyboardBar() {
@@ -832,6 +872,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     private void hideKeyboardBar() {
         if (kbBar != null) kbBar.setVisibility(View.GONE);
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null && kbInput != null) imm.hideSoftInputFromWindow(kbInput.getWindowToken(), 0);
         enterImmersive();
     }
 

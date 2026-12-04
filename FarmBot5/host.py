@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 615
-APK_VERSION_NAME = '6.0.0-alpha16'
+APK_VERSION_CODE = 616
+APK_VERSION_NAME = '6.0.0-alpha17'
 _WOL_CACHE = None
 
 
@@ -1187,6 +1187,64 @@ class Controller:
         st['enabled'] = self.cloudflare_enabled
         st['pair_info'] = self.pair_info()
         return st
+
+    def cleanup_stale_processes(self):
+        """Kill all orphaned cloudflared.exe & zombie ffmpeg.exe processes and drop stale 360p streams."""
+        killed_cf = 0
+        killed_ff = 0
+        closed_streams = 0
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        # 1. Close any zombie 360p background thumbnail streams
+        with self.lock:
+            meta = getattr(self, 'stream_meta', {})
+            for conn, ev in list(self.stream_sessions.items()):
+                if (meta.get(conn) or {}).get('quality') == '360':
+                    ev.set()
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    closed_streams += 1
+        # 2. Kill every orphaned cloudflared.exe except our currently running tunnel PID
+        active_cf_pid = None
+        mgr = self._cf_tunnel
+        if mgr is not None:
+            proc = getattr(mgr, '_proc', None)
+            if proc is not None and proc.poll() is None:
+                active_cf_pid = proc.pid
+        try:
+            import cloudflare_tunnel
+            killed_cf = cloudflare_tunnel.cleanup_orphan_cloudflared(keep_pid=active_cf_pid)
+        except Exception:
+            pass
+        # 3. Kill orphaned ffmpeg.exe processes if no active stream sessions remain
+        if os.name == 'nt':
+            with self.lock:
+                has_active_streams = bool(self.stream_sessions)
+            if not has_active_streams:
+                try:
+                    out = subprocess.check_output(
+                        ['tasklist', '/FI', 'IMAGENAME eq ffmpeg.exe', '/FO', 'CSV', '/NH'],
+                        text=True, errors='replace', timeout=5, creationflags=CREATE_NO_WINDOW,
+                    )
+                    for line in out.splitlines():
+                        parts = [p.strip().strip('"') for p in line.split(',')]
+                        if len(parts) >= 2 and parts[0].lower() == 'ffmpeg.exe' and parts[1].isdigit():
+                            subprocess.run(
+                                ['taskkill', '/PID', parts[1], '/F'],
+                                capture_output=True, timeout=4, creationflags=CREATE_NO_WINDOW,
+                            )
+                            killed_ff += 1
+                except Exception:
+                    pass
+        return {
+            'ok': True,
+            'killed_cloudflared': killed_cf,
+            'killed_ffmpeg': killed_ff,
+            'closed_streams': closed_streams,
+            'active_cloudflared_pid': active_cf_pid,
+        }
 
     def stop_tunnel(self, persist=True):
         with self.lock:
@@ -4046,6 +4104,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/discovery/map':
                 self.send(200, c.map_device(b['account'], b['device']))
+                return
+            if path == '/api/system/cleanup':
+                self.send(200, c.cleanup_stale_processes())
                 return
             if path == '/api/stream/retry':
                 c.close_media_sessions()

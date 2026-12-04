@@ -462,6 +462,42 @@ public class FarmBotApi {
         }
     }
 
+    public static JSONObject postJson(Context ctx, String pathAndQuery, JSONObject body) throws Exception {
+        String base = getCleanBaseUrl(ctx);
+        String cookie = getCookie(ctx);
+        if (base.isEmpty() || !cookie.contains("fb_session=")) {
+            throw new IllegalStateException("Not paired with PC");
+        }
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(base + pathAndQuery).openConnection();
+            conn.setConnectTimeout(8000);
+            conn.setReadTimeout(15000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Cookie", cookie);
+            conn.setRequestProperty("Origin", base);
+            conn.setRequestProperty("Content-Type", "application/json");
+            byte[] payload = (body != null ? body.toString() : "{}").getBytes("UTF-8");
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(payload);
+            }
+            int code = conn.getResponseCode();
+            InputStream stream = code >= 400 ? conn.getErrorStream() : conn.getInputStream();
+            StringBuilder sb = new StringBuilder();
+            if (stream != null) {
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(stream, "UTF-8"))) {
+                    String ln;
+                    while ((ln = br.readLine()) != null) sb.append(ln);
+                }
+            }
+            if (code != 200) throw new java.io.IOException("HTTP " + code + ": " + sb.toString());
+            return new JSONObject(sb.toString());
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     public static Bitmap fetchCaptureBitmap(Context ctx, String serial, String file) {
         if (serial == null || serial.isEmpty() || file == null || file.isEmpty()) return null;
         String base = getCleanBaseUrl(ctx);

@@ -94,6 +94,40 @@ def publish_sync_url(sync_url, sync_secret, tunnel_url, pc_id='', pc_name='', ow
         return False, str(exc)
 
 
+def cleanup_orphan_cloudflared(keep_pid=None):
+    """Terminate stale/orphaned cloudflared.exe processes on Windows (keeps active keep_pid if provided)."""
+    if os.name != 'nt':
+        return 0
+    killed = 0
+    try:
+        out = subprocess.check_output(
+            ['tasklist', '/FI', 'IMAGENAME eq cloudflared.exe', '/FO', 'CSV', '/NH'],
+            text=True,
+            errors='replace',
+            timeout=5,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        for line in out.splitlines():
+            parts = [p.strip().strip('"') for p in line.split(',')]
+            if len(parts) >= 2 and parts[0].lower() == 'cloudflared.exe' and parts[1].isdigit():
+                pid = int(parts[1])
+                if keep_pid and pid == int(keep_pid):
+                    continue
+                try:
+                    subprocess.run(
+                        ['taskkill', '/PID', str(pid), '/F'],
+                        capture_output=True,
+                        timeout=4,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    killed += 1
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return killed
+
+
 class CloudflareTunnelManager:
     def __init__(self, port=8765, on_url=None):
         self.port = int(port)
@@ -138,6 +172,8 @@ class CloudflareTunnelManager:
 
         with self._lock:
             self._stop_unlocked()
+            # Clean any leftover orphan cloudflared.exe instances from earlier runs before spawning a fresh tunnel
+            cleanup_orphan_cloudflared(keep_pid=None)
             self._stop_ev.clear()
             self._token = token
             self._hostname = hostname
