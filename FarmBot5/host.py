@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 624
-APK_VERSION_NAME = '6.0.0-alpha25'
+APK_VERSION_CODE = 625
+APK_VERSION_NAME = '6.0.0-alpha26'
 _WOL_CACHE = None
 
 
@@ -478,6 +478,7 @@ class Controller:
         from access_sessions import AccessSessions
         self.access = AccessSessions(self.root / 'farmbot5_devices.json', self.load, self.write)
         self._gaming_room = None
+        self._session_reports = None
         settings = load_json(self.settings_path, {})
         self.token = settings.get('token') or secrets.token_urlsafe(32)
         self.host_id = str(settings.get('host_id', '') or '').strip() or secrets.token_hex(16)
@@ -527,6 +528,12 @@ class Controller:
 
     def remote_desktop_enabled(self):
         return bool(self.remote)
+
+    def session_reports(self):
+        if self._session_reports is None:
+            from session_report import SessionReportStore
+            self._session_reports = SessionReportStore(self.root)
+        return self._session_reports
 
     def webrtc_manager(self):
         if self._webrtc_mgr is None:
@@ -1931,7 +1938,7 @@ class Controller:
             'host.py', 'desktop.py', 'fast_capture.py', 'fast_touch.py',
             'stream_runtime.py', 'h264_streamer.py', 'audio_streamer.py',
             'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
-            'gaming_room.py', 'pen_injector.py', 'mini_qr.py',
+            'gaming_room.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py',
             'webrtc_media.py', 'webrtc_source.py',
             'FarmBot5.apk', 'FarmBot5.apk.json',
             'web/index.html', 'web/app.js', 'web/style.css',
@@ -2169,10 +2176,6 @@ class Controller:
                             drv.up()
                     else:
                         _fc().release_mouse(button)
-                        try:
-                            _gp().reset()
-                        except Exception:
-                            pass
                 except OSError:
                     pass
                 finally:
@@ -3681,6 +3684,7 @@ class Handler(BaseHTTPRequestHandler):
                 v_code = 0
                 v_name = ''
                 size = 0
+                verified_sha = ''
                 if avail:
                     size = apk_path.stat().st_size
                     meta_path = apk_path.with_name(apk_path.name + '.json')
@@ -3691,6 +3695,7 @@ class Handler(BaseHTTPRequestHandler):
                             if meta.get('sha256') == actual_sha:
                                 v_code = int(meta.get('version_code', 0))
                                 v_name = str(meta.get('version_name', ''))
+                                verified_sha = actual_sha
                             else:
                                 avail = False
                         except Exception:
@@ -3704,6 +3709,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, {
                     'version_code': v_code,
                     'version_name': v_name,
+                    'sha256': verified_sha,
                     'available': avail,
                     'size': size,
                 })
@@ -3830,6 +3836,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/diagnostics/export':
                 self.send(200, c.export_diagnostics(), headers={'Content-Disposition': 'attachment; filename="farmbot-diagnostics.json"'})
+                return
+            if path == '/api/session-reports':
+                self.send(200, {'reports': c.session_reports().list_reports()})
+                return
+            if path == '/api/session-reports/latest':
+                self.send(200, c.session_reports().latest())
                 return
             if path == '/api/devices':
                 self.send(200, {
@@ -4270,8 +4282,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(401, {'error': 'Pair with PC'})
                 return
             if not self.has_perm('admin'):
-                if path == '/api/webrtc/offer':
-                    pass  # Viewing screens allowed for any authenticated guest
+                if path in ('/api/webrtc/offer', '/api/session-report'):
+                    pass  # Viewing screens and uploading session diagnostics allowed for any authenticated guest
                 elif path in ('/api/gaming/join', '/api/gaming/ready'):
                     if not self.has_perm('gaming_buddy') and not self.has_perm('pc_control'):
                         self.send(403, {'error': 'Restricted access: Gaming Buddy permission required'})
@@ -4569,6 +4581,10 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 self.send(200, {'ok': True})
                 return
+            if path == '/api/session-report':
+                res = c.session_reports().save(b if isinstance(b, dict) else {}, build=APK_VERSION_NAME)
+                self.send(200, res)
+                return
             if path == '/api/webrtc/offer':
                 target = str(b.get('target', 'monitor:0'))
                 quality = str(b.get('quality', 'hd'))
@@ -4774,11 +4790,73 @@ class Handler(BaseHTTPRequestHandler):
                 rm.join_player(dev_key, name=dname, is_admin=self.has_perm('admin'))
             except Exception:
                 pass
+        import collections as _col
         import queue
         ack = threading.Event()
         ack.set()
         send_lock = threading.Lock()
-        in_queue = queue.Queue(maxsize=128)
+        used_gamepad = [False]
+
+        class _CoalescingInputQueue:
+            """Preserves every finger down/up in strict FIFO order while coalescing consecutive moves."""
+
+            def __init__(self, maxsize=128):
+                self._maxsize = maxsize
+                self._lock = threading.Lock()
+                self._not_empty = threading.Condition(self._lock)
+                self._not_full = threading.Condition(self._lock)
+                self._dq = _col.deque()
+                self.coalesced = 0
+                self.max_depth = 0
+
+            @staticmethod
+            def _move_key(tgt, payload):
+                if not isinstance(payload, dict):
+                    return None
+                if payload.get('type') == 'touch' and payload.get('phase') == 'move':
+                    contacts = payload.get('contacts') or []
+                    ids = tuple(sorted(int(ct.get('id', 0)) for ct in contacts if isinstance(ct, dict)))
+                    return ('touch', tgt, ids)
+                if payload.get('type') == 'pmove':
+                    return ('pmove', tgt)
+                return None
+
+            def put_item(self, item, block=False, timeout=0.05):
+                tgt, payload = item
+                mkey = self._move_key(tgt, payload)
+                with self._lock:
+                    if mkey is not None and self._dq:
+                        tail_tgt, tail_pl = self._dq[-1]
+                        if self._move_key(tail_tgt, tail_pl) == mkey:
+                            self._dq[-1] = item
+                            self.coalesced += 1
+                            return True
+                    if len(self._dq) >= self._maxsize:
+                        if not block:
+                            return False
+                        deadline = time.monotonic() + timeout
+                        while len(self._dq) >= self._maxsize:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                return False
+                            self._not_full.wait(timeout=rem)
+                    self._dq.append(item)
+                    if len(self._dq) > self.max_depth:
+                        self.max_depth = len(self._dq)
+                    self._not_empty.notify()
+                    return True
+
+            def get(self, timeout=0.3):
+                with self._lock:
+                    if not self._dq:
+                        self._not_empty.wait(timeout=timeout)
+                    if not self._dq:
+                        raise queue.Empty()
+                    item = self._dq.popleft()
+                    self._not_full.notify()
+                    return item
+
+        in_queue = _CoalescingInputQueue(maxsize=128)
 
         def ws_send(payload, opcode=0x2):
             frame = _ws_encode_frame(payload, opcode=opcode)
@@ -4861,6 +4939,7 @@ class Handler(BaseHTTPRequestHandler):
                             # ZERO-DELAY DIRECT XINPUT FAST-PATH (<0.2ms — bypasses in_queue completely!)
                             if self.has_perm('gaming_buddy') or self.has_perm('pc_control') or self.has_perm('admin'):
                                 try:
+                                    used_gamepad[0] = True
                                     rm.route_gamepad(dev_key, msg)
                                 except Exception:
                                     pass
@@ -4897,16 +4976,10 @@ class Handler(BaseHTTPRequestHandler):
                             if mtype == 'touch' and msg.get('phase') != 'move':
                                 # Never discard a finger landing or lifting behind motion.
                                 while not closed.is_set():
-                                    try:
-                                        in_queue.put((state['target'], msg), timeout=0.05)
+                                    if in_queue.put_item((state['target'], msg), block=True, timeout=0.05):
                                         break
-                                    except queue.Full:
-                                        continue
                                 continue
-                            try:
-                                in_queue.put_nowait((state['target'], msg))
-                            except queue.Full:
-                                pass
+                            in_queue.put_item((state['target'], msg), block=False)
             except OSError:
                 pass
             finally:
@@ -4914,11 +4987,16 @@ class Handler(BaseHTTPRequestHandler):
                 rm.unregister_rumble_sink(dev_key, _rumble_sink)
                 rm.unregister_event_sink(self.connection)
                 c.release_stream_input(self.connection)
+                # Reset ONLY this disconnecting player's individual gamepad slot (never other co-op players!)
+                if used_gamepad[0]:
+                    try:
+                        my_slot = rm.seat_for_device(dev_key)
+                        if my_slot > 0:
+                            _gp().reset(slot=my_slot)
+                    except Exception:
+                        pass
                 ack.set()
-                try:
-                    in_queue.put_nowait((None, None))
-                except queue.Full:
-                    pass
+                in_queue.put_item((None, None), block=False)
 
         t_in = threading.Thread(target=input_worker, daemon=True)
         t_in.start()
@@ -4932,6 +5010,59 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         # Monitor streams share ONE 1-to-N NVENC broadcast hub (3-4 players share a single 0.78ms GPU encode!).
+        ws_started_at = time.monotonic()
+        host_last_st = {}
+        host_errors = []
+
+        def _on_ws_status(status):
+            c.record_stream_status(status)
+            if isinstance(status, dict):
+                host_last_st.update(status)
+                host_last_st['input_coalesced'] = in_queue.coalesced
+                host_last_st['input_max_depth'] = in_queue.max_depth
+                c.session_reports().record_host_metrics(state['target'], host_last_st)
+
+        def _save_host_ws_report():
+            dur = time.monotonic() - ws_started_at
+            if dur < 2.5:
+                return
+            host_last_st['input_coalesced'] = in_queue.coalesced
+            host_last_st['input_max_depth'] = in_queue.max_depth
+            c.session_reports().record_host_metrics(state['target'], host_last_st)
+            q_dim = {'360': (640, 360), '720': (1280, 720), '1080': (1920, 1080), '1080u': (1920, 1080)}.get(
+                state['quality'], (1920, 1080)
+            )
+            try:
+                c.session_reports().save({
+                    'source': 'pc-host',
+                    'device_name': dev_key,
+                    'duration_sec': round(dur, 1),
+                    'intended': {
+                        'target': state['target'],
+                        'quality': state['quality'],
+                        'width': q_dim[0],
+                        'height': q_dim[1],
+                        'fps': state['fps'],
+                        'codec': state['codec'],
+                        'touch_mode': 'windows-touch',
+                    },
+                    'actual': {
+                        'transport': 'websocket',
+                        'link': host_last_st.get('link') or ('lan' if state.get('is_lan') else 'wan'),
+                        'width': q_dim[0],
+                        'height': q_dim[1],
+                        'fps_avg': host_last_st.get('enc_fps', 0),
+                        'fps_last': host_last_st.get('enc_fps', 0),
+                        'codec': host_last_st.get('codec', state['codec']),
+                        'backend': host_last_st.get('backend', ''),
+                        'coalesced_moves': in_queue.coalesced,
+                    },
+                    'host_metrics': dict(host_last_st),
+                    'anomalies': host_errors[:15],
+                }, build=APK_VERSION_NAME)
+            except Exception:
+                pass
+
         if state['codec'] in ('h264', 'hevc'):
             from stream_runtime import run_shared_video, run_video
             try:
@@ -4940,16 +5071,17 @@ class Handler(BaseHTTPRequestHandler):
                     _fc().set_stream_display_awake(+1)
                     try:
                         if state['target'].startswith('monitor:'):
-                            if run_shared_video(c, state, closed, ws_send, _h264().H264Encoder,
-                                                lambda status: c.record_stream_status(status)):
+                            if run_shared_video(c, state, closed, ws_send, _h264().H264Encoder, _on_ws_status):
                                 return
                         elif run_video(c, state, closed, ws_send, _h264().H264Encoder,
-                                       lambda status: c.record_stream_status(status),
+                                       _on_ws_status,
                                        lambda: self.connection.shutdown(socket.SHUT_RDWR)):
                             return
                     finally:
                         _fc().set_stream_display_awake(-1)
+                        _save_host_ws_report()
             except (ImportError, RuntimeError) as exc:
+                host_errors.append(str(exc))
                 ws_send(json.dumps({'type': 'error', 'error': str(exc), 'recovering': True}), opcode=1)
         ws_send(json.dumps({'type': 'stream_info', 'codec': 'jpeg', 'backend': 'jpeg'}), opcode=1)
 

@@ -1,4 +1,5 @@
 """Bounded capture/encoding lifecycle shared by the authenticated stream handler."""
+import collections
 import ctypes
 import json
 import os
@@ -260,43 +261,100 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
 
 
 class _SharedVideoSubscriber:
-    """Non-blocking per-client queue subscribed to a single shared NVENC broadcast hub."""
+    """Keyframe-safe per-client queue subscribed to a single shared NVENC broadcast hub."""
 
-    def __init__(self, hub_key, hub):
+    def __init__(self, hub_key, hub, on_need_keyframe=None, max_live=6):
         self.hub_key = hub_key
         self._hub = hub
-        import queue as _q
-        self._q = _q.Queue(maxsize=6)
+        self._on_need_keyframe = on_need_keyframe
+        self._max_live = max(2, int(max_live))
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._q = collections.deque()
+        self._needs_key = True
+        self._seeded_cap = self._max_live
         self._closed = False
         self.info_payload = None
+        self.dropped_to_key = 0
+
+    def seed_gop(self, key_packet, deltas):
+        """Atomically seed a fresh viewer with [keyframe, *deltas] without ever evicting the keyframe."""
+        if not key_packet:
+            return False
+        with self._cond:
+            if self._closed:
+                return False
+            self._q.clear()
+            self._q.append(key_packet)
+            for pkt in deltas:
+                self._q.append(pkt)
+            # Allow the initial seed burst to drain before applying the live max_live cap
+            self._seeded_cap = max(self._max_live, len(self._q) + self._max_live)
+            self._needs_key = False
+            self._cond.notify_all()
+        return True
 
     def push_packet(self, packet, is_key=False):
-        if self._closed:
-            return
-        try:
-            self._q.put_nowait(packet)
-        except Exception:
-            # Slow subscriber on 4G: drop oldest queued packet ONLY for this client (never stalls other players!)
+        need_kf = False
+        with self._cond:
+            if self._closed:
+                return
+            if packet is None:
+                self._q.append(None)
+                self._cond.notify_all()
+                return
+            if self._needs_key:
+                if not is_key:
+                    return
+                self._q.clear()
+                self._q.append(packet)
+                self._needs_key = False
+                self._seeded_cap = self._max_live
+                self._cond.notify_all()
+                return
+            cap = self._seeded_cap if len(self._q) > self._max_live else self._max_live
+            if len(self._q) >= cap:
+                if is_key:
+                    self._q.clear()
+                    self._q.append(packet)
+                    self._seeded_cap = self._max_live
+                else:
+                    # Slow viewer fell behind: clear broken sequence and resume cleanly on a fresh keyframe!
+                    self._q.clear()
+                    self._needs_key = True
+                    self._seeded_cap = self._max_live
+                    self.dropped_to_key += 1
+                    need_kf = True
+                self._cond.notify_all()
+            else:
+                self._q.append(packet)
+                if len(self._q) <= self._max_live:
+                    self._seeded_cap = self._max_live
+                self._cond.notify_all()
+        if need_kf and self._on_need_keyframe:
             try:
-                self._q.get_nowait()
-                self._q.put_nowait(packet)
+                self._on_need_keyframe()
             except Exception:
                 pass
 
     def get_packet(self, timeout=0.25):
-        try:
-            return self._q.get(timeout=timeout)
-        except Exception:
-            return None
+        with self._cond:
+            if not self._q and not self._closed:
+                self._cond.wait(timeout=timeout)
+            if not self._q:
+                return None
+            pkt = self._q.popleft()
+            if len(self._q) <= self._max_live:
+                self._seeded_cap = self._max_live
+            return pkt
 
     def close(self):
-        if self._closed:
-            return
-        self._closed = True
-        try:
-            self._q.put_nowait(None)
-        except Exception:
-            pass
+        with self._cond:
+            if self._closed:
+                return
+            self._closed = True
+            self._q.append(None)
+            self._cond.notify_all()
         self._hub.unsubscribe(self.hub_key, self)
 
 
@@ -315,20 +373,35 @@ class _SharedVideoChannel:
         self.last_status = {}
         self.last_key_packet = None
         self.delta_since_key = []
+        self._state = None
+        self._last_kf_req = 0.0
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
+    def request_keyframe(self):
+        """Trigger a clean fresh keyframe (rate-limited so a slow viewer never thrashes other players)."""
+        with self.lock:
+            now = time.monotonic()
+            if now - self._last_kf_req < 1.5:
+                return False
+            self._last_kf_req = now
+            st = self._state
+        if st is not None:
+            st['gen'] += 1
+            return True
+        return False
+
     def add_subscriber(self, sub):
+        need_kf = False
         with self.lock:
             self.subs.add(sub)
             info = self.info_json
-            # Seed new joiner with the cached GOP (last keyframe + deltas) for instant video (<100ms)!
-            seed = []
             if self.last_key_packet is not None and len(self.delta_since_key) <= 45:
-                seed.append(self.last_key_packet)
-                seed.extend(self.delta_since_key)
-        for pkt in seed:
-            sub.push_packet(pkt)
+                sub.seed_gop(self.last_key_packet, list(self.delta_since_key))
+            elif self.last_key_packet is not None:
+                need_kf = True
+        if need_kf:
+            self.request_keyframe()
         return info
 
     def remove_subscriber(self, sub):
@@ -361,6 +434,8 @@ class _SharedVideoChannel:
             'is_lan': is_lan,
             'gen': 0,
         }
+        with self.lock:
+            self._state = state
 
         def _hub_send(payload, opcode=2):
             if opcode == 2:
@@ -403,7 +478,7 @@ class VideoBroadcastHub:
             if ch is None or ch.stop.is_set():
                 ch = _SharedVideoChannel(key, ctrl, encoder_factory, on_status=on_status)
                 self._channels[key] = ch
-            sub = _SharedVideoSubscriber(key, self)
+            sub = _SharedVideoSubscriber(key, self, on_need_keyframe=ch.request_keyframe)
             info = ch.add_subscriber(sub)
             if info:
                 sub.info_payload = info

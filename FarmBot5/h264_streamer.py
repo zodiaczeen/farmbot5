@@ -108,6 +108,97 @@ def select_backend(ffmpeg_exe, requested_codec='h264'):
     return 'libx264', 'h264'
 
 
+def _read_ebml_vint(buf, pos, mask_leading=True):
+    """Decode an EBML variable-length integer at buf[pos]; return (value, next_pos) or (None, pos)."""
+    if pos >= len(buf) or buf[pos] == 0:
+        return None, pos
+    first = buf[pos]
+    n = 1
+    bit = 0x80
+    while not (first & bit):
+        bit >>= 1
+        n += 1
+        if n > 8:
+            return None, pos
+    if pos + n > len(buf):
+        return None, pos
+    val = (first & (bit - 1)) if mask_leading else first
+    for i in range(1, n):
+        val = (val << 8) | buf[pos + i]
+    return val, pos + n
+
+
+def _extradata_to_annexb(data, codec='h264'):
+    """Convert Matroska CodecPrivate (avcC / hvcC) into Annex-B parameter sets (VPS/SPS/PPS)."""
+    if not data:
+        return b''
+    if data.startswith(b'\x00\x00\x00\x01') or data.startswith(b'\x00\x00\x01'):
+        return bytes(data)
+    out = bytearray()
+    if codec == 'hevc' and len(data) > 23:
+        num_arrays = data[22]
+        p = 23
+        for _ in range(num_arrays):
+            if p + 3 > len(data):
+                break
+            cnt = struct.unpack_from('>H', data, p + 1)[0]
+            p += 3
+            for _ in range(cnt):
+                if p + 2 > len(data):
+                    break
+                nlen = struct.unpack_from('>H', data, p)[0]
+                p += 2
+                if p + nlen > len(data):
+                    break
+                out.extend(b'\x00\x00\x00\x01')
+                out.extend(data[p:p + nlen])
+                p += nlen
+    elif codec == 'h264' and len(data) > 7 and data[0] == 1:
+        p = 5
+        num_sps = data[p] & 0x1F
+        p += 1
+        for _ in range(num_sps):
+            if p + 2 > len(data):
+                break
+            nlen = struct.unpack_from('>H', data, p)[0]
+            p += 2
+            if p + nlen > len(data):
+                break
+            out.extend(b'\x00\x00\x00\x01')
+            out.extend(data[p:p + nlen])
+            p += nlen
+        if p < len(data):
+            num_pps = data[p]
+            p += 1
+            for _ in range(num_pps):
+                if p + 2 > len(data):
+                    break
+                nlen = struct.unpack_from('>H', data, p)[0]
+                p += 2
+                if p + nlen > len(data):
+                    break
+                out.extend(b'\x00\x00\x00\x01')
+                out.extend(data[p:p + nlen])
+                p += nlen
+    return bytes(out)
+
+
+def _avcc_to_annexb(payload):
+    """Convert length-prefixed AVCC/HVCC NAL units inside a SimpleBlock into Annex-B."""
+    out = bytearray()
+    p = 0
+    n = len(payload)
+    while p + 4 <= n:
+        nlen = struct.unpack_from('>I', payload, p)[0]
+        p += 4
+        if nlen == 0 or p + nlen > n:
+            return b''
+        out.extend(b'\x00\x00\x00\x01')
+        out.extend(payload[p:p + nlen])
+        p += nlen
+    return bytes(out) if p == n else b''
+
+
 def _is_keyframe_au(au_bytes, codec='h264'):
     """Detect IDR/CRA keyframe NAL inside an Annex-B Access Unit (H.264 or HEVC)."""
     pos = 0
@@ -175,7 +266,13 @@ class H264Encoder:
         ]
         # Feed 4-byte BGRA/BGR0 straight into RTX NVENC silicon (zero CPU swscale, -25ms lag, zero packet bursts!)
         nvenc_in = ['-pix_fmt', 'bgr0', '-fps_mode', 'passthrough']
-        flush_out = ['-flush_packets', '1', '-avioflags', 'direct']
+        # Length-delimited live Matroska emits every frame immediately (0ms holdback, no waiting for next frame's AUD!)
+        mkv_out = [
+            '-flush_packets', '1', '-avioflags', 'direct',
+            '-f', 'matroska', '-live', '1', '-write_crc32', '0',
+            '-cluster_size_limit', '1', '-cluster_time_limit', '1',
+            'pipe:1',
+        ]
         nvenc_rc = 'vbr' if self.is_lan else 'cbr'
         # On WAN, rolling intra-refresh + CBR eliminates 150-240 KB keyframe spikes so cellular TCP never stalls!
         nvenc_ir = [] if self.is_lan else ['-intra-refresh', '1']
@@ -199,9 +296,7 @@ class H264Encoder:
                 '-delay', '0',
                 '-rc-lookahead', '0',
                 *color_tags,
-                *flush_out,
-                '-f', 'hevc',
-                'pipe:1',
+                *mkv_out,
             ]
         elif self.backend == 'hevc_qsv':
             cmd = base + [
@@ -221,9 +316,7 @@ class H264Encoder:
                 '-maxrate', f'{self.maxrate}k',
                 '-bufsize', f'{self.bufsize}k',
                 *color_tags,
-                *flush_out,
-                '-f', 'hevc',
-                'pipe:1',
+                *mkv_out,
             ]
         elif self.backend == 'h264_nvenc':
             cmd = base + nvenc_in + [
@@ -244,9 +337,7 @@ class H264Encoder:
                 '-delay', '0',
                 '-rc-lookahead', '0',
                 *color_tags,
-                *flush_out,
-                '-f', 'h264',
-                'pipe:1',
+                *mkv_out,
             ]
         elif self.backend == 'h264_qsv':
             cmd = base + [
@@ -266,9 +357,7 @@ class H264Encoder:
                 '-maxrate', f'{self.maxrate}k',
                 '-bufsize', f'{self.bufsize}k',
                 *color_tags,
-                *flush_out,
-                '-f', 'h264',
-                'pipe:1',
+                *mkv_out,
             ]
         else:
             cmd = base + [
@@ -288,9 +377,7 @@ class H264Encoder:
                 '-bufsize', f'{self.bufsize}k',
                 '-x264-params', 'repeat-headers=1:annexb=1:aud=1:sliced-threads=1',
                 *color_tags,
-                *flush_out,
-                '-f', 'h264',
-                'pipe:1',
+                *mkv_out,
             ]
 
         import tempfile
@@ -342,13 +429,31 @@ class H264Encoder:
     def push_bgr(self, bgr):
         return self.push_frame(bgr)
 
+    def _pack_au(self, au, is_key=None):
+        codec = self.active_codec
+        key_flag = (1 if is_key else 0) if is_key is not None else (1 if _is_keyframe_au(au, codec=codec) else 0)
+        pts_q = getattr(self, '_pts_queue', None)
+        if pts_q:
+            ts_ms = pts_q.popleft()
+        else:
+            ts_ms = int((time.monotonic() - self.start_ts) * 1000) & 0xFFFFFFFF
+        return struct.pack('!BI', key_flag, ts_ms) + au
+
     def iter_packets(self):
-        """Yield WebSocket-ready binary packets: [flag(1B)][ts_ms(4B)][Annex-B AU bytes]."""
+        """Yield WebSocket-ready binary packets: [flag(1B)][ts_ms(4B)][Annex-B AU bytes].
+
+        Supports both length-delimited live Matroska (0ms frame holdback!) and raw Annex-B
+        with clean EOF flushing so the final complete frame is never dropped.
+        """
         buf = bytearray()
         fd = self.proc.stdout.fileno()
         marker = self.aud_marker
         mlen = len(marker)
         codec = self.active_codec
+        mode = None  # 'mkv' or 'annexb'
+        extradata = b''
+        in_clusters = False
+
         while not self.closed:
             try:
                 chunk = os.read(fd, 65536)
@@ -357,23 +462,81 @@ class H264Encoder:
             if not chunk:
                 break
             buf.extend(chunk)
-            while True:
-                first = buf.find(marker)
-                if first < 0:
-                    break
-                second = buf.find(marker, first + mlen)
-                if second < 0:
-                    break
-                au = bytes(buf[first:second])
-                del buf[:second]
+            if mode is None:
+                if len(buf) < 4:
+                    continue
+                mode = 'mkv' if buf.startswith(b'\x1a\x45\xdf\xa3') else 'annexb'
+
+            if mode == 'mkv':
+                if not in_clusters:
+                    cl = buf.find(b'\x1f\x43\xb6\x75')
+                    if cl < 0:
+                        continue
+                    cp = buf.find(b'\x63\xa2', 0, cl)
+                    if cp >= 0:
+                        csz, cp0 = _read_ebml_vint(buf, cp + 2, True)
+                        if csz and cp0 + csz <= cl:
+                            extradata = _extradata_to_annexb(bytes(buf[cp0:cp0 + csz]), codec)
+                    del buf[:cl]
+                    in_clusters = True
+                while len(buf) >= 2:
+                    if buf.startswith(b'\x1f\x43\xb6\x75'):  # Cluster header
+                        _, p0 = _read_ebml_vint(buf, 4, True)
+                        if p0 == 4:
+                            break
+                        del buf[:p0]
+                        continue
+                    if buf[0] == 0xE7:  # Cluster Timestamp
+                        sz, p0 = _read_ebml_vint(buf, 1, True)
+                        if sz is None or p0 + sz > len(buf):
+                            break
+                        del buf[:p0 + sz]
+                        continue
+                    if buf[0] == 0xA3:  # SimpleBlock (complete length-delimited frame!)
+                        sz, p0 = _read_ebml_vint(buf, 1, True)
+                        if sz is None or p0 + sz > len(buf):
+                            break
+                        blk = bytes(buf[p0:p0 + sz])
+                        del buf[:p0 + sz]
+                        _, bp = _read_ebml_vint(blk, 0, True)
+                        if bp + 3 <= len(blk):
+                            flags = blk[bp + 2]
+                            raw = blk[bp + 3:]
+                            au = _avcc_to_annexb(raw) or raw
+                            if len(au) > 4:
+                                is_key = bool(flags & 0x80) or _is_keyframe_au(au, codec=codec)
+                                if is_key and extradata and extradata not in au:
+                                    au = extradata + au
+                                yield self._pack_au(au, is_key=is_key)
+                        continue
+                    # Skip any auxiliary EBML element (PrevSize, Void, Cues, etc.)
+                    eid, p1 = _read_ebml_vint(buf, 0, False)
+                    if eid is None:
+                        break
+                    sz, p2 = _read_ebml_vint(buf, p1, True)
+                    if sz is None or p2 + sz > len(buf):
+                        break
+                    del buf[:p2 + sz]
+            else:
+                while True:
+                    first = buf.find(marker)
+                    if first < 0:
+                        break
+                    second = buf.find(marker, first + mlen)
+                    if second < 0:
+                        break
+                    au = bytes(buf[first:second])
+                    del buf[:second]
+                    if len(au) > 8:
+                        yield self._pack_au(au)
+
+        # Clean shutdown EOF flush: emit the final complete Annex-B frame instead of discarding it!
+        if mode != 'mkv' and buf:
+            first = buf.find(marker)
+            if first >= 0:
+                au = bytes(buf[first:])
                 if len(au) > 8:
-                    is_key = 1 if _is_keyframe_au(au, codec=codec) else 0
-                    pts_q = getattr(self, '_pts_queue', None)
-                    if pts_q:
-                        ts_ms = pts_q.popleft()
-                    else:
-                        ts_ms = int((time.monotonic() - self.start_ts) * 1000) & 0xFFFFFFFF
-                    yield struct.pack('!BI', is_key, ts_ms) + au
+                    yield self._pack_au(au)
 
     def close(self):
         self.closed = True

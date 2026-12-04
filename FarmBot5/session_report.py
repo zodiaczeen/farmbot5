@@ -1,0 +1,210 @@
+"""Ultra-lightweight Intended-vs-Actual streaming session report writer & formatter.
+
+Uses only stdlib and tiny scalar counters (< 4 KB RAM, zero background threads).
+Every streaming session writes a compact JSON + plain-text report to `<root>/session_reports/`
+so the phone or PC can 1-click copy and share exactly what was intended vs what actually happened.
+"""
+import json
+import re
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+
+def _safe_slug(text, fallback='device'):
+    s = re.sub(r'[^a-zA-Z0-9_-]+', '_', str(text or '').strip()).strip('_')
+    return (s or fallback)[:32]
+
+
+def analyze_verdicts(record):
+    """Compare intended vs actual metrics and return concise human-readable findings."""
+    intended = record.get('intended') or {}
+    actual = record.get('actual') or {}
+    host = record.get('host_metrics') or {}
+    issues = []
+
+    iw = int(intended.get('width') or 0)
+    ih = int(intended.get('height') or 0)
+    aw = int(actual.get('width') or 0)
+    ah = int(actual.get('height') or 0)
+    if iw > 0 and aw > 0 and (aw < iw or ah < ih):
+        issues.append(f'RESOLUTION MISMATCH: intended {iw}x{ih}, got {aw}x{ah}')
+
+    ifps = float(intended.get('fps') or 0)
+    afps = float(actual.get('fps_avg') or actual.get('fps_last') or 0)
+    if ifps >= 30 and afps > 0 and afps < ifps * 0.85:
+        issues.append(f'LOW FPS: intended {ifps:.0f} FPS, actual avg {afps:.1f} FPS')
+
+    jitter = float(actual.get('jitter_avg_ms') or 0)
+    if jitter >= 6.0:
+        issues.append(f'HIGH JITTER: avg frame interval deviation {jitter:.1f} ms')
+
+    max_int = float(actual.get('frame_interval_max_ms') or 0)
+    freezes = int(actual.get('freezes') or 0)
+    if freezes > 0:
+        issues.append(f'FREEZES DETECTED: {freezes} gaps >= 50ms (max gap {max_int:.0f} ms)')
+
+    rtt_avg = float(actual.get('input_ack_avg_ms') or 0)
+    rtt_max = float(actual.get('input_ack_max_ms') or 0)
+    if rtt_avg >= 60.0 or rtt_max >= 150.0:
+        issues.append(f'INPUT LATENCY SPIKE: avg {rtt_avg:.1f} ms, max {rtt_max:.0f} ms')
+
+    pkt_loss = int(actual.get('webrtc_packets_lost') or 0)
+    if pkt_loss > 0:
+        issues.append(f'WEBRTC PACKET LOSS: {pkt_loss} packets lost')
+
+    reconn = int(actual.get('control_reconnects') or 0)
+    if reconn > 0:
+        issues.append(f'CONTROL RECONNECTS: {reconn} drop(s) during session')
+
+    host_fps = float(host.get('enc_fps') or 0)
+    host_send_max = float(host.get('max_send_ms') or 0)
+    if ifps >= 30 and host_fps > 0 and host_fps < ifps * 0.85:
+        issues.append(f'PC ENCODER SLOW: host enc_fps={host_fps:.1f} (backend={host.get("backend", "?")})')
+    if host_send_max >= 80.0:
+        issues.append(f'PC SOCKET BACKPRESSURE: max_send_ms={host_send_max:.1f} ms')
+
+    anomalies = record.get('anomalies') or []
+    if anomalies:
+        issues.append(f'ANOMALIES LOGGED: {len(anomalies)} event(s)')
+
+    if not issues:
+        w_lbl = f'{aw}x{ah}' if aw > 0 else f'{iw}x{ih}'
+        issues.append(
+            f'OK: matched intended {w_lbl} @ {afps or ifps:.1f} FPS '
+            f'(jitter {jitter:.1f}ms, 0 freezes, input {rtt_avg:.1f}ms)'
+        )
+    return issues
+
+
+def format_report_text(record):
+    """Render a compact, copy-paste-ready Intended vs Actual diagnostic report."""
+    intended = record.get('intended') or {}
+    actual = record.get('actual') or {}
+    host = record.get('host_metrics') or {}
+    verdicts = record.get('verdicts') or analyze_verdicts(record)
+    anomalies = record.get('anomalies') or []
+    ts_str = record.get('timestamp') or datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+
+    lines = [
+        f'=== FarmBot5 Session Report ({record.get("build", "v6")}) ===',
+        f'Time: {ts_str} | Duration: {record.get("duration_sec", 0)}s | Source: {record.get("source", "?")} ({record.get("device_name", "unknown")})',
+        '',
+        '--- Intended vs Actual ---',
+        f'Target / Link   : {intended.get("target", "?")} | Link: {actual.get("link") or host.get("link") or actual.get("transport", "?")}',
+        f'Resolution      : Intended {intended.get("width", "?")}x{intended.get("height", "?")} ({intended.get("quality", "?")}) -> Actual {actual.get("width", "?")}x{actual.get("height", "?")}',
+        f'Frame Rate      : Intended {intended.get("fps", "?")} FPS -> Actual avg {actual.get("fps_avg", 0)} FPS (last {actual.get("fps_last", 0)} FPS)',
+        f'Codec / Backend : Intended {intended.get("codec", actual.get("codec", "?"))} -> Actual {actual.get("codec") or host.get("codec", "?")} ({actual.get("backend") or host.get("backend", "?")})',
+        f'Frame Timing    : Avg {actual.get("frame_interval_avg_ms", 0)}ms | Max {actual.get("frame_interval_max_ms", 0)}ms | Jitter {actual.get("jitter_avg_ms", 0)}ms | Freezes(>=50ms): {actual.get("freezes", 0)}',
+        f'Input / Touch   : Mode {intended.get("touch_mode", "?")} | Ack avg {actual.get("input_ack_avg_ms", 0)}ms (max {actual.get("input_ack_max_ms", 0)}ms) | Coalesced moves: {actual.get("coalesced_moves", 0)} (host: {host.get("input_coalesced", 0)})',
+    ]
+    if actual.get('transport') == 'webrtc' or actual.get('webrtc_packets_lost') or actual.get('webrtc_jitter_buf_ms'):
+        lines.append(
+            f'WebRTC Stats    : Packets Lost {actual.get("webrtc_packets_lost", 0)} | '
+            f'JitterBuf {actual.get("webrtc_jitter_buf_ms", 0)}ms | '
+            f'Dropped {actual.get("webrtc_frames_dropped", 0)} | '
+            f'Control Reconnects {actual.get("control_reconnects", 0)}'
+        )
+    if host:
+        lines.append(
+            f'PC Host Metrics : enc_fps={host.get("enc_fps", 0)} | max_send_ms={host.get("max_send_ms", 0)} | '
+            f'retries={host.get("retries", 0)} | queue_max={host.get("input_max_depth", 0)}'
+        )
+    lines.append('')
+    lines.append('--- Verdict (What Happened) ---')
+    for v in verdicts:
+        lines.append(f'- {v}')
+    if anomalies:
+        lines.append('')
+        lines.append('--- Anomalies / Events ---')
+        for ev in anomalies[:20]:
+            lines.append(f'  * {ev}')
+    return '\n'.join(lines) + '\n'
+
+
+class SessionReportStore:
+    """Thread-safe bounded report store on disk (<root>/session_reports/)."""
+
+    def __init__(self, root_dir, max_files=30):
+        self.dir = Path(root_dir) / 'session_reports'
+        self.max_files = max(5, int(max_files))
+        self._lock = threading.Lock()
+        self._last_host_metrics = {}
+
+    def record_host_metrics(self, target, metrics):
+        with self._lock:
+            self._last_host_metrics[str(target or 'default')] = dict(metrics or {})
+            self._last_host_metrics['__latest__'] = dict(metrics or {})
+
+    def save(self, payload, build='6.0.0'):
+        record = dict(payload or {})
+        record['build'] = str(record.get('build') or build)
+        record['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+        record['saved_at'] = time.time()
+        tgt = str((record.get('intended') or {}).get('target') or '')
+        with self._lock:
+            if not record.get('host_metrics'):
+                hm = self._last_host_metrics.get(tgt) or self._last_host_metrics.get('__latest__') or {}
+                if hm:
+                    record['host_metrics'] = dict(hm)
+            record['verdicts'] = analyze_verdicts(record)
+            text = format_report_text(record)
+            self.dir.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+            slug = _safe_slug(record.get('device_name') or record.get('source'), 'session')
+            base = f'session_{stamp}_{slug}'
+            txt_path = self.dir / f'{base}.txt'
+            json_path = self.dir / f'{base}.json'
+            txt_path.write_text(text, encoding='utf-8')
+            json_path.write_text(json.dumps(record, indent=2), encoding='utf-8')
+            self._prune_unlocked()
+            return {'ok': True, 'file': txt_path.name, 'path': str(txt_path), 'text': text, 'verdicts': record['verdicts']}
+
+    def _prune_unlocked(self):
+        txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)
+        for old in txts[self.max_files:]:
+            try:
+                old.unlink()
+            except OSError:
+                pass
+            jp = old.with_suffix('.json')
+            if jp.exists():
+                try:
+                    jp.unlink()
+                except OSError:
+                    pass
+
+    def list_reports(self, limit=15):
+        with self._lock:
+            if not self.dir.exists():
+                return []
+            txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
+            out = []
+            for p in txts:
+                summary = ''
+                jp = p.with_suffix('.json')
+                if jp.exists():
+                    try:
+                        j = json.loads(jp.read_text(encoding='utf-8'))
+                        vs = j.get('verdicts') or []
+                        summary = vs[0] if vs else ''
+                    except Exception:
+                        pass
+                out.append({
+                    'file': p.name,
+                    'mtime': p.stat().st_mtime,
+                    'size': p.stat().st_size,
+                    'summary': summary,
+                })
+            return out
+
+    def latest(self):
+        with self._lock:
+            if not self.dir.exists():
+                return {'ok': False, 'error': 'No session reports recorded yet', 'text': ''}
+            txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not txts:
+                return {'ok': False, 'error': 'No session reports recorded yet', 'text': ''}
+            p = txts[0]
+            return {'ok': True, 'file': p.name, 'path': str(p), 'text': p.read_text(encoding='utf-8')}

@@ -121,6 +121,37 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile boolean hostTouchscreen;
     private JSONArray directContacts;
     private long lastDirectTouchMoveMs = 0L;
+    private final Object pendingMoveLock = new Object();
+    private byte[] pendingMoveFrame = null;
+    private boolean pendingMoveScheduled = false;
+    private TextView diagOverlayView;
+    private boolean diagOverlayVisible = false;
+    private long diagStartMs = 0L;
+    private volatile long diagFrames = 0L;
+    private volatile long diagLastFrameNs = 0L;
+    private volatile double diagIntervalSumMs = 0.0;
+    private volatile double diagIntervalMaxMs = 0.0;
+    private volatile double diagJitterSumMs = 0.0;
+    private volatile int diagFreezes = 0;
+    private volatile int diagLastFps = 0;
+    private volatile String diagBackend = "";
+    private volatile double diagInputRttSumMs = 0.0;
+    private volatile int diagInputRttCount = 0;
+    private volatile double diagInputRttMaxMs = 0.0;
+    private volatile int diagCoalescedMoves = 0;
+    private final java.util.List<String> diagAnomalies = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    private final Runnable diagPingTask = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            try {
+                JSONObject p = new JSONObject();
+                p.put("type", "room_ping");
+                p.put("t", System.nanoTime() / 1_000_000L);
+                sendJson(p);
+            } catch (Exception ignored) {}
+            uiHandler.postDelayed(this, 2000L);
+        }
+    };
     private volatile long lastVsyncNs = 0L;
     private volatile long vsyncPeriodNs = 16_666_667L;
     private volatile boolean vsyncTrackerActive = false;
@@ -250,6 +281,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         buildVirtualGamepadOverlay(root);
         buildHudOverlay(root);
+        buildDiagOverlay(root);
         buildPhotoshopStrip(root);
         buildKeyboardBar(root);
         setContentView(root);
@@ -417,6 +449,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         vaultBtnRef = hudBtn("Vault", Color.parseColor("#251D38"));
         vaultBtnRef.setOnClickListener(v -> openPhoneVault("vault"));
         hudBar.addView(vaultBtnRef);
+
+        Button statsBtn = hudBtn("Stats", Color.parseColor("#1E293B"));
+        statsBtn.setOnClickListener(v -> {
+            diagOverlayVisible = !diagOverlayVisible;
+            statsBtn.setBackground(pillBg(
+                Color.parseColor(diagOverlayVisible ? "#0E7490" : "#1E293B"),
+                Color.parseColor("#4C3B6E"), 8));
+            updateDiagOverlayUi();
+        });
+        Button reportBtn = hudBtn("Report", Color.parseColor("#1D4E4A"));
+        reportBtn.setOnClickListener(v -> exportSessionReport(true));
+        hudBar.addView(hudPairRow(statsBtn, reportBtn));
 
         penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#251D38"));
         penModeBtnRef.setOnClickListener(v -> {
@@ -1313,9 +1357,163 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         return base + steps * period;
     }
 
+    private void buildDiagOverlay(FrameLayout root) {
+        diagOverlayView = new TextView(this);
+        diagOverlayView.setTextColor(Color.parseColor("#E2E8F0"));
+        diagOverlayView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
+        diagOverlayView.setTypeface(Typeface.MONOSPACE);
+        diagOverlayView.setPadding(dp(8), dp(5), dp(8), dp(5));
+        diagOverlayView.setBackground(pillBg(Color.argb(210, 12, 14, 24), Color.parseColor("#6D28D9"), 8));
+        diagOverlayView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
+        lp.topMargin = dp(8);
+        lp.rightMargin = dp(10);
+        root.addView(diagOverlayView, lp);
+    }
+
+    private void resetSessionDiag() {
+        diagStartMs = System.currentTimeMillis();
+        diagFrames = 0L;
+        diagLastFrameNs = 0L;
+        diagIntervalSumMs = 0.0;
+        diagIntervalMaxMs = 0.0;
+        diagJitterSumMs = 0.0;
+        diagFreezes = 0;
+        diagLastFps = 0;
+        diagBackend = "";
+        diagInputRttSumMs = 0.0;
+        diagInputRttCount = 0;
+        diagInputRttMaxMs = 0.0;
+        diagCoalescedMoves = 0;
+        diagAnomalies.clear();
+    }
+
+    private void recordDiagAnomaly(String msg) {
+        if (diagAnomalies.size() >= 15 || msg == null || msg.isEmpty()) return;
+        double sec = diagStartMs > 0 ? ((System.currentTimeMillis() - diagStartMs) / 1000.0) : 0.0;
+        diagAnomalies.add(String.format(Locale.US, "[+%.1fs] %s", sec, msg));
+    }
+
+    private void updateDiagOverlayUi() {
+        if (diagOverlayView == null) return;
+        if (!diagOverlayVisible) {
+            diagOverlayView.setVisibility(View.GONE);
+            return;
+        }
+        long fc = diagFrames;
+        double avgInt = fc > 0 ? (diagIntervalSumMs / fc) : 0.0;
+        double jit = fc > 0 ? (diagJitterSumMs / fc) : 0.0;
+        double rtt = diagInputRttCount > 0 ? (diagInputRttSumMs / diagInputRttCount) : 0.0;
+        String link = activeStreamIsLan ? "LAN" : "WAN";
+        String txt = String.format(Locale.US,
+            "%s · %s · %dx%d\n%d/%d FPS · Int %.1fms (max %.0fms)\nJitter %.1fms · Freezes %d · Input %.1fms",
+            link, diagBackend.isEmpty() ? activeCodec.toUpperCase(Locale.US) : diagBackend,
+            videoWidth, videoHeight, diagLastFps, currentFps, avgInt, diagIntervalMaxMs, jit, diagFreezes, rtt);
+        diagOverlayView.setText(txt);
+        diagOverlayView.setVisibility(View.VISIBLE);
+    }
+
+    private JSONObject buildSessionReportJson() {
+        JSONObject root = new JSONObject();
+        try {
+            long start = diagStartMs > 0 ? diagStartMs : System.currentTimeMillis();
+            double durSec = Math.max(0.1, (System.currentTimeMillis() - start) / 1000.0);
+            int iw = "720".equals(currentQuality) ? 1280 : ("360".equals(currentQuality) ? 640 : 1920);
+            int ih = "720".equals(currentQuality) ? 720 : ("360".equals(currentQuality) ? 360 : 1080);
+            String tMode = (directTouchMode && hostTouchscreen) ? "windows-touch"
+                : (singleFingerScrollMode ? "scroll" : "drag");
+            long fc = diagFrames;
+            double avgFps = fc / durSec;
+            double avgInt = fc > 0 ? (diagIntervalSumMs / fc) : 0.0;
+            double jit = fc > 0 ? (diagJitterSumMs / fc) : 0.0;
+            double rttAvg = diagInputRttCount > 0 ? (diagInputRttSumMs / diagInputRttCount) : 0.0;
+
+            root.put("source", "android");
+            root.put("device_name", Build.MANUFACTURER + " " + Build.MODEL);
+            root.put("duration_sec", Math.round(durSec * 10.0) / 10.0);
+
+            JSONObject intended = new JSONObject();
+            intended.put("target", currentTarget);
+            intended.put("quality", currentQuality);
+            intended.put("width", iw);
+            intended.put("height", ih);
+            intended.put("fps", currentFps);
+            intended.put("codec", preferredCodec);
+            intended.put("touch_mode", tMode);
+            root.put("intended", intended);
+
+            JSONObject actual = new JSONObject();
+            actual.put("transport", "websocket");
+            actual.put("link", activeStreamIsLan ? "lan" : "wan");
+            actual.put("width", videoWidth);
+            actual.put("height", videoHeight);
+            actual.put("fps_avg", Math.round(avgFps * 10.0) / 10.0);
+            actual.put("fps_last", diagLastFps);
+            actual.put("codec", activeCodec);
+            actual.put("backend", diagBackend);
+            actual.put("frame_interval_avg_ms", Math.round(avgInt * 100.0) / 100.0);
+            actual.put("frame_interval_max_ms", Math.round(diagIntervalMaxMs * 10.0) / 10.0);
+            actual.put("jitter_avg_ms", Math.round(jit * 100.0) / 100.0);
+            actual.put("freezes", diagFreezes);
+            actual.put("input_ack_avg_ms", Math.round(rttAvg * 10.0) / 10.0);
+            actual.put("input_ack_max_ms", Math.round(diagInputRttMaxMs * 10.0) / 10.0);
+            actual.put("coalesced_moves", diagCoalescedMoves);
+            root.put("actual", actual);
+
+            JSONArray anom = new JSONArray();
+            synchronized (diagAnomalies) {
+                for (String s : diagAnomalies) anom.put(s);
+            }
+            root.put("anomalies", anom);
+        } catch (Exception ignored) {}
+        return root;
+    }
+
+    private void exportSessionReport(boolean copyAndToast) {
+        if (diagStartMs <= 0L) return;
+        double durSec = (System.currentTimeMillis() - diagStartMs) / 1000.0;
+        if (!copyAndToast && durSec < 3.0) return;
+        final JSONObject payload = buildSessionReportJson();
+        new Thread(() -> {
+            String reportText = "";
+            String savedFile = "";
+            try {
+                JSONObject res = FarmBotApi.postJson(NativeConsoleActivity.this, "/api/session-report", payload);
+                reportText = res.optString("text", "");
+                savedFile = res.optString("file", "");
+            } catch (Exception ignored) {}
+            if (reportText.isEmpty()) {
+                reportText = payload.toString();
+            }
+            if (copyAndToast) {
+                final String finalTxt = reportText;
+                final String finalFile = savedFile;
+                uiHandler.post(() -> {
+                    try {
+                        android.content.ClipboardManager cm =
+                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(android.content.ClipData.newPlainText("FarmBot5 Session Report", finalTxt));
+                        }
+                    } catch (Exception ignored) {}
+                    Toast.makeText(NativeConsoleActivity.this,
+                        finalFile.isEmpty()
+                            ? "Session report copied to clipboard!"
+                            : ("Report copied & saved on PC (" + finalFile + ")!"),
+                        Toast.LENGTH_LONG).show();
+                });
+            }
+        }, "FarmBot6-SessionReport").start();
+    }
+
     private void stopStream() {
         cancelDirectTouch();
         stopVsyncTracker();
+        uiHandler.removeCallbacks(diagPingTask);
+        if (running && diagStartMs > 0L) {
+            exportSessionReport(false);
+        }
         running = false;
         sessionGen++;
         Socket s = activeSocket;
@@ -1329,7 +1527,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private void restartStream() {
         stopStream();
         if (activeSurface == null) return;
+        resetSessionDiag();
         startVsyncTracker();
+        uiHandler.postDelayed(diagPingTask, 1500L);
         final int myGen = ++sessionGen;
         running = true;
         new Thread(() -> runNativeStreamLoop(myGen), "FarmBot6-NativeH264").start();
@@ -1689,6 +1889,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 if (!gamingMode) uiHandler.post(() -> showKeyboardBar());
                                 continue;
                             }
+                            if ("room_pong".equals(j.optString("type"))) {
+                                long sentMs = j.optLong("t", 0L);
+                                if (sentMs > 0L) {
+                                    long rtt = Math.max(0L, (System.nanoTime() / 1_000_000L) - sentMs);
+                                    if (rtt < 5000L) {
+                                        diagInputRttSumMs += rtt;
+                                        diagInputRttCount += 1;
+                                        if (rtt > diagInputRttMaxMs) diagInputRttMaxMs = rtt;
+                                    }
+                                }
+                                continue;
+                            }
                             if ("rumble".equals(j.optString("type"))) {
                                 triggerPhoneRumble(j.optInt("large", 0), j.optInt("small", 0));
                                 continue;
@@ -1712,6 +1924,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 String cName = j.optString("codec", "h264").toLowerCase(Locale.US);
                                 negotiatedCodec = "hevc".equals(cName) ? "hevc" : "h264";
                                 negotiatedBackend = j.optString("backend", "").toLowerCase(Locale.US);
+                                diagBackend = negotiatedBackend;
                                 if ("jpeg".equals(cName)) {
                                     throw new IllegalStateException("Video encoding failed; use the browser JPEG view");
                                 }
@@ -1925,9 +2138,28 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                 frames++;
                                             }
                                         }
+                                        long frameDoneNs = System.nanoTime();
+                                        if (diagLastFrameNs > 0L) {
+                                            double dtMs = (frameDoneNs - diagLastFrameNs) / 1_000_000.0;
+                                            if (dtMs > 0.0 && dtMs < 10000.0) {
+                                                diagFrames++;
+                                                diagIntervalSumMs += dtMs;
+                                                if (dtMs > diagIntervalMaxMs) diagIntervalMaxMs = dtMs;
+                                                double expectedMs = 1000.0 / Math.max(15, currentFps);
+                                                diagJitterSumMs += Math.abs(dtMs - expectedMs);
+                                                if (dtMs >= 50.0) {
+                                                    diagFreezes++;
+                                                    if (dtMs >= 120.0) {
+                                                        recordDiagAnomaly(String.format(Locale.US, "Frame freeze %.0fms", dtMs));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        diagLastFrameNs = frameDoneNs;
                                         long now = System.currentTimeMillis();
                                         if (now - stamp >= 1000L) {
                                             final int fps = Math.round(frames * 1000f / (now - stamp));
+                                            diagLastFps = fps;
                                             final int cw = videoWidth;
                                             final int ch = videoHeight;
                                             final String seatPrefix = gamingMode
@@ -1936,6 +2168,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                             uiHandler.post(() -> {
                                                 hudBadge.setText(String.format(Locale.US, "%s%s · %s · %d FPS · %dx%d", seatPrefix, linkTag, encTag, fps, cw, ch));
                                                 hudBadge.setTextColor(badgeColor);
+                                                updateDiagOverlayUi();
                                             });
                                             frames = 0;
                                             stamp = now;
@@ -2086,37 +2319,77 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
-    private void sendWsFrame(int opcode, byte[] payload) {
+    private void writeWsFrameNow(int opcode, byte[] payload) {
         final OutputStream out = activeOut;
-        if (out == null) return;
-        sendExecutor.execute(() -> {
-            synchronized (sendLock) {
-                try {
-                    ByteArrayOutputStream f = new ByteArrayOutputStream(payload.length + 14);
-                    f.write(0x80 | (opcode & 0x0F));
-                    int len = payload.length;
-                    if (len < 126) {
-                        f.write(0x80 | len);
-                    } else if (len < 65536) {
-                        f.write(0x80 | 126);
-                        f.write((len >> 8) & 0xFF);
-                        f.write(len & 0xFF);
-                    } else {
-                        f.write(0x80 | 127);
-                        for (int i = 7; i >= 0; i--) f.write((int) (((long) len >> (i * 8)) & 0xFF));
-                    }
-                    byte[] mask = new byte[4];
-                    rng.nextBytes(mask);
-                    f.write(mask);
-                    for (int i = 0; i < len; i++) {
-                        f.write(payload[i] ^ mask[i & 3]);
-                    }
-                    out.write(f.toByteArray());
-                    out.flush();
-                } catch (Exception ignored) {
+        if (out == null || payload == null) return;
+        synchronized (sendLock) {
+            try {
+                ByteArrayOutputStream f = new ByteArrayOutputStream(payload.length + 14);
+                f.write(0x80 | (opcode & 0x0F));
+                int len = payload.length;
+                if (len < 126) {
+                    f.write(0x80 | len);
+                } else if (len < 65536) {
+                    f.write(0x80 | 126);
+                    f.write((len >> 8) & 0xFF);
+                    f.write(len & 0xFF);
+                } else {
+                    f.write(0x80 | 127);
+                    for (int i = 7; i >= 0; i--) f.write((int) (((long) len >> (i * 8)) & 0xFF));
                 }
+                byte[] mask = new byte[4];
+                rng.nextBytes(mask);
+                f.write(mask);
+                for (int i = 0; i < len; i++) {
+                    f.write(payload[i] ^ mask[i & 3]);
+                }
+                out.write(f.toByteArray());
+                out.flush();
+            } catch (Exception ignored) {
             }
-        });
+        }
+    }
+
+    private void sendWsFrame(int opcode, byte[] payload) {
+        if (activeOut == null) return;
+        sendExecutor.execute(() -> writeWsFrameNow(opcode, payload));
+    }
+
+    private void sendTouchFrame(String phase, JSONArray contacts) {
+        try {
+            JSONObject msg = new JSONObject();
+            msg.put("type", "touch");
+            msg.put("phase", phase);
+            msg.put("contacts", contacts);
+            byte[] bytes = msg.toString().getBytes(StandardCharsets.UTF_8);
+            if ("move".equals(phase)) {
+                // Coalesce unsent finger moves: if network slows, only the latest move is ever sent!
+                boolean shouldSchedule;
+                synchronized (pendingMoveLock) {
+                    if (pendingMoveFrame != null) diagCoalescedMoves++;
+                    pendingMoveFrame = bytes;
+                    shouldSchedule = !pendingMoveScheduled;
+                    if (shouldSchedule) pendingMoveScheduled = true;
+                }
+                if (shouldSchedule) {
+                    sendExecutor.execute(() -> {
+                        byte[] toSend;
+                        synchronized (pendingMoveLock) {
+                            toSend = pendingMoveFrame;
+                            pendingMoveFrame = null;
+                            pendingMoveScheduled = false;
+                        }
+                        if (toSend != null) writeWsFrameNow(0x1, toSend);
+                    });
+                }
+            } else {
+                // Finger down / lift / cancel: clear any stale pending move and preserve strict order!
+                synchronized (pendingMoveLock) {
+                    pendingMoveFrame = null;
+                }
+                sendWsFrame(0x1, bytes);
+            }
+        } catch (org.json.JSONException ignored) {}
     }
 
     private void sendJson(JSONObject obj) {
@@ -2205,16 +2478,6 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             sendPenEvent("hover", nx, ny, ev);
         }
         return true;
-    }
-
-    private void sendTouchFrame(String phase, JSONArray contacts) {
-        try {
-            JSONObject msg = new JSONObject();
-            msg.put("type", "touch");
-            msg.put("phase", phase);
-            msg.put("contacts", contacts);
-            sendJson(msg);
-        } catch (org.json.JSONException ignored) {}
     }
 
     private void cancelDirectTouch() {

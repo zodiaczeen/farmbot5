@@ -408,6 +408,7 @@
             <canvas id="desktopCanvas" width="1920" height="1080" hidden></canvas>
             <img id="desktopImage" alt="Fallback" hidden>
             <div id="desktopPlaceholder" class="empty-stage">Select any Monitor or LDPlayer above to start live 60 FPS WebRTC video.</div>
+            <div id="diagOverlay" hidden style="position:absolute;top:8px;right:8px;z-index:22;background:rgba(10,10,18,0.84);color:#e2e8f0;border:1px solid rgba(167,139,250,0.4);border-radius:8px;padding:6px 9px;font:11px/1.4 monospace;pointer-events:none;max-width:300px;white-space:pre-line;"></div>
             <div id="touchRipple" class="touch-ripple" hidden></div>
             <button id="fsMenuToggle" class="fs-menu-pill" type="button" hidden>&#9776;</button>
             <div id="fsBar" class="fs-overlay" hidden>
@@ -447,6 +448,9 @@
             <button data-scroll="4" class="secondary" type="button">Scroll up</button>
             <button data-scroll="-4" class="secondary" type="button">Scroll down</button>
             <span id="liveFpsBadge" class="tag">Idle</span>
+            <span id="ctlStatusBadge" class="tag" hidden>Control</span>
+            <button id="diagToggleBtn" class="secondary small-btn" type="button">Stats</button>
+            <button id="copySessionReportBtn" class="secondary small-btn" type="button">Copy Report</button>
           </div>
           <div class="actions">
             <input id="typeText" placeholder="ASCII text to type on active screen">

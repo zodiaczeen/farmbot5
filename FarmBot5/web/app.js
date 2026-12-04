@@ -510,7 +510,7 @@ function wsUrlFor(target, quality, fps, codec = SUPPORTS_WEBCODECS ? 'h264' : 'j
   return `${proto}//${window.location.host}/ws/stream?target=${encodeURIComponent(target)}&quality=${encodeURIComponent(quality)}&fps=${encodeURIComponent(fps)}&codec=${encodeURIComponent(codec)}${extra}`;
 }
 
-function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
+function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback, onDiag) {
   let pc = null;
   let closed = false;
   let firstFrameSeen = false;
@@ -522,6 +522,9 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
   let rvfcId = null;
   let frames = 0;
   let stamp = performance.now();
+  let lastFrameAt = 0;
+  let prevJbDelay = 0;
+  let prevJbCount = 0;
 
   function fail(reason) {
     if (closed || fallbackFired) return;
@@ -567,10 +570,13 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
 
   function startFpsLoop() {
     if (typeof videoEl.requestVideoFrameCallback === 'function') {
-      const tick = () => {
+      const tick = (now) => {
         if (closed) return;
         frames += 1;
-        const now = performance.now();
+        if (lastFrameAt > 0 && onDiag) {
+          onDiag({ type: 'frame', dtMs: now - lastFrameAt, w: videoEl.videoWidth || 0, h: videoEl.videoHeight || 0 });
+        }
+        lastFrameAt = now;
         if (now - stamp >= 1000) {
           const fps = Math.round((frames * 1000) / (now - stamp));
           if (onFps) onFps(fps, videoEl.videoWidth || 1920, videoEl.videoHeight || 1080);
@@ -580,19 +586,36 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback) {
         rvfcId = videoEl.requestVideoFrameCallback(tick);
       };
       rvfcId = videoEl.requestVideoFrameCallback(tick);
-    } else {
-      statsTimer = setInterval(async () => {
-        if (closed || !pc) return;
-        try {
-          const stats = await pc.getStats();
-          stats.forEach((r) => {
-            if (r.type === 'inbound-rtp' && r.kind === 'video' && typeof r.framesPerSecond === 'number') {
+    }
+    statsTimer = setInterval(async () => {
+      if (closed || !pc) return;
+      try {
+        const stats = await pc.getStats();
+        stats.forEach((r) => {
+          if (r.type === 'inbound-rtp' && r.kind === 'video') {
+            if (typeof videoEl.requestVideoFrameCallback !== 'function' && typeof r.framesPerSecond === 'number') {
               if (onFps) onFps(Math.round(r.framesPerSecond), videoEl.videoWidth || 1920, videoEl.videoHeight || 1080);
             }
-          });
-        } catch (_) {}
-      }, 1000);
-    }
+            if (onDiag) {
+              const dDelay = (r.jitterBufferDelay || 0) - prevJbDelay;
+              const dCount = (r.jitterBufferEmittedCount || 0) - prevJbCount;
+              prevJbDelay = r.jitterBufferDelay || 0;
+              prevJbCount = r.jitterBufferEmittedCount || 0;
+              const jbMs = dCount > 0 ? (dDelay / dCount) * 1000 : 0;
+              onDiag({
+                type: 'rtc_stats',
+                packetsLost: r.packetsLost || 0,
+                jitterBufferMs: jbMs,
+                framesDropped: r.framesDropped || 0,
+                fps: r.framesPerSecond || 0,
+                w: r.frameWidth || videoEl.videoWidth || 0,
+                h: r.frameHeight || videoEl.videoHeight || 0,
+              });
+            }
+          }
+        });
+      } catch (_) {}
+    }, 1000);
   }
 
   (async () => {
@@ -2542,9 +2565,160 @@ let mainPlayer = null;
 let mainRtc = null;
 let mainForceWs = false;
 let mainForceJpeg = false;
+let ctlReconnectTimer = null;
+let ctlReconnectAttempt = 0;
+let diagPingTimer = null;
+let diagVisible = false;
+let liveDiag = null;
+
+function mapUiQualityToRtc(quality) {
+  const q = String(quality || '1080').toLowerCase();
+  if (q === '1080u' || q === 'ultra') return 'ultra';
+  if (q === '1080' || q === 'hd' || q === 'auto') return 'hd';
+  if (q === '720' || q === 'md') return 'md';
+  if (q === '360' || q === 'sd') return 'sd';
+  return 'hd';
+}
+
+function createBrowserSessionDiag(target, quality, fps, transport) {
+  const expectedMap = {
+    '1080u': [1920, 1080], '1080': [1920, 1080], 'auto': [1920, 1080], '720': [1280, 720], '360': [640, 360],
+  };
+  const [iw, ih] = expectedMap[quality] || [1920, 1080];
+  return {
+    source: 'browser',
+    device_name: navigator.userAgent.includes('Android') ? 'Android Browser' : 'Web Browser',
+    started_at: Date.now() / 1000,
+    started_ms: performance.now(),
+    intended: {
+      target, quality, rtc_tier: mapUiQualityToRtc(quality),
+      width: iw, height: ih, fps, touch_mode: $('clickMode')?.value || 'touch',
+    },
+    actual: {
+      transport, width: 0, height: 0, fps: 0,
+      frames: 0, interval_sum_ms: 0, interval_max_ms: 0, jitter_sum_ms: 0,
+      freezes: 0, input_rtt_sum_ms: 0, input_rtt_count: 0, input_rtt_max_ms: 0,
+      webrtc_packets_lost: 0, webrtc_jitter_buf_ms: 0, webrtc_frames_dropped: 0,
+      control_reconnects: 0,
+    },
+    anomalies: [],
+  };
+}
+
+function recordDiagAnomaly(msgText) {
+  if (!liveDiag || liveDiag.anomalies.length >= 20) return;
+  const sec = ((performance.now() - liveDiag.started_ms) / 1000).toFixed(1);
+  liveDiag.anomalies.push(`[+${sec}s] ${msgText}`);
+}
+
+function recordDiagFrame(dtMs, w, h) {
+  if (!liveDiag) return;
+  const a = liveDiag.actual;
+  if (w > 0) a.width = w;
+  if (h > 0) a.height = h;
+  if (dtMs > 0 && dtMs < 10000) {
+    a.frames += 1;
+    a.interval_sum_ms += dtMs;
+    if (dtMs > a.interval_max_ms) a.interval_max_ms = dtMs;
+    const expectedMs = 1000 / Math.max(15, liveDiag.intended.fps || 60);
+    a.jitter_sum_ms += Math.abs(dtMs - expectedMs);
+    if (dtMs >= 50) {
+      a.freezes += 1;
+      if (dtMs >= 120) recordDiagAnomaly(`Video freeze ${dtMs.toFixed(0)}ms`);
+    }
+  }
+}
+
+function renderDiagOverlay() {
+  const el = $('diagOverlay');
+  if (!el) return;
+  if (!diagVisible || !liveDiag) { el.hidden = true; return; }
+  const a = liveDiag.actual;
+  const i = liveDiag.intended;
+  const avgInt = a.frames > 0 ? (a.interval_sum_ms / a.frames) : 0;
+  const jit = a.frames > 0 ? (a.jitter_sum_ms / a.frames) : 0;
+  const rtt = a.input_rtt_count > 0 ? (a.input_rtt_sum_ms / a.input_rtt_count) : 0;
+  const lines = [
+    `${a.transport.toUpperCase()} · ${a.width || i.width}x${a.height || i.height} (want ${i.width}x${i.height})`,
+    `FPS: ${a.fps} / ${i.fps} · Int: ${avgInt.toFixed(1)}ms (max ${a.interval_max_ms.toFixed(0)}ms)`,
+    `Jitter: ${jit.toFixed(1)}ms · Freezes: ${a.freezes} · Input Ack: ${rtt.toFixed(1)}ms`,
+  ];
+  if (a.transport === 'webrtc') {
+    lines.push(`RTC Loss: ${a.webrtc_packets_lost} · JB: ${a.webrtc_jitter_buf_ms.toFixed(1)}ms · Reconn: ${a.control_reconnects}`);
+  }
+  el.textContent = lines.join('\n');
+  el.hidden = false;
+}
+
+function buildBrowserSessionReportPayload() {
+  if (!liveDiag) return null;
+  const a = liveDiag.actual;
+  const dur = Math.max(0.1, (performance.now() - liveDiag.started_ms) / 1000);
+  return {
+    source: liveDiag.source,
+    device_name: liveDiag.device_name,
+    duration_sec: Number(dur.toFixed(1)),
+    intended: liveDiag.intended,
+    actual: {
+      transport: a.transport,
+      width: a.width, height: a.height,
+      fps_avg: Number((a.frames / dur).toFixed(1)),
+      fps_last: a.fps,
+      frame_interval_avg_ms: a.frames > 0 ? Number((a.interval_sum_ms / a.frames).toFixed(2)) : 0,
+      frame_interval_max_ms: Number(a.interval_max_ms.toFixed(1)),
+      jitter_avg_ms: a.frames > 0 ? Number((a.jitter_sum_ms / a.frames).toFixed(2)) : 0,
+      freezes: a.freezes,
+      input_ack_avg_ms: a.input_rtt_count > 0 ? Number((a.input_rtt_sum_ms / a.input_rtt_count).toFixed(1)) : 0,
+      input_ack_max_ms: Number(a.input_rtt_max_ms.toFixed(1)),
+      webrtc_packets_lost: a.webrtc_packets_lost,
+      webrtc_jitter_buf_ms: Number(a.webrtc_jitter_buf_ms.toFixed(1)),
+      webrtc_frames_dropped: a.webrtc_frames_dropped,
+      control_reconnects: a.control_reconnects,
+    },
+    anomalies: liveDiag.anomalies.slice(),
+  };
+}
+
+async function flushBrowserSessionReport(copyToClipboard = false) {
+  const payload = buildBrowserSessionReportPayload();
+  if (!payload) return;
+  if (!copyToClipboard && payload.duration_sec < 2.0) return;
+  try {
+    const res = await api('/api/session-report', { method: 'POST', body: JSON.stringify(payload) });
+    if (copyToClipboard && res?.text) {
+      try { await navigator.clipboard.writeText(res.text); } catch (_) {}
+      msg(`Session report saved to PC (${res.file || 'session_reports'}) & copied!`);
+    }
+  } catch (e) {
+    if (copyToClipboard) {
+      const txt = JSON.stringify(payload, null, 2);
+      try { await navigator.clipboard.writeText(txt); } catch (_) {}
+      msg('Copied local session report JSON');
+    }
+  }
+}
+
+function setCtlStatusBadge(text, ok) {
+  const el = $('ctlStatusBadge');
+  if (!el) return;
+  if (!text) { el.hidden = true; return; }
+  el.textContent = text;
+  el.className = 'tag ' + (ok ? 'ok' : 'err');
+  el.hidden = false;
+}
 
 function stopDesktopStream() {
+  clearTimeout(ctlReconnectTimer);
+  ctlReconnectTimer = null;
+  clearInterval(diagPingTimer);
+  diagPingTimer = null;
   cancelScreenTouch();
+  if (liveDiag) {
+    flushBrowserSessionReport(false);
+    liveDiag = null;
+    renderDiagOverlay();
+  }
+  setCtlStatusBadge('', true);
   if (mainCanvasStream) { mainCanvasStream.close(); mainCanvasStream = null; }
   clearTimeout(mainWsReconnectTimer);
   if (mainRtc) {
@@ -2552,8 +2726,9 @@ function stopDesktopStream() {
     mainRtc = null;
   }
   if (mainWs) {
-    try { mainWs.close(); } catch (_) {}
+    const oldWs = mainWs;
     mainWs = null;
+    try { oldWs.onclose = null; oldWs.close(); } catch (_) {}
   }
   if (mainPlayer) {
     mainPlayer.close();
@@ -2570,15 +2745,24 @@ function startDesktopWsStream() {
   if (video) video.hidden = true;
   canvas.hidden = false;
   $('desktopPlaceholder').hidden = true;
+  const q = $('desktopQuality').value || 'auto';
+  const fps = Number($('desktopMode').value || '60');
+  liveDiag = createBrowserSessionDiag(activeScreenId, q, fps, 'websocket');
+  let lastPaintAt = 0;
   mainCanvasStream = createCanvasStream({
-    target: activeScreenId, quality: $('desktopQuality').value || 'auto',
-    fps: Number($('desktopMode').value || '30'), canvas,
+    target: activeScreenId, quality: q, fps, canvas,
     onSocket: (ws) => { mainWs = ws; },
-    onPaint: () => {},
+    onPaint: () => {
+      const now = performance.now();
+      if (lastPaintAt > 0) recordDiagFrame(now - lastPaintAt, canvas.width, canvas.height);
+      lastPaintAt = now;
+      renderDiagOverlay();
+    },
     onState: (label, error) => {
       $('liveFpsBadge').textContent = label;
       $('liveFpsBadge').className = 'tag' + (error ? ' err' : ' ok');
       $('desktopHint').textContent = label;
+      if (error) recordDiagAnomaly(label);
     },
   });
 }
@@ -2586,7 +2770,7 @@ function startDesktopWsStream() {
 function startDesktopView() {
   stopDesktopStream();
   if (!desktopViewing || page !== 'desktop') return;
-  const quality = $('desktopQuality').value || '1080';
+  const quality = $('desktopQuality').value || '1080u';
   const fps = Number($('desktopMode').value || '60');
   const video = $('desktopVideo');
   const canvas = $('desktopCanvas');
@@ -2598,37 +2782,98 @@ function startDesktopView() {
     $('liveFpsBadge').textContent = 'Connecting (WebRTC 60 FPS)...';
     $('liveFpsBadge').className = 'tag';
 
-    // Dedicated zero-video control WebSocket for <1ms kernel touch / Win32 mouse
-    const ctlWs = new WebSocket(wsUrlFor(activeScreenId, quality, fps, 'h264', 'control'));
-    mainWs = ctlWs;
-    ctlWs.onopen = () => {
-      $('desktopHint').textContent = `Connected (WebRTC Hardware Video + <1ms Touch) to ${activeScreenId}`;
-    };
-    ctlWs.onmessage = (ev) => {
-      if (typeof ev.data === 'string') {
-        try {
-          const j = JSON.parse(ev.data);
-          if (j.error) msg(j.error);
-        } catch (_) {}
-      }
+    liveDiag = createBrowserSessionDiag(activeScreenId, quality, fps, 'webrtc');
+    ctlReconnectAttempt = 0;
+    const sessionTarget = activeScreenId;
+
+    // Dedicated zero-video control WebSocket with independent reconnect (never kills live video!)
+    const connectControlWs = () => {
+      if (!desktopViewing || page !== 'desktop' || !mainRtc || activeScreenId !== sessionTarget) return;
+      const ctlWs = new WebSocket(wsUrlFor(sessionTarget, quality, fps, 'h264', 'control'));
+      mainWs = ctlWs;
+      ctlWs.onopen = () => {
+        if (mainWs !== ctlWs) return;
+        ctlReconnectAttempt = 0;
+        setCtlStatusBadge('Control: OK', true);
+        $('desktopHint').textContent = `Connected (WebRTC Hardware Video + <1ms Touch) to ${sessionTarget}`;
+      };
+      ctlWs.onmessage = (ev) => {
+        if (typeof ev.data === 'string') {
+          try {
+            const j = JSON.parse(ev.data);
+            if (j.type === 'room_pong' && j.t && liveDiag) {
+              const rtt = Math.max(0, performance.now() - Number(j.t));
+              liveDiag.actual.input_rtt_sum_ms += rtt;
+              liveDiag.actual.input_rtt_count += 1;
+              if (rtt > liveDiag.actual.input_rtt_max_ms) liveDiag.actual.input_rtt_max_ms = rtt;
+              renderDiagOverlay();
+            } else if (j.error) {
+              recordDiagAnomaly('Control error: ' + j.error);
+              msg(j.error);
+            }
+          } catch (_) {}
+        }
+      };
+      ctlWs.onerror = () => {};
+      ctlWs.onclose = () => {
+        if (mainWs === ctlWs) {
+          cancelScreenTouch(); // Require a fresh touch after control reconnect!
+          mainWs = null;
+          if (desktopViewing && page === 'desktop' && mainRtc && activeScreenId === sessionTarget) {
+            ctlReconnectAttempt += 1;
+            if (liveDiag) liveDiag.actual.control_reconnects += 1;
+            recordDiagAnomaly(`Control socket closed; reconnecting (#${ctlReconnectAttempt})`);
+            setCtlStatusBadge('Control: Reconnecting...', false);
+            const delay = Math.min(4000, 700 * ctlReconnectAttempt);
+            clearTimeout(ctlReconnectTimer);
+            ctlReconnectTimer = setTimeout(connectControlWs, delay);
+          }
+        }
+      };
     };
 
-    const rtcQ = quality === '1080' ? 'hd' : (quality === '720' ? 'md' : 'sd');
+    const rtcQ = mapUiQualityToRtc(quality);
     mainRtc = createWebRTCPlayer(
       activeScreenId,
       rtcQ,
       video,
       (realFps, w, h) => {
+        if (liveDiag) {
+          liveDiag.actual.fps = realFps;
+          liveDiag.actual.width = w;
+          liveDiag.actual.height = h;
+          renderDiagOverlay();
+        }
         $('liveFpsBadge').textContent = `LIVE WebRTC · ${realFps} FPS · ${w}×${h}`;
         $('liveFpsBadge').className = 'tag ok';
       },
       (reason) => {
         if (!desktopViewing || page !== 'desktop') return;
+        recordDiagAnomaly('WebRTC fallback: ' + reason);
         $('desktopHint').textContent = `WebRTC fallback (${reason}) — switching to H.264 WebSocket...`;
         stopDesktopStream();
         startDesktopWsStream();
       },
+      (d) => {
+        if (!liveDiag) return;
+        if (d.type === 'frame') {
+          recordDiagFrame(d.dtMs, d.w, d.h);
+        } else if (d.type === 'rtc_stats') {
+          liveDiag.actual.webrtc_packets_lost = d.packetsLost;
+          liveDiag.actual.webrtc_jitter_buf_ms = d.jitterBufferMs;
+          liveDiag.actual.webrtc_frames_dropped = d.framesDropped;
+          if (d.w > 0) liveDiag.actual.width = d.w;
+          if (d.h > 0) liveDiag.actual.height = d.h;
+        }
+        renderDiagOverlay();
+      },
     );
+    connectControlWs();
+    diagPingTimer = setInterval(() => {
+      if (mainWs && mainWs.readyState === WebSocket.OPEN) {
+        try { mainWs.send(JSON.stringify({ type: 'room_ping', t: performance.now() })); } catch (_) {}
+      }
+    }, 2000);
     return;
   }
 
@@ -2862,9 +3107,12 @@ $('fsZoomOut').addEventListener('click', () => { videoZoom -= 0.5; applyVideoTra
 $('fsZoomReset').addEventListener('click', () => { videoZoom = 1.0; applyVideoTransform(); });
 
 // Unified OSLink Touch + Mouse Gestures on #desktopVideo & #desktopCanvas (Tap, Drag/Swipe, 2-Finger Pinch-Zoom/Pan, Long-Press Right Click)
-function canvasNormRect(el, clientX, clientY) {
+function canvasNormRect(el, clientX, clientY, requireInside = false) {
   const r = el.getBoundingClientRect();
   if ($('desktopStage')?.classList.contains('fs-fill') && (!!document.fullscreenElement || desktopPseudoFs)) {
+    if (requireInside && (clientX < r.left || clientX > r.right || clientY < r.top || clientY > r.bottom)) {
+      return null;
+    }
     return [
       Math.max(0, Math.min(1, (clientX - r.left) / Math.max(1, r.width))),
       Math.max(0, Math.min(1, (clientY - r.top) / Math.max(1, r.height))),
@@ -2884,6 +3132,9 @@ function canvasNormRect(el, clientX, clientY) {
   } else {
     drawH = r.width / aspectMedia;
     offY = r.top + (r.height - drawH) / 2;
+  }
+  if (requireInside && (clientX < offX || clientX > offX + drawW || clientY < offY || clientY > offY + drawH)) {
+    return null;
   }
   return [
     Math.max(0, Math.min(1, (clientX - offX) / Math.max(1, drawW))),
@@ -2917,11 +3168,20 @@ function cancelScreenTouch() {
 
 window.addEventListener('blur', cancelScreenTouch);
 $('clickMode').addEventListener('change', cancelScreenTouch);
+$('diagToggleBtn')?.addEventListener('click', () => {
+  diagVisible = !diagVisible;
+  renderDiagOverlay();
+});
+$('copySessionReportBtn')?.addEventListener('click', () => {
+  flushBrowserSessionReport(true);
+});
 
 function bindSurfaceGestures(surfaceEl) {
   if (!surfaceEl) return;
   surfaceEl.addEventListener('pointerdown', (e) => {
     if (!desktopViewing) return;
+    const hitPt = canvasNormRect(surfaceEl, e.clientX, e.clientY, true);
+    if (!hitPt) return; // Ignore touches that start in black letterbox/pillarbox borders!
     e.preventDefault();
     try { surfaceEl.setPointerCapture(e.pointerId); } catch (_) {}
     if (e.pointerType === 'touch' && $('clickMode').value === 'touch' && desktopManual && activeScreenId.startsWith('monitor:')) {
@@ -2929,7 +3189,7 @@ function bindSurfaceGestures(surfaceEl) {
       if (mainWs?.readyState !== WebSocket.OPEN || screenFingers.size >= 10) return;
       const first = !screenFingers.size;
       touchSocket = mainWs;
-      const [x, y] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+      const [x, y] = hitPt;
       screenFingers.set(e.pointerId, {id: e.pointerId, x, y});
       sendScreenTouch(first ? 'start' : 'change');
       if (first) touchHeartbeat = setInterval(() => sendScreenTouch('move'), 3000);
@@ -2953,7 +3213,7 @@ function bindSurfaceGestures(surfaceEl) {
     }
 
     if (!desktopManual) return;
-    const [x, y] = canvasNormRect(surfaceEl, e.clientX, e.clientY);
+    const [x, y] = hitPt;
     showTouchRipple(e.clientX, e.clientY);
     const cm = $('clickMode').value === 'touch' ? 'left' : $('clickMode').value;
     touchStartInfo = { x, y, cx: e.clientX, cy: e.clientY, t: performance.now(), rightTriggered: false, moved: false, mode: cm };

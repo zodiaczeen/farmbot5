@@ -72,15 +72,31 @@ def _detect_local_ips():
     return ips
 
 
+WEBRTC_PROFILES = {
+    'ultra': {'tier': 'ultra', 'width': 1920, 'height': 1080, 'fps': 60, 'bitrate_kbps': 10000},
+    'hd': {'tier': 'hd', 'width': 1920, 'height': 1080, 'fps': 60, 'bitrate_kbps': 4800},
+    'md': {'tier': 'md', 'width': 1280, 'height': 720, 'fps': 60, 'bitrate_kbps': 2800},
+    'sd': {'tier': 'sd', 'width': 640, 'height': 360, 'fps': 30, 'bitrate_kbps': 750},
+}
+
+
+def preset_profile(quality='hd'):
+    """Resolve UI or WebRTC quality string ('1080u'|'1080'|'720'|'360'|'ultra'|'hd'|'md'|'sd') to exact video profile."""
+    ql = str(quality or 'hd').strip().lower()
+    if ql in ('1080u', 'ultra'):
+        return dict(WEBRTC_PROFILES['ultra'])
+    if ql in ('1080', 'hd', 'high', 'auto'):
+        return dict(WEBRTC_PROFILES['hd'])
+    if ql in ('720', 'md', 'medium'):
+        return dict(WEBRTC_PROFILES['md'])
+    if ql in ('360', 'sd', 'quad', 'low'):
+        return dict(WEBRTC_PROFILES['sd'])
+    return dict(WEBRTC_PROFILES['hd'])
+
+
 def stream_key_for(target, quality='hd'):
-    """Convert ('emu:emulator-5554', 'hd'|'md'|'sd') -> 'emu_emulator-5554_<tier>'."""
-    ql = str(quality).lower()
-    if ql in ('sd', 'quad', 'low', '360'):
-        q = 'sd'
-    elif ql in ('md', '720'):
-        q = 'md'
-    else:
-        q = 'hd'
+    """Convert ('emu:emulator-5554', '1080u'|'ultra'|'hd'|'md'|'sd') -> 'emu_emulator-5554_<tier>'."""
+    q = preset_profile(quality)['tier']
     clean = re.sub(r'[^a-zA-Z0-9_-]+', '_', str(target)).strip('_')
     return f'{clean}_{q}'
 
@@ -154,18 +170,13 @@ class WebRTCMediaManager:
             lines.append(f'    - "{cand}"')
         lines.append('streams:')
         for tgt in targets:
-            # HD: 1080p 60 FPS for full-screen interactive control
-            hd_key = stream_key_for(tgt, 'hd')
-            hd_cmd = f'exec:{prefix} --target {tgt} --width 1920 --height 1080 --fps 60 --bitrate 4800 --encoder {enc} --rtsp {{output}}'
-            # MD: 1280x720 30 FPS (1800 kbps) for crisp 720p HD Quad View
-            md_key = stream_key_for(tgt, 'md')
-            md_cmd = f'exec:{prefix} --target {tgt} --width 1280 --height 720 --fps 30 --bitrate 1800 --encoder {enc} --rtsp {{output}}'
-            # SD: 640x360 30 FPS (750 kbps) for instant-start, silky-smooth 4-screen mobile Quad View
-            sd_key = stream_key_for(tgt, 'sd')
-            sd_cmd = f'exec:{prefix} --target {tgt} --width 640 --height 360 --fps 30 --bitrate 750 --encoder {enc} --rtsp {{output}}'
-            lines.append(f'  {hd_key}: {json.dumps(hd_cmd)}')
-            lines.append(f'  {md_key}: {json.dumps(md_cmd)}')
-            lines.append(f'  {sd_key}: {json.dumps(sd_cmd)}')
+            for tier_name, prof in WEBRTC_PROFILES.items():
+                key = stream_key_for(tgt, tier_name)
+                cmd = (
+                    f"exec:{prefix} --target {tgt} --width {prof['width']} --height {prof['height']}"
+                    f" --fps {prof['fps']} --bitrate {prof['bitrate_kbps']} --encoder {enc} --rtsp {{output}}"
+                )
+                lines.append(f'  {key}: {json.dumps(cmd)}')
         return '\n'.join(lines) + '\n'
 
     def _api_ready(self, timeout=0.6):

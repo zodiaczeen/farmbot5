@@ -476,6 +476,149 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertEqual(len(made), 2)
         self.assertEqual(set(threading.enumerate()), before)
 
+    def test_ui_quality_presets_map_ultra_hd_md_sd_accurately(self):
+        import webrtc_media as wm
+        self.assertEqual(wm.preset_profile('1080u'), {'tier': 'ultra', 'width': 1920, 'height': 1080, 'fps': 60, 'bitrate_kbps': 10000})
+        self.assertEqual(wm.preset_profile('1080'), {'tier': 'hd', 'width': 1920, 'height': 1080, 'fps': 60, 'bitrate_kbps': 4800})
+        self.assertEqual(wm.preset_profile('720'), {'tier': 'md', 'width': 1280, 'height': 720, 'fps': 60, 'bitrate_kbps': 2800})
+        self.assertEqual(wm.preset_profile('360'), {'tier': 'sd', 'width': 640, 'height': 360, 'fps': 30, 'bitrate_kbps': 750})
+        self.assertTrue(wm.stream_key_for('monitor:0', '1080u').endswith('_ultra'))
+        app_js = (Path(__file__).resolve().parent / 'web' / 'app.js').read_text(encoding='utf-8')
+        self.assertIn("if (q === '1080u' || q === 'ultra') return 'ultra';", app_js)
+
+    def test_shared_subscriber_keeps_seeded_keyframe_and_requests_recovery_on_overflow(self):
+        from stream_runtime import _SharedVideoSubscriber
+        kf_requests = []
+        sub = _SharedVideoSubscriber(('monitor:0', '1080u', 60, 'hevc', True), Mock(),
+                                     on_need_keyframe=lambda: kf_requests.append(1), max_live=6)
+        key_pkt = b'\x01\x00\x00\x00\x01KEY'
+        deltas = [bytes([0, 0, 0, 0, i + 2]) + b'DELTA' for i in range(6)]
+        # Seeding 1 keyframe + 6 dependent frames MUST preserve the keyframe as the first packet read!
+        self.assertTrue(sub.seed_gop(key_pkt, deltas))
+        first = sub.get_packet(timeout=0.1)
+        self.assertEqual(first, key_pkt)
+        # Drain remaining 6 seeded deltas cleanly
+        for exp in deltas:
+            self.assertEqual(sub.get_packet(timeout=0.1), exp)
+        # Now simulate a slow viewer overflowing max_live (6) with live deltas -> requests fresh keyframe
+        for i in range(7):
+            sub.push_packet(bytes([0, 0, 0, 0, 20 + i]) + b'D', is_key=False)
+        self.assertEqual(len(kf_requests), 1)
+        self.assertTrue(sub._needs_key)
+        # Orphaned deltas are ignored until the fresh keyframe arrives
+        sub.push_packet(b'\x00\x00\x00\x00\x99ORPHAN', is_key=False)
+        self.assertIsNone(sub.get_packet(timeout=0.01))
+        fresh_key = b'\x01\x00\x00\x00\xaaFRESH'
+        sub.push_packet(fresh_key, is_key=True)
+        self.assertEqual(sub.get_packet(timeout=0.1), fresh_key)
+
+    def test_mouse_release_never_resets_coop_gamepads(self):
+        ctrl = host.Controller.__new__(host.Controller)
+        ctrl.input_lock = threading.RLock()
+        ctrl.input_owners = {}
+        ctrl.desktop_touch = None
+        ctrl.remote = True
+        ctrl._touch_drivers = {}
+        fake_fc = Mock()
+        fake_gp = Mock()
+        viewer = object()
+        with patch.object(host, '_fc', return_value=fake_fc), patch.object(host, '_gp', return_value=fake_gp):
+            ctrl.session_stream_input(viewer, 'monitor:0', {'type': 'pdown', 'x': 0.5, 'y': 0.5, 'button': 'left'})
+            ctrl.session_stream_input(viewer, 'monitor:0', {'type': 'pup', 'x': 0.5, 'y': 0.5, 'button': 'left'})
+        fake_fc.release_mouse.assert_called_once_with('left')
+        fake_gp.reset.assert_not_called()
+
+    def test_encoder_parser_flushes_final_frame_on_eof(self):
+        import os, types
+        import h264_streamer as hs
+        sc = b'\x00\x00\x00\x01'
+        r_fd, w_fd = os.pipe()
+        f1 = hs.AUD_H264 + b'\x10' + sc + b'\x65' + b'A' * 20
+        f2 = hs.AUD_H264 + b'\x30' + sc + b'\x41' + b'B' * 20
+        f3 = hs.AUD_H264 + b'\x30' + sc + b'\x41' + b'C' * 20
+        os.write(w_fd, f1 + f2 + f3)
+        os.close(w_fd)
+        dummy = object.__new__(hs.H264Encoder)
+        dummy.closed = False
+        dummy.aud_marker = hs.AUD_H264
+        dummy.active_codec = 'h264'
+        dummy.start_ts = time.monotonic()
+        dummy.proc = types.SimpleNamespace(stdout=types.SimpleNamespace(fileno=lambda: r_fd))
+        try:
+            packets = list(dummy.iter_packets())
+        finally:
+            os.close(r_fd)
+        self.assertEqual(len(packets), 3)
+        self.assertEqual([p[0] for p in packets], [1, 0, 0])
+
+    def test_session_report_intended_vs_actual_and_endpoints(self):
+        import tempfile
+        import session_report as sr
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.SessionReportStore(td, max_files=5)
+            store.record_host_metrics('monitor:0', {'enc_fps': 59.8, 'max_send_ms': 4.2, 'backend': 'hevc_nvenc', 'codec': 'hevc', 'input_coalesced': 12})
+            res = store.save({
+                'source': 'android',
+                'device_name': 'Pixel 7a',
+                'duration_sec': 45.2,
+                'intended': {'target': 'monitor:0', 'quality': '1080u', 'width': 1920, 'height': 1080, 'fps': 60, 'codec': 'hevc', 'touch_mode': 'windows-touch'},
+                'actual': {'transport': 'websocket', 'link': 'lan', 'width': 1280, 'height': 720, 'fps_avg': 44.0, 'fps_last': 45, 'jitter_avg_ms': 8.2, 'freezes': 2, 'frame_interval_max_ms': 95.0, 'input_ack_avg_ms': 11.0},
+            }, build=host.APK_VERSION_NAME)
+            self.assertTrue(res['ok'])
+            self.assertIn('RESOLUTION MISMATCH', res['text'])
+            self.assertIn('LOW FPS', res['text'])
+            self.assertIn('FREEZES DETECTED', res['text'])
+            self.assertIn('hevc_nvenc', res['text'])
+            latest = store.latest()
+            self.assertTrue(latest['ok'])
+            self.assertEqual(latest['file'], res['file'])
+
+    def test_release_smoke_clean_dir_touchscreen_and_apk_hash(self):
+        import hashlib, json, os, shutil, tempfile, urllib.request
+        src = Path(__file__).resolve().parent
+        apk_path = src / 'FarmBot5.apk'
+        meta_path = src / 'FarmBot5.apk.json'
+        self.assertTrue(apk_path.is_file(), 'Signed FarmBot5.apk must exist')
+        self.assertTrue(meta_path.is_file(), 'FarmBot5.apk.json must exist')
+        meta = json.loads(meta_path.read_text(encoding='utf-8'))
+        self.assertEqual(meta['version_code'], host.APK_VERSION_CODE)
+        self.assertEqual(meta['version_name'], host.APK_VERSION_NAME)
+        expected_sha = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+        self.assertEqual(meta['sha256'], expected_sha)
+
+        with tempfile.TemporaryDirectory() as td:
+            clean_dir = Path(td) / 'FarmBot5'
+            clean_dir.mkdir()
+            for fname in ('FarmBot5.apk', 'FarmBot5.apk.json'):
+                shutil.copy2(src / fname, clean_dir / fname)
+            ctrl = host.Controller(str(src.parent / 'astra'), ('emulator-5554',))
+            ctrl.cloudflare_enabled = False
+            srv = host.serve(ctrl, port=0)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                with patch.object(host, 'HERE', clean_dir):
+                    # 1. Verify /api/session advertises desktop_touchscreen on Windows
+                    req = urllib.request.Request(f'http://127.0.0.1:{port}/api/session',
+                                                 headers={'Authorization': f'Bearer {ctrl.token}'})
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        sess = json.loads(r.read().decode('utf-8'))
+                    self.assertEqual(sess['desktop_touchscreen'], os.name == 'nt')
+                    # 2. Verify unpaired /api/apk/version matches built release metadata
+                    with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/apk/version', timeout=5) as r:
+                        vinfo = json.loads(r.read().decode('utf-8'))
+                    self.assertEqual(vinfo['version_code'], host.APK_VERSION_CODE)
+                    self.assertEqual(vinfo['version_name'], host.APK_VERSION_NAME)
+                    self.assertEqual(vinfo['sha256'], expected_sha)
+                    # 3. Verify downloaded APK bytes match exact SHA-256 hash
+                    with urllib.request.urlopen(f'http://127.0.0.1:{port}/api/apk/download', timeout=10) as r:
+                        dl_bytes = r.read()
+                    self.assertEqual(hashlib.sha256(dl_bytes).hexdigest(), expected_sha)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == '__main__':
     unittest.main()
