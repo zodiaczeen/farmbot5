@@ -640,7 +640,20 @@ class GamingRoomManager:
             self.controllers_ready = bool(prep.get('xinput_ready'))
             self.state = 'playing'
 
-        # 2. Launch the game executable/shortcut (resolving .lnk/.url cleanly!) and move its window onto Monitor 2!
+        # 2. If targeting a secondary monitor (e.g. Monitor 2), temporarily promote it to Windows Primary
+        #    BEFORE launching so DX11/DX12 games (Elden Ring, Wukong, etc.) natively bind to Monitor 2!
+        if os.name == 'nt' and target_mon_idx > 0:
+            try:
+                import fast_capture as _fc
+                mons_pre = self._list_monitors() or []
+                if 0 <= target_mon_idx < len(mons_pre) and not mons_pre[target_mon_idx].get('primary'):
+                    sw = _fc.set_primary_monitor(target_mon_idx)
+                    if sw.get('changed'):
+                        time.sleep(0.45)
+            except Exception:
+                pass
+
+        # 3. Launch the game executable/shortcut (resolving .lnk/.url cleanly!) and keep it on target monitor!
         launched = False
         if gp:
             p = Path(gp)
@@ -669,57 +682,66 @@ class GamingRoomManager:
                 with self.lock:
                     self.game_pid = proc_pid
                 # Persistent 45s background relocator: handles launcher->child PID handoffs,
-                # splash screens closing into main DirectX windows, and engines that snap back to Monitor 1!
-                mons = self._list_monitors() or []
-                target_mon = mons[target_mon_idx] if 0 <= target_mon_idx < len(mons) else (mons[0] if mons else None)
+                # splash screens closing into main DirectX windows, and engines that save old coordinates!
                 game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
-                if target_mon is not None:
-                    def _relocate():
-                        deadline = time.monotonic() + 45.0
-                        moved_hwnds = {}
-                        last_move_at = 0.0
-                        while time.monotonic() < deadline:
-                            time.sleep(0.45)
-                            cur = _enum_visible_top_windows()
-                            # 1. Prefer exact PID match OR new window matching game title OR any large new non-system window!
-                            candidates = []
-                            for hwnd, (wpid, wtitle, wrect) in cur.items():
-                                if not _is_candidate_game_window(wtitle, wrect, gn):
-                                    continue
-                                is_new = hwnd not in before_hwnds
-                                title_low = wtitle.lower()
-                                title_hit = bool(game_tokens and any(tok in title_low for tok in game_tokens))
-                                pid_hit = bool(proc_pid and wpid == proc_pid)
-                                if not (is_new or pid_hit or title_hit):
-                                    continue
-                                if _is_on_monitor(wrect, target_mon):
-                                    moved_hwnds[hwnd] = time.monotonic()
-                                    continue
-                                priority = (3 if pid_hit else 0) + (2 if title_hit else 0) + (1 if is_new else 0)
-                                area = wrect[2] * wrect[3]
-                                candidates.append((priority, area, hwnd, wtitle))
-                            if candidates:
-                                candidates.sort(reverse=True)
-                                _, _, best_hwnd, _ = candidates[0]
-                                if _move_window_to_monitor(best_hwnd, target_mon):
-                                    moved_hwnds[best_hwnd] = time.monotonic()
-                                    last_move_at = time.monotonic()
-                            # Once we moved a real game window and it stayed on Monitor 2 for 10s straight, we're done!
-                            if last_move_at and (time.monotonic() - last_move_at) >= 10.0:
-                                return
-                    threading.Thread(target=_relocate, daemon=True).start()
+                def _relocate():
+                    deadline = time.monotonic() + 45.0
+                    moved_hwnds = {}
+                    last_move_at = 0.0
+                    while time.monotonic() < deadline:
+                        time.sleep(0.45)
+                        mons_now = self._list_monitors() or []
+                        target_mon = mons_now[target_mon_idx] if 0 <= target_mon_idx < len(mons_now) else (mons_now[0] if mons_now else None)
+                        if target_mon is None:
+                            continue
+                        cur = _enum_visible_top_windows()
+                        candidates = []
+                        for hwnd, (wpid, wtitle, wrect) in cur.items():
+                            if not _is_candidate_game_window(wtitle, wrect, gn):
+                                continue
+                            is_new = hwnd not in before_hwnds
+                            title_low = wtitle.lower()
+                            title_hit = bool(game_tokens and any(tok in title_low for tok in game_tokens))
+                            pid_hit = bool(proc_pid and wpid == proc_pid)
+                            if not (is_new or pid_hit or title_hit):
+                                continue
+                            if _is_on_monitor(wrect, target_mon):
+                                moved_hwnds[hwnd] = time.monotonic()
+                                continue
+                            priority = (3 if pid_hit else 0) + (2 if title_hit else 0) + (1 if is_new else 0)
+                            area = wrect[2] * wrect[3]
+                            candidates.append((priority, area, hwnd, wtitle))
+                        if candidates:
+                            candidates.sort(reverse=True)
+                            _, _, best_hwnd, _ = candidates[0]
+                            if _move_window_to_monitor(best_hwnd, target_mon):
+                                moved_hwnds[best_hwnd] = time.monotonic()
+                                last_move_at = time.monotonic()
+                        if last_move_at and (time.monotonic() - last_move_at) >= 10.0:
+                            return
+                threading.Thread(target=_relocate, daemon=True).start()
 
         snap = self.snapshot()
         self._broadcast_event({'type': 'gaming_room_start', 'room': snap})
         return {'ok': True, 'launched': launched, 'controllers': prep, 'room': snap}
 
     def move_active_game_to_monitor(self, monitor=''):
-        """1-tap manual move: snap the active/foreground game window onto Monitor 2 immediately!"""
+        """1-tap manual move: promote target monitor to Primary if needed, then snap active game window onto it!"""
         with self.lock:
             mon_str = str(monitor or self.monitor or 'monitor:1')
             gn = self.game_name or ''
             gpid = self.game_pid or 0
         target_mon_idx = int(mon_str.split(':', 1)[1]) if ':' in mon_str else 1
+        if os.name == 'nt' and target_mon_idx > 0:
+            try:
+                import fast_capture as _fc
+                mons_pre = self._list_monitors() or []
+                if 0 <= target_mon_idx < len(mons_pre) and not mons_pre[target_mon_idx].get('primary'):
+                    sw = _fc.set_primary_monitor(target_mon_idx)
+                    if sw.get('changed'):
+                        time.sleep(0.35)
+            except Exception:
+                pass
         mons = self._list_monitors() or []
         if not mons:
             return {'ok': False, 'error': 'No monitors detected'}
@@ -752,6 +774,19 @@ class GamingRoomManager:
         ok = _move_window_to_monitor(best_hwnd, target_mon)
         return {'ok': ok, 'moved': ok, 'title': best_title, 'monitor': target_mon['name']}
 
+    def restore_primary_display(self):
+        """Manually restore Monitor 1 back to Windows Primary Display."""
+        res = {'ok': True, 'changed': False}
+        if os.name == 'nt':
+            try:
+                import fast_capture as _fc
+                res = _fc.restore_primary_monitor()
+            except Exception as exc:
+                res = {'ok': False, 'error': str(exc)}
+        snap = self.snapshot()
+        self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
+        return {'ok': bool(res.get('ok', True)), 'changed': bool(res.get('changed', False)), 'room': snap}
+
     def end_room(self):
         with self.lock:
             self.active = False
@@ -761,6 +796,12 @@ class GamingRoomManager:
             self._rumble_sinks.clear()
             self.game_pid = 0
         self.pool.unplug_all()
+        if os.name == 'nt':
+            try:
+                import fast_capture as _fc
+                _fc.restore_primary_monitor()
+            except Exception:
+                pass
         snap = self.snapshot()
         self._broadcast_event({'type': 'gaming_room_ended', 'room': snap})
         return {'ok': True, 'room': snap}
@@ -824,6 +865,13 @@ class GamingRoomManager:
             my_seat = 0
             if for_device_id and str(for_device_id) in self.players:
                 my_seat = int(self.players[str(for_device_id)].get('seat', 0))
+            primary_swapped = False
+            if os.name == 'nt':
+                try:
+                    import fast_capture as _fc
+                    primary_swapped = bool(_fc.get_primary_swap_state().get('swapped'))
+                except Exception:
+                    pass
             return {
                 'active': self.active,
                 'room_id': self.room_id,
@@ -839,4 +887,5 @@ class GamingRoomManager:
                 'players': [dict(p) for p in plist],
                 'my_seat': my_seat,
                 'library': list(self.library),
+                'primary_swapped': primary_swapped,
             }

@@ -4613,6 +4613,7 @@ function renderGamingRoom(rm, isAdmin) {
   if ($('grEnterFsBtn')) $('grEnterFsBtn').hidden = !rm.active;
   if ($('grStartGameBtn')) $('grStartGameBtn').hidden = !rm.active;
   if ($('grEndRoomBtn')) $('grEndRoomBtn').hidden = !rm.active;
+  if ($('grRestorePrimaryBtn')) $('grRestorePrimaryBtn').hidden = !rm.primary_swapped;
   if ($('grOpenRoomBtn')) $('grOpenRoomBtn').textContent = rm.active ? 'Update Room Settings' : '1. Open Room & Plug Controllers';
 
   const cInfo = rm.controllers || {};
@@ -4884,6 +4885,11 @@ $('grMoveMonitorBtn')?.addEventListener('click', async () => {
   if (r && !r.ok) {
     msg(r.error || 'Could not locate active game window — switch game to Borderless/Windowed once.');
   }
+  loadGamingRoom(true);
+});
+$('grRestorePrimaryBtn')?.addEventListener('click', async () => {
+  await post('/api/gaming/restore-primary', {}, 'Monitor 1 restored as Windows Primary!');
+  loadGamingRoom(true);
 });
 $('grScanGamesBtn')?.addEventListener('click', async () => {
   const box = $('grScanResults');

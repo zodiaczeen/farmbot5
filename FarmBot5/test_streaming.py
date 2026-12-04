@@ -824,6 +824,53 @@ class CaptureLifecycleTests(unittest.TestCase):
         import gaming_room as gr
         self.assertTrue(hasattr(gr.GamingRoomManager, 'move_active_game_to_monitor'))
 
+    def test_session_report_dedupes_pc_host_duplicate_and_wan_rtt_threshold(self):
+        import tempfile
+        import session_report as sr
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.SessionReportStore(td, max_files=10)
+            # Empty pc-host report must be skipped (never NO MEASUREMENTS owner-key clutter)
+            empty_h = store.save({'session_id': 'sid99', 'source': 'pc-host', 'device_name': 'owner-key', 'duration_sec': 5.0, 'actual': {}})
+            self.assertFalse(empty_h['ok'])
+            self.assertTrue(empty_h.get('skipped'))
+            # Save pc-host fallback first, then real Android report for same session_id -> duplicate removed!
+            h_res = store.save({
+                'session_id': 'sid42', 'source': 'pc-host', 'device_name': 'owner-key', 'duration_sec': 12.0,
+                'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0},
+            })
+            self.assertTrue(h_res['ok'])
+            c_res = store.save({
+                'session_id': 'sid42', 'source': 'android', 'device_name': 'Google Pixel 7a', 'duration_sec': 12.0,
+                'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {'link': 'wan', 'width': 1920, 'height': 1080, 'fps_avg': 58.0, 'frames': 696,
+                           'input_ack_avg_ms': 120.0, 'input_ack_max_ms': 250.0},
+            })
+            self.assertTrue(c_res['ok'])
+            # WAN 120ms avg RTT is normal on mobile data -> should NOT falsely flag INPUT LATENCY SPIKE
+            self.assertTrue(c_res['verdicts'][0].startswith('OK:'))
+            # Duplicate pc-host report for sid42 should be removed and not returned in list_reports
+            reps = store.list_reports(limit=10)
+            self.assertEqual(len(reps), 1)
+            self.assertIn('Google_Pixel_7a', reps[0]['file'])
+            # Subsequent late pc-host fallback for sid42 must also be skipped
+            late_h = store.save({
+                'session_id': 'sid42', 'source': 'pc-host', 'device_name': 'owner-key', 'duration_sec': 12.0,
+                'actual': {'fps_avg': 60.0},
+            })
+            self.assertFalse(late_h['ok'])
+            self.assertTrue(late_h.get('skipped'))
+
+    def test_fast_capture_primary_swap_helpers_exist(self):
+        import ctypes
+        import fast_capture as fc
+        import gaming_room as gr
+        self.assertTrue(callable(fc.set_primary_monitor))
+        self.assertTrue(callable(fc.restore_primary_monitor))
+        self.assertTrue(callable(fc.get_primary_swap_state))
+        self.assertEqual(ctypes.sizeof(fc._DEVMODEW), 220)
+        self.assertTrue(hasattr(gr.GamingRoomManager, 'restore_primary_display'))
+
 
 if __name__ == '__main__':
     unittest.main()

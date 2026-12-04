@@ -59,7 +59,10 @@ def analyze_verdicts(record):
     rtt_avg = float(actual.get('input_ack_avg_ms') or 0)
     rtt_max = float(actual.get('input_ack_max_ms') or 0)
     has_rtt = (rtt_avg > 0.0 or rtt_max > 0.0)
-    if has_rtt and (rtt_avg >= 60.0 or rtt_max >= 150.0):
+    link = str(actual.get('link') or host.get('link') or '').lower()
+    rtt_avg_lim = 160.0 if link == 'wan' else 60.0
+    rtt_max_lim = 350.0 if link == 'wan' else 150.0
+    if has_rtt and (rtt_avg >= rtt_avg_lim or rtt_max >= rtt_max_lim):
         issues.append(f'INPUT LATENCY SPIKE: avg {rtt_avg:.1f} ms, max {rtt_max:.0f} ms')
 
     pkt_loss = int(actual.get('webrtc_packets_lost') or 0)
@@ -150,6 +153,15 @@ class SessionReportStore:
         self._lock = threading.Lock()
         self._host_by_target = {}
         self._host_by_session = {}
+        self._client_sids = {}
+        self._host_files_by_sid = {}
+
+    def has_client_report(self, session_id):
+        sid = _safe_slug(str(session_id or '').strip(), '')
+        if not sid:
+            return False
+        with self._lock:
+            return sid in self._client_sids
 
     def record_host_metrics(self, target, metrics, session_id=''):
         tgt = str(target or '').strip()
@@ -171,6 +183,9 @@ class SessionReportStore:
         has_any_metric = bool(actual_d.get('frames') or actual_d.get('fps_avg') or actual_d.get('fps_last'))
         if not force and not src_val and dur_val < 1.0 and not has_any_metric:
             return {'ok': False, 'skipped': True, 'error': 'Skipped empty 0s session report', 'text': ''}
+        is_pc_host = (src_val.lower() == 'pc-host')
+        if is_pc_host and not force and not has_any_metric:
+            return {'ok': False, 'skipped': True, 'error': 'Skipped empty pc-host report', 'text': ''}
         record['build'] = str(record.get('build') or build)
         record['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         record['saved_at'] = time.time()
@@ -181,6 +196,31 @@ class SessionReportStore:
             record['session_id'] = sid
         tgt = str((record.get('intended') or {}).get('target') or '').strip()
         with self._lock:
+            if is_pc_host and sid in self._client_sids:
+                return {'ok': False, 'skipped': True, 'error': 'Client report already recorded for session', 'text': ''}
+            if not is_pc_host and sid:
+                self._client_sids[sid] = True
+                if len(self._client_sids) > 128:
+                    self._client_sids.pop(next(iter(self._client_sids)))
+                prev_host = self._host_files_by_sid.pop(sid, None)
+                if prev_host:
+                    for fp in prev_host:
+                        try:
+                            Path(fp).unlink()
+                        except OSError:
+                            pass
+                if self.dir.exists():
+                    for dup in self.dir.glob(f'session_*_owner-key_{sid}_*.txt'):
+                        try:
+                            dup.unlink()
+                        except OSError:
+                            pass
+                        djp = dup.with_suffix('.json')
+                        if djp.exists():
+                            try:
+                                djp.unlink()
+                            except OSError:
+                                pass
             if not record.get('host_metrics') and tgt:
                 # Strict match by (session_id, target) or exact target only — NEVER cross-blame another monitor!
                 hm = self._host_by_session.get((raw_sid, tgt)) if raw_sid else None
@@ -199,6 +239,10 @@ class SessionReportStore:
             json_path = self.dir / f'{base}.json'
             txt_path.write_text(text, encoding='utf-8')
             json_path.write_text(json.dumps(record, indent=2), encoding='utf-8')
+            if is_pc_host and sid:
+                self._host_files_by_sid[sid] = (txt_path, json_path)
+                if len(self._host_files_by_sid) > 128:
+                    self._host_files_by_sid.pop(next(iter(self._host_files_by_sid)))
             self._prune_unlocked()
             return {'ok': True, 'file': txt_path.name, 'path': str(txt_path), 'session_id': sid, 'text': text, 'verdicts': record['verdicts']}
 
@@ -220,24 +264,41 @@ class SessionReportStore:
         with self._lock:
             if not self.dir.exists():
                 return []
-            txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)[:limit]
-            out = []
+            txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)[:max(limit * 3, 45)]
+            parsed = []
+            client_sids = set()
             for p in txts:
                 summary = ''
+                src = ''
+                sid = ''
                 jp = p.with_suffix('.json')
                 if jp.exists():
                     try:
                         j = json.loads(jp.read_text(encoding='utf-8'))
                         vs = j.get('verdicts') or []
                         summary = vs[0] if vs else ''
+                        src = str(j.get('source') or '').lower()
+                        sid = str(j.get('session_id') or '').strip()
                     except Exception:
                         pass
+                if src and src != 'pc-host' and sid:
+                    client_sids.add(sid)
+                parsed.append((p, summary, src, sid))
+            out = []
+            for p, summary, src, sid in parsed:
+                if src == 'pc-host':
+                    if sid and sid in client_sids:
+                        continue
+                    if summary.startswith('NO MEASUREMENTS:'):
+                        continue
                 out.append({
                     'file': p.name,
                     'mtime': p.stat().st_mtime,
                     'size': p.stat().st_size,
                     'summary': summary,
                 })
+                if len(out) >= limit:
+                    break
             return out
 
     def read_report(self, filename):

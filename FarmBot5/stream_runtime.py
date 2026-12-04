@@ -139,7 +139,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                 '360': (640, 360, 450 if is_hevc else 550),
                 '720': (1280, 720, 1800 if is_hevc else 2500),
                 '1080': (1920, 1080, 3200 if is_hevc else 4200),
-                '1080u': (1920, 1080, 4500 if is_hevc else 5500),
+                '1080u': (1920, 1080, 3800 if is_hevc else 4800),
             }
         w, h, base_kbps = presets.get(quality, (1920, 1080, 3200 if is_hevc else 4200))
         kbps = base_kbps if is_lan else _adaptive_wan_bitrate(base_kbps, wan_scale)

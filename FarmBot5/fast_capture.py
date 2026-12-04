@@ -4,6 +4,7 @@ Zero external packages beyond numpy + cv2 + stdlib ctypes.
 Supports Per-Monitor V2 DPI awareness so Monitor 1 (0,0) and Monitor 2 (1920,0)
 capture and accept touch/mouse coordinates at full physical 1920x1080 resolution.
 """
+import atexit
 import ctypes
 import ctypes.wintypes as wt
 import os
@@ -18,6 +19,9 @@ _TIMER_1MS = False
 _GDI_SIGS_DONE = False
 _WIN32_LOCK = threading.Lock()
 _DISPLAY_AWAKE_REFS = 0
+_STABLE_MONITOR_ORDER = []
+_SAVED_PRIMARY_DEVICE = ''
+_ATEXIT_PRIMARY_REGISTERED = False
 
 
 def _init_gdi_signatures():
@@ -315,14 +319,175 @@ def list_monitors():
         return 1
 
     ctypes.windll.user32.EnumDisplayMonitors(0, 0, MONITORENUMPROC(_cb), 0)
-    # Sort primary monitor first, then left-to-right
-    raw.sort(key=lambda m: (0 if m['primary'] else 1, m['x'], m['y']))
+    # Lock physical monitor index ordering on first discovery so monitor:0 stays Monitor 1
+    # and monitor:1 stays Monitor 2 EVEN when Gaming Room temporarily promotes Monitor 2 to Primary!
+    with _WIN32_LOCK:
+        if not _STABLE_MONITOR_ORDER:
+            raw.sort(key=lambda m: (0 if m['primary'] else 1, m['x'], m['y']))
+            _STABLE_MONITOR_ORDER.extend(m['device'].lower() for m in raw if m.get('device'))
+        else:
+            order_map = {dev: i for i, dev in enumerate(_STABLE_MONITOR_ORDER)}
+            raw.sort(key=lambda m: (order_map.get((m.get('device') or '').lower(), 999), m['x'], m['y']))
+            for m in raw:
+                dl = (m.get('device') or '').lower()
+                if dl and dl not in order_map:
+                    order_map[dl] = len(_STABLE_MONITOR_ORDER)
+                    _STABLE_MONITOR_ORDER.append(dl)
     out = []
     for idx, m in enumerate(raw):
         m['index'] = idx
         m['name'] = f'Monitor {idx + 1}' + (' (Primary)' if m['primary'] else '')
         out.append(m)
     return out
+
+
+class _POINTL(ctypes.Structure):
+    _fields_ = [('x', wt.LONG), ('y', wt.LONG)]
+
+
+class _DEVMODEW(ctypes.Structure):
+    _fields_ = [
+        ('dmDeviceName', wt.WCHAR * 32),
+        ('dmSpecVersion', wt.WORD),
+        ('dmDriverVersion', wt.WORD),
+        ('dmSize', wt.WORD),
+        ('dmDriverExtra', wt.WORD),
+        ('dmFields', wt.DWORD),
+        ('dmPosition', _POINTL),
+        ('dmDisplayOrientation', wt.DWORD),
+        ('dmDisplayFixedOutput', wt.DWORD),
+        ('dmColor', ctypes.c_short),
+        ('dmDuplex', ctypes.c_short),
+        ('dmYResolution', ctypes.c_short),
+        ('dmTTOption', ctypes.c_short),
+        ('dmCollate', ctypes.c_short),
+        ('dmFormName', wt.WCHAR * 32),
+        ('dmLogPixels', wt.WORD),
+        ('dmBitsPerPel', wt.DWORD),
+        ('dmPelsWidth', wt.DWORD),
+        ('dmPelsHeight', wt.DWORD),
+        ('dmDisplayFlags', wt.DWORD),
+        ('dmDisplayFrequency', wt.DWORD),
+        ('dmICMMethod', wt.DWORD),
+        ('dmICMIntent', wt.DWORD),
+        ('dmMediaType', wt.DWORD),
+        ('dmDitherType', wt.DWORD),
+        ('dmReserved1', wt.DWORD),
+        ('dmReserved2', wt.DWORD),
+        ('dmPanningWidth', wt.DWORD),
+        ('dmPanningHeight', wt.DWORD),
+    ]
+
+
+def _apply_primary_device(target_device):
+    """Atomically promote target_device (e.g. '\\\\.\\DISPLAY1') to Windows Primary (0, 0)."""
+    if os.name != 'nt' or not target_device:
+        return {'ok': False, 'changed': False, 'error': 'Unsupported OS or empty device'}
+    ensure_dpi_v2()
+    mons = list_monitors()
+    if len(mons) < 2:
+        return {'ok': True, 'changed': False, 'primary_device': mons[0]['device'] if mons else ''}
+
+    u32 = ctypes.windll.user32
+    u32.EnumDisplaySettingsW.argtypes = [wt.LPCWSTR, wt.DWORD, ctypes.POINTER(_DEVMODEW)]
+    u32.EnumDisplaySettingsW.restype = wt.BOOL
+    u32.ChangeDisplaySettingsExW.argtypes = [
+        wt.LPCWSTR, ctypes.POINTER(_DEVMODEW), wt.HWND, wt.DWORD, ctypes.c_void_p,
+    ]
+    u32.ChangeDisplaySettingsExW.restype = wt.LONG
+
+    ENUM_CURRENT_SETTINGS = 0xFFFFFFFF
+    DM_POSITION = 0x00000020
+    CDS_UPDATEREGISTRY = 0x00000001
+    CDS_SET_PRIMARY = 0x00000010
+    CDS_NORESET = 0x10000000
+
+    modes = []
+    target_mode = None
+    cur_primary_dev = ''
+    for m in mons:
+        dev = m.get('device') or ''
+        if not dev:
+            continue
+        dm = _DEVMODEW()
+        dm.dmSize = ctypes.sizeof(_DEVMODEW)
+        if not u32.EnumDisplaySettingsW(dev, ENUM_CURRENT_SETTINGS, ctypes.byref(dm)):
+            continue
+        if dm.dmPosition.x == 0 and dm.dmPosition.y == 0:
+            cur_primary_dev = dev
+        modes.append((dev, dm))
+        if dev.lower() == target_device.lower():
+            target_mode = dm
+
+    if target_mode is None:
+        return {'ok': False, 'changed': False, 'error': f'Monitor device {target_device} not found'}
+    if target_mode.dmPosition.x == 0 and target_mode.dmPosition.y == 0:
+        return {'ok': True, 'changed': False, 'primary_device': target_device, 'previous_primary': cur_primary_dev}
+
+    dx = int(target_mode.dmPosition.x)
+    dy = int(target_mode.dmPosition.y)
+    staged = []
+    for dev, dm in modes:
+        dm.dmFields = DM_POSITION
+        is_target = (dev.lower() == target_device.lower())
+        if is_target:
+            dm.dmPosition.x = 0
+            dm.dmPosition.y = 0
+            flags = CDS_SET_PRIMARY | CDS_UPDATEREGISTRY | CDS_NORESET
+        else:
+            dm.dmPosition.x = int(dm.dmPosition.x) - dx
+            dm.dmPosition.y = int(dm.dmPosition.y) - dy
+            flags = CDS_UPDATEREGISTRY | CDS_NORESET
+        staged.append((is_target, dev, dm, flags))
+    staged.sort(key=lambda item: 0 if item[0] else 1)
+
+    for _, dev, dm, flags in staged:
+        rc = u32.ChangeDisplaySettingsExW(dev, ctypes.byref(dm), None, flags, None)
+        if rc != 0:
+            return {'ok': False, 'changed': False, 'error': f'ChangeDisplaySettingsExW({dev}) returned {rc}'}
+
+    rc_commit = u32.ChangeDisplaySettingsExW(None, None, None, 0, None)
+    if rc_commit != 0:
+        return {'ok': False, 'changed': False, 'error': f'Display commit returned {rc_commit}'}
+    reset_capture()
+    return {'ok': True, 'changed': True, 'primary_device': target_device, 'previous_primary': cur_primary_dev}
+
+
+def set_primary_monitor(mon_idx):
+    """Temporarily set monitor index (e.g. 1 = Monitor 2) as Windows Primary so DX12 games launch there!"""
+    global _SAVED_PRIMARY_DEVICE, _ATEXIT_PRIMARY_REGISTERED
+    if os.name != 'nt':
+        return {'ok': False, 'changed': False}
+    mons = list_monitors()
+    idx = int(mon_idx)
+    if not (0 <= idx < len(mons)):
+        return {'ok': False, 'changed': False, 'error': f'Monitor {idx} not found'}
+    target_dev = mons[idx].get('device') or ''
+    cur_prim = next((m.get('device', '') for m in mons if m.get('primary')), '')
+    with _WIN32_LOCK:
+        if not _SAVED_PRIMARY_DEVICE and cur_prim and cur_prim.lower() != target_dev.lower():
+            _SAVED_PRIMARY_DEVICE = cur_prim
+            if not _ATEXIT_PRIMARY_REGISTERED:
+                _ATEXIT_PRIMARY_REGISTERED = True
+                atexit.register(restore_primary_monitor)
+    return _apply_primary_device(target_dev)
+
+
+def restore_primary_monitor():
+    """Restore original Windows Primary monitor (Monitor 1) after Gaming Room ends or host exits."""
+    global _SAVED_PRIMARY_DEVICE
+    with _WIN32_LOCK:
+        orig = _SAVED_PRIMARY_DEVICE
+        _SAVED_PRIMARY_DEVICE = ''
+    if not orig:
+        return {'ok': True, 'changed': False}
+    return _apply_primary_device(orig)
+
+
+def get_primary_swap_state():
+    """Return whether Gaming Room has temporarily promoted a secondary monitor to Primary."""
+    with _WIN32_LOCK:
+        return {'swapped': bool(_SAVED_PRIMARY_DEVICE), 'saved_primary': _SAVED_PRIMARY_DEVICE}
 
 
 def _encode_bgr(bgr, quality='1080', jpeg_q=76):

@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 629
-APK_VERSION_NAME = '6.0.0-alpha30'
+APK_VERSION_CODE = 630
+APK_VERSION_NAME = '6.0.0-alpha31'
 _WOL_CACHE = None
 
 
@@ -4425,6 +4425,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/gaming/move-to-monitor':
                     self.send(200, rm.move_active_game_to_monitor(b.get('monitor', '')))
                     return
+                if path == '/api/gaming/restore-primary':
+                    self.send(200, rm.restore_primary_display())
+                    return
                 if path == '/api/gaming/assign-seat':
                     self.send(200, rm.assign_seat(b.get('device_id', ''), b.get('seat', 0)))
                     return
@@ -5105,45 +5108,56 @@ class Handler(BaseHTTPRequestHandler):
 
         def _save_host_ws_report():
             dur = time.monotonic() - ws_started_at
-            if dur < 2.5:
-                return
             host_last_st['input_coalesced'] = in_queue.coalesced
             host_last_st['input_max_depth'] = in_queue.max_depth
             c.session_reports().record_host_metrics(state['target'], host_last_st, session_id=stream_sid)
+            if dur < 3.0 or float(host_last_st.get('enc_fps') or 0) <= 0.0:
+                return
             q_dim = {'360': (640, 360), '720': (1280, 720), '1080': (1920, 1080), '1080u': (1920, 1080)}.get(
                 state['quality'], (1920, 1080)
             )
-            try:
-                c.session_reports().save({
-                    'session_id': stream_sid,
-                    'source': 'pc-host',
-                    'device_name': dev_key,
-                    'duration_sec': round(dur, 1),
-                    'intended': {
-                        'target': state['target'],
-                        'quality': state['quality'],
-                        'width': q_dim[0],
-                        'height': q_dim[1],
-                        'fps': state['fps'],
-                        'codec': state['codec'],
-                        'touch_mode': 'windows-touch',
-                    },
-                    'actual': {
-                        'transport': 'websocket',
-                        'link': host_last_st.get('link') or ('lan' if state.get('is_lan') else 'wan'),
-                        'width': q_dim[0],
-                        'height': q_dim[1],
-                        'fps_avg': host_last_st.get('enc_fps', 0),
-                        'fps_last': host_last_st.get('enc_fps', 0),
-                        'codec': host_last_st.get('codec', state['codec']),
-                        'backend': host_last_st.get('backend', ''),
-                        'coalesced_moves': in_queue.coalesced,
-                    },
-                    'host_metrics': dict(host_last_st),
-                    'anomalies': host_errors[:15],
-                }, build=APK_VERSION_NAME)
-            except Exception:
-                pass
+            snap_st = dict(host_last_st)
+            snap_errs = list(host_errors[:15])
+            snap_payload = {
+                'session_id': stream_sid,
+                'source': 'pc-host',
+                'device_name': dev_key,
+                'duration_sec': round(dur, 1),
+                'intended': {
+                    'target': state['target'],
+                    'quality': state['quality'],
+                    'width': q_dim[0],
+                    'height': q_dim[1],
+                    'fps': state['fps'],
+                    'codec': state['codec'],
+                    'touch_mode': 'windows-touch',
+                },
+                'actual': {
+                    'transport': 'websocket',
+                    'link': snap_st.get('link') or ('lan' if state.get('is_lan') else 'wan'),
+                    'width': q_dim[0],
+                    'height': q_dim[1],
+                    'fps_avg': snap_st.get('enc_fps', 0),
+                    'fps_last': snap_st.get('enc_fps', 0),
+                    'codec': snap_st.get('codec', state['codec']),
+                    'backend': snap_st.get('backend', ''),
+                    'coalesced_moves': in_queue.coalesced,
+                },
+                'host_metrics': snap_st,
+                'anomalies': snap_errs,
+            }
+
+            def _deferred_fallback():
+                time.sleep(1.5)
+                try:
+                    sr_store = c.session_reports()
+                    if sr_store.has_client_report(stream_sid):
+                        return
+                    sr_store.save(snap_payload, build=APK_VERSION_NAME)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_deferred_fallback, daemon=True).start()
 
         if state['codec'] in ('h264', 'hevc'):
             from stream_runtime import run_shared_video, run_video
