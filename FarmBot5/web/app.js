@@ -2085,13 +2085,19 @@ $('createViewInvite').addEventListener('click', async () => {
       pc_control: !!$('guestPermPc')?.checked,
       bot_control: !!$('guestPermBot')?.checked,
       files: !!$('guestPermFiles')?.checked,
+      gaming_buddy: !!$('guestPermGaming')?.checked,
     },
   };
   const result = await post('/api/devices/invite', payload, 'One-use guest invite created (valid 15 min to pair)');
   if (!result) return;
   latestGuestInvite = result;
   const p = result.perms || {};
-  const allowed = ['View', p.pc_control && 'PC Control', p.bot_control && 'CoC Bot', p.files && 'PC Files'].filter(Boolean).join(' + ');
+  const allowed = [
+    p.gaming_buddy && !p.pc_control && !p.bot_control && !p.files ? '🎮 Gaming Buddy (Screen + Controller)' : 'View',
+    p.pc_control && 'PC Control',
+    p.bot_control && 'CoC Bot',
+    p.files && 'PC Files',
+  ].filter(Boolean).join(' + ');
   if ($('guestInviteTitle')) $('guestInviteTitle').textContent = `${result.label} (${allowed})`;
   $('viewInvite').innerHTML = result.web_link
     ? `WhatsApp / Browser link:<br><a href="${esc(result.web_link)}" target="_blank" rel="noopener">${esc(result.web_link)}</a>`
@@ -3618,6 +3624,7 @@ function switchPage(nextPage) {
   document.querySelectorAll('.page').forEach((p) => (p.hidden = p.id !== page));
   document.querySelectorAll('[data-page]').forEach((btn) => btn.classList.toggle('active', btn.dataset.page === page));
   if (page === 'pcoverview') loadPcOverview();
+  if (page === 'gamingroom') loadGamingRoom();
   if (page === 'overview') {
     renderOverview();
     refreshLdplayer(false);
@@ -3851,27 +3858,36 @@ async function refresh() {
     $('sleepBadge').hidden = !data.sleep_guard_active;
     const perms = data.access_perms || {};
     const isAdmin = data.access_role === 'control' || !!perms.admin;
-    const isViewOnly = !isAdmin && !perms.pc_control && !perms.bot_control && !perms.files;
+    const isGamingBuddyOnly = !isAdmin && !!perms.gaming_buddy && !perms.pc_control && !perms.bot_control && !perms.files;
+    const isViewOnly = !isAdmin && !perms.pc_control && !perms.bot_control && !perms.files && !perms.gaming_buddy;
     document.body.classList.toggle('view-only', isViewOnly);
+    document.body.classList.toggle('gaming-buddy-only', isGamingBuddyOnly);
     document.body.classList.toggle('guest-restricted', !isAdmin);
     document.body.classList.toggle('guest-no-files', !isAdmin && !perms.files);
     document.body.classList.toggle('guest-no-bot', !isAdmin && !perms.bot_control);
     document.body.classList.toggle('guest-no-pc', !isAdmin && !perms.pc_control);
-    // If guest does NOT have CoC Bot permission, hide all CoC pages (BotFarm/Accounts/Strategy/Analytics/Logs/Diagnostics)
-    if (!isAdmin && !perms.bot_control && ['overview', 'accounts', 'strategy', 'analytics', 'logs', 'diagnostics'].includes(page)) {
-      switchPage('pcoverview');
-    }
-    if (!isAdmin && !perms.files && page === 'pcfiles') {
-      switchPage('desktop');
+    if (isGamingBuddyOnly && page !== 'gamingroom') {
+      switchPage('gamingroom');
+    } else {
+      // If guest does NOT have CoC Bot permission, hide all CoC pages (BotFarm/Accounts/Strategy/Analytics/Logs/Diagnostics)
+      if (!isAdmin && !perms.bot_control && ['overview', 'accounts', 'strategy', 'analytics', 'logs', 'diagnostics'].includes(page)) {
+        switchPage('pcoverview');
+      }
+      if (!isAdmin && !perms.files && page === 'pcfiles') {
+        switchPage('desktop');
+      }
     }
     const vb = $('viewOnlyBanner');
     if (vb) {
       vb.hidden = isAdmin;
       if (!isAdmin) {
-        const list = ['Screen Share', perms.pc_control && 'PC Control', perms.bot_control && 'CoC Bot', perms.files && 'PC Files'].filter(Boolean).join(' + ');
+        const list = isGamingBuddyOnly
+          ? '🎮 Gaming Buddy (Game Screen + Controller Only)'
+          : ['Screen Share', perms.pc_control && 'PC Control', perms.bot_control && 'CoC Bot', perms.files && 'PC Files', perms.gaming_buddy && 'Gaming Room'].filter(Boolean).join(' + ');
         vb.textContent = `Guest Access (${list}) — managed by Main Admin.`;
       }
     }
+    if (page === 'gamingroom') loadGamingRoom(true);
     if (!isAdmin && !perms.pc_control) desktopManual = false;
     $('footerText').textContent = `FarmBot ${data.version} · Verified ledger accounting`;
 
@@ -3883,6 +3899,7 @@ async function refresh() {
     syncSelect('scope', data.periods);
 
     if (page === 'pcoverview') loadPcOverview();
+  if (page === 'gamingroom') loadGamingRoom();
   if (page === 'overview') {
       renderOverview();
       refreshLdplayer(false);
@@ -3999,4 +4016,304 @@ async function bootstrap() {
   setInterval(desktopFrame, 550);
   refresh();
 }
+// ==================== GAMING ROOM (SINGLE PLAYER & LOCAL MULTIPLAYER CO-OP) ====================
+let gamingRoomState = null;
+let gamingBrowseCurPath = '';
+let latestBuddyInvite = null;
+let gamingAutoJoined = false;
+
+function openGamingFullscreen() {
+  const mon = (gamingRoomState && gamingRoomState.monitor) || 'monitor:1';
+  const seat = (gamingRoomState && gamingRoomState.my_seat) || 0;
+  if (window.FarmBotNative && typeof window.FarmBotNative.openGamingConsole === 'function') {
+    stopAllPreviewStreams();
+    window.FarmBotNative.openGamingConsole(mon, '1080u', 60, seat);
+    return;
+  }
+  if (window.FarmBotNative && typeof window.FarmBotNative.openNativeConsole === 'function') {
+    stopAllPreviewStreams();
+    window.FarmBotNative.openNativeConsole(mon, '1080u', 60);
+    return;
+  }
+  openScreenInConsole(mon, true);
+}
+
+function detectBrowserGamepadInfo() {
+  try {
+    const gps = navigator.getGamepads ? Array.from(navigator.getGamepads()).filter(Boolean) : [];
+    if (gps.length > 0) return { type: 'physical', name: gps[0].id || 'Controller' };
+  } catch (_) {}
+  return { type: 'touch_pad', name: 'On-Screen Xbox Pad / Mobile' };
+}
+
+async function loadGamingRoom(silent = false) {
+  try {
+    const rm = await api('/api/gaming/room');
+    gamingRoomState = rm;
+    const isAdmin = !!(data && (data.access_role === 'control' || (data.access_perms && data.access_perms.admin)));
+    if (rm.active && !gamingAutoJoined) {
+      gamingAutoJoined = true;
+      const gp = detectBrowserGamepadInfo();
+      try { await api('/api/gaming/join', { method: 'POST', body: JSON.stringify({ controller_type: gp.type, controller_name: gp.name }) }); } catch (_) {}
+      const rm2 = await api('/api/gaming/room');
+      gamingRoomState = rm2;
+    }
+    renderGamingRoom(gamingRoomState, isAdmin);
+  } catch (e) {
+    if (!silent) msg(e.message);
+  }
+}
+
+function renderGamingRoom(rm, isAdmin) {
+  if (!rm) return;
+  const tag = $('grStatusTag');
+  if (tag) {
+    tag.textContent = !rm.active ? 'Idle' : (rm.state === 'playing' ? `LIVE · ${rm.game_name || rm.monitor}` : `Lobby · ${rm.room_id}`);
+    tag.className = 'tag ' + (!rm.active ? '' : (rm.state === 'playing' ? 'ok' : 'warn'));
+  }
+  if ($('grEnterFsBtn')) $('grEnterFsBtn').hidden = !rm.active;
+  if ($('grStartGameBtn')) $('grStartGameBtn').hidden = !rm.active;
+  if ($('grEndRoomBtn')) $('grEndRoomBtn').hidden = !rm.active;
+  if ($('grOpenRoomBtn')) $('grOpenRoomBtn').textContent = rm.active ? 'Update Room Settings' : '1. Open Room & Plug Controllers';
+
+  const cInfo = rm.controllers || {};
+  const plugged = cInfo.plugged_slots || [];
+  if ($('grControllerStatus')) {
+    $('grControllerStatus').textContent = plugged.length
+      ? `✅ Windows ViGEmBus Ready: ${plugged.length} Virtual Xbox 360 Controller(s) plugged (${plugged.map((s) => 'P' + s).join(', ')})`
+      : (cInfo.error || 'Controllers: click "Open Room & Plug Controllers" first so games detect all players before launch.');
+  }
+  if ($('grSelectedGameLine')) {
+    $('grSelectedGameLine').innerHTML = rm.game_name
+      ? `Selected Game: <strong>${esc(rm.game_name)}</strong> <small style="color:var(--muted)">(${esc(rm.game_path || 'Manual launch')})</small>`
+      : 'No game selected yet — pick one below or launch any game manually on Monitor 2.';
+  }
+
+  // Buddy Hero banner (non-admin Gaming Buddy)
+  if ($('grBuddyHero')) {
+    $('grBuddyHero').hidden = isAdmin;
+    if (!isAdmin) {
+      const seat = rm.my_seat || 0;
+      $('grBuddySeatBadge').textContent = seat > 0 ? `Player ${seat} (Xbox P${seat})` : (rm.active ? 'Spectator (60 FPS)' : 'Not In Room');
+      $('grBuddyTitle').textContent = !rm.active
+        ? 'Waiting for Host to open Gaming Room...'
+        : (rm.state === 'playing'
+          ? `🎮 Playing Now: ${rm.game_name || 'Local Multiplayer'}`
+          : `🎮 Lobby Open (${rm.players.length} joined) — Get Your Controller Ready!`);
+      $('grBuddyJoinFsBtn').disabled = !rm.active;
+      $('grReadyBtn').disabled = !rm.active;
+    }
+  }
+
+  // Players & Seat Hot-Swap Roster
+  const pl = $('grPlayersList');
+  if (pl) {
+    const players = rm.players || [];
+    if (!rm.active) {
+      pl.innerHTML = '<p class="small-note">Open a Gaming Room to see joined players &amp; Xbox controller slots.</p>';
+    } else if (!players.length) {
+      pl.innerHTML = '<p class="small-note">No players joined yet.</p>';
+    } else {
+      pl.innerHTML = players.map((p) => {
+        const seatLabel = p.seat > 0 ? `P${p.seat}` : 'Spectator';
+        const ctrlText = p.ready ? `✅ Ready (${esc(p.controller_name || p.controller_type || 'Gamepad')})` : '⏳ Waiting for controller...';
+        const seatOpts = [1, 2, 3, 4, 0].map((s) => `<option value="${s}" ${p.seat === s ? 'selected' : ''}>${s > 0 ? 'Xbox P' + s : 'Spectator'}</option>`).join('');
+        const adminCtrls = isAdmin ? `
+          <div class="actions" style="gap:4px;">
+            <select class="gr-seat-sel" data-dev="${esc(p.id)}" style="width:auto;padding:4px 8px;">${seatOpts}</select>
+            ${!p.is_admin ? `<button type="button" class="secondary small-btn gr-kick-btn" data-dev="${esc(p.id)}">Kick</button>` : ''}
+          </div>` : '';
+        return `<div class="gr-player-row">
+          <div>
+            <span class="gr-seat-pill ${p.seat > 0 ? 'active' : ''}">${seatLabel}</span>
+            <strong style="margin-left:6px;">${esc(p.name)}</strong>
+            ${p.is_admin ? '<small style="color:var(--accent);margin-left:4px;">HOST</small>' : ''}
+            <div class="small-note" style="margin-top:2px;">${ctrlText}</div>
+          </div>
+          ${adminCtrls}
+        </div>`;
+      }).join('');
+      pl.querySelectorAll('.gr-seat-sel').forEach((sel) => {
+        sel.onchange = async () => {
+          await post('/api/gaming/assign-seat', { device_id: sel.dataset.dev, seat: Number(sel.value) }, 'Seat hot-swapped cleanly!');
+          loadGamingRoom(true);
+        };
+      });
+      pl.querySelectorAll('.gr-kick-btn').forEach((btn) => {
+        btn.onclick = async () => {
+          await post('/api/gaming/kick', { device_id: btn.dataset.dev }, 'Removed player from room');
+          loadGamingRoom(true);
+        };
+      });
+    }
+  }
+
+  // Pinned Game Library
+  const libEl = $('grLibraryList');
+  if (libEl) {
+    const lib = rm.library || [];
+    if (!lib.length) {
+      libEl.innerHTML = '<p class="small-note">No pinned games yet. Tap "Browse PC Files" to pick Mortal Kombat, FIFA, Tekken, or any .exe/.lnk shortcut.</p>';
+    } else {
+      libEl.innerHTML = lib.map((g) => `<div class="gr-game-row">
+        <div style="overflow:hidden;">
+          <strong>${esc(g.name)}</strong>
+          <div class="small-note" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(g.path)}</div>
+        </div>
+        <div class="actions" style="gap:4px;flex-shrink:0;">
+          <button type="button" class="small-btn gr-pick-game" data-path="${esc(g.path)}" data-name="${esc(g.name)}">Select</button>
+          <button type="button" class="secondary small-btn gr-del-game" data-id="${esc(g.id)}">✕</button>
+        </div>
+      </div>`).join('');
+      libEl.querySelectorAll('.gr-pick-game').forEach((b) => {
+        b.onclick = async () => {
+          if (gamingRoomState && gamingRoomState.active) {
+            await post('/api/gaming/config', { game_path: b.dataset.path, game_name: b.dataset.name }, `Selected ${b.dataset.name}`);
+            loadGamingRoom(true);
+          } else {
+            $('grSelectedGameLine').innerHTML = `Selected Game: <strong>${esc(b.dataset.name)}</strong>`;
+            $('grSelectedGameLine').dataset.path = b.dataset.path;
+            $('grSelectedGameLine').dataset.name = b.dataset.name;
+          }
+        };
+      });
+      libEl.querySelectorAll('.gr-del-game').forEach((b) => {
+        b.onclick = async () => {
+          await post('/api/gaming/library/remove', { id: b.dataset.id }, 'Removed from Game Shelf');
+          loadGamingRoom(true);
+        };
+      });
+    }
+  }
+}
+
+async function loadGamingFileBrowser(dirPath) {
+  const listEl = $('grBrowseList');
+  const pathEl = $('grBrowsePath');
+  if (!listEl) return;
+  try {
+    if (!dirPath) {
+      gamingBrowseCurPath = '';
+      pathEl.textContent = 'PC Drives';
+      const dr = await api('/api/pc/drives');
+      listEl.innerHTML = (dr.drives || []).map((d) => `<div class="gr-game-row">
+        <strong>💾 ${esc(d.path || d.name)}</strong>
+        <button type="button" class="secondary small-btn gr-open-dir" data-dir="${esc(d.path || d.name)}">Open</button>
+      </div>`).join('');
+    } else {
+      gamingBrowseCurPath = dirPath;
+      pathEl.textContent = dirPath;
+      const res = await api('/api/pc/files?path=' + encodeURIComponent(dirPath));
+      const entries = (res.items || res.entries || []).filter((it) => {
+        if (it.is_dir || it.type === 'dir') return true;
+        const n = (it.name || '').toLowerCase();
+        return n.endsWith('.exe') || n.endsWith('.lnk') || n.endsWith('.url') || n.endsWith('.bat');
+      });
+      listEl.innerHTML = entries.length ? entries.map((it) => {
+        const isDir = !!(it.is_dir || it.type === 'dir');
+        return `<div class="gr-game-row">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${isDir ? '📁' : '🎮'} ${esc(it.name)}</span>
+          ${isDir
+            ? `<button type="button" class="secondary small-btn gr-open-dir" data-dir="${esc(it.path)}">Open</button>`
+            : `<button type="button" class="small-btn gr-pin-file" data-path="${esc(it.path)}" data-name="${esc((it.name || '').replace(/\.(exe|lnk|url|bat)$/i, ''))}">Pin &amp; Select</button>`}
+        </div>`;
+      }).join('') : '<p class="small-note">No folders or game executables (.exe / .lnk) here.</p>';
+    }
+    listEl.querySelectorAll('.gr-open-dir').forEach((b) => { b.onclick = () => loadGamingFileBrowser(b.dataset.dir); });
+    listEl.querySelectorAll('.gr-pin-file').forEach((b) => {
+      b.onclick = async () => {
+        await post('/api/gaming/library/add', { path: b.dataset.path, name: b.dataset.name }, `Pinned ${b.dataset.name}!`);
+        if (gamingRoomState && gamingRoomState.active) {
+          await post('/api/gaming/config', { game_path: b.dataset.path, game_name: b.dataset.name });
+        } else {
+          $('grSelectedGameLine').dataset.path = b.dataset.path;
+          $('grSelectedGameLine').dataset.name = b.dataset.name;
+        }
+        $('grFileBrowserBox').hidden = true;
+        loadGamingRoom(true);
+      };
+    });
+  } catch (e) {
+    msg('Browse failed: ' + e.message);
+  }
+}
+
+$('grRefreshBtn')?.addEventListener('click', () => loadGamingRoom(false));
+$('grEnterFsBtn')?.addEventListener('click', openGamingFullscreen);
+$('grBuddyJoinFsBtn')?.addEventListener('click', openGamingFullscreen);
+$('grModeSelect')?.addEventListener('change', () => {
+  if ($('grModeSelect').value === 'single' && $('grSlotsSelect')) $('grSlotsSelect').value = '1';
+  else if ($('grSlotsSelect') && $('grSlotsSelect').value === '1') $('grSlotsSelect').value = '2';
+});
+$('grOpenRoomBtn')?.addEventListener('click', async () => {
+  const selLine = $('grSelectedGameLine');
+  const payload = {
+    mode: $('grModeSelect')?.value || 'multiplayer',
+    max_slots: Number($('grSlotsSelect')?.value || '2'),
+    monitor: $('grMonitorSelect')?.value || 'monitor:1',
+    game_path: selLine?.dataset?.path || (gamingRoomState && gamingRoomState.game_path) || '',
+    game_name: selLine?.dataset?.name || (gamingRoomState && gamingRoomState.game_name) || '',
+  };
+  const endpoint = (gamingRoomState && gamingRoomState.active) ? '/api/gaming/config' : '/api/gaming/open';
+  const res = await post(endpoint, payload, 'Gaming Room ready & Xbox controllers plugged!');
+  if (res) loadGamingRoom(true);
+});
+$('grPrepPadsBtn')?.addEventListener('click', async () => {
+  const slots = Number($('grSlotsSelect')?.value || '2');
+  await post('/api/gaming/prepare-controllers', { slots }, `Plugged ${slots} Xbox 360 controller(s) on PC!`);
+  loadGamingRoom(true);
+});
+$('grStartGameBtn')?.addEventListener('click', async () => {
+  const res = await post('/api/gaming/start', {}, 'Game launched on locked fullscreen! Entering 60 FPS Gaming Mode...');
+  if (res) {
+    await loadGamingRoom(true);
+    openGamingFullscreen();
+  }
+});
+$('grEndRoomBtn')?.addEventListener('click', async () => {
+  await post('/api/gaming/end', {}, 'Gaming Room ended & virtual Xbox controllers unplugged');
+  gamingAutoJoined = false;
+  loadGamingRoom(true);
+});
+$('grToggleBrowserBtn')?.addEventListener('click', () => {
+  const box = $('grFileBrowserBox');
+  if (!box) return;
+  box.hidden = !box.hidden;
+  if (!box.hidden) loadGamingFileBrowser(gamingBrowseCurPath);
+});
+$('grBrowseUpBtn')?.addEventListener('click', () => {
+  if (!gamingBrowseCurPath) return;
+  const trimmed = gamingBrowseCurPath.replace(/[\\/]+$/, '');
+  const idx = Math.max(trimmed.lastIndexOf('\\'), trimmed.lastIndexOf('/'));
+  if (idx <= 2) loadGamingFileBrowser('');
+  else loadGamingFileBrowser(trimmed.slice(0, idx + 1));
+});
+const _markReadyHandler = async () => {
+  const gp = detectBrowserGamepadInfo();
+  await post('/api/gaming/ready', { controller_type: gp.type, controller_name: gp.name, ready: true }, 'Controller marked Ready!');
+  loadGamingRoom(true);
+};
+$('grReadyBtn')?.addEventListener('click', _markReadyHandler);
+$('grSelfReadyBtn')?.addEventListener('click', _markReadyHandler);
+$('grCreateBuddyInviteBtn')?.addEventListener('click', async () => {
+  const label = ($('grBuddyLabel')?.value || 'Gaming Buddy').trim() || 'Gaming Buddy';
+  const mins = Number($('grBuddyMins')?.value || '240');
+  const res = await post('/api/gaming/invite', { label, session_minutes: mins }, 'Gaming Buddy QR & 1-tap link ready!');
+  if (!res) return;
+  latestBuddyInvite = res;
+  if ($('grBuddyInviteTitle')) $('grBuddyInviteTitle').textContent = `🎮 ${res.label} (Screen + Controller Only)`;
+  if ($('grBuddyInviteLink')) {
+    $('grBuddyInviteLink').innerHTML = res.web_link
+      ? `<a href="${esc(res.web_link)}" target="_blank" rel="noopener">${esc(res.web_link)}</a>`
+      : esc(res.token);
+  }
+  if ($('grBuddyInviteQr')) $('grBuddyInviteQr').innerHTML = res.qr_svg || '';
+  if ($('grBuddyInviteBox')) $('grBuddyInviteBox').hidden = false;
+});
+$('grCopyBuddyLinkBtn')?.addEventListener('click', async () => {
+  const txt = (latestBuddyInvite && (latestBuddyInvite.web_link || latestBuddyInvite.token)) || '';
+  if (!txt) return;
+  try { await navigator.clipboard.writeText(txt); msg('Copied Gaming Buddy link!'); } catch (_) { msg(txt); }
+});
+
 bootstrap();

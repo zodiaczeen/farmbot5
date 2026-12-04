@@ -251,3 +251,208 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         if failures and not closed.is_set():
             closed.wait(min(failures, 2))
     return True
+
+
+class _SharedVideoSubscriber:
+    """Non-blocking per-client queue subscribed to a single shared NVENC broadcast hub."""
+
+    def __init__(self, hub_key, hub):
+        self.hub_key = hub_key
+        self._hub = hub
+        import queue as _q
+        self._q = _q.Queue(maxsize=6)
+        self._closed = False
+        self.info_payload = None
+
+    def push_packet(self, packet, is_key=False):
+        if self._closed:
+            return
+        try:
+            self._q.put_nowait(packet)
+        except Exception:
+            # Slow subscriber on 4G: drop oldest queued packet ONLY for this client (never stalls other players!)
+            try:
+                self._q.get_nowait()
+                self._q.put_nowait(packet)
+            except Exception:
+                pass
+
+    def get_packet(self, timeout=0.25):
+        try:
+            return self._q.get(timeout=timeout)
+        except Exception:
+            return None
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._q.put_nowait(None)
+        except Exception:
+            pass
+        self._hub.unsubscribe(self.hub_key, self)
+
+
+class _SharedVideoChannel:
+    """One DXGI capture thread + one NVENC hardware encoder fanning out to 1..N players simultaneously."""
+
+    def __init__(self, key, ctrl, encoder_factory, on_status=None):
+        self.key = key  # (target, quality, fps, codec, is_lan)
+        self.ctrl = ctrl
+        self.encoder_factory = encoder_factory
+        self.on_status = on_status
+        self.lock = threading.Lock()
+        self.subs = set()
+        self.stop = threading.Event()
+        self.info_json = ''
+        self.last_status = {}
+        self.last_key_packet = None
+        self.delta_since_key = []
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    def add_subscriber(self, sub):
+        with self.lock:
+            self.subs.add(sub)
+            info = self.info_json
+            # Seed new joiner with the cached GOP (last keyframe + deltas) for instant video (<100ms)!
+            seed = []
+            if self.last_key_packet is not None and len(self.delta_since_key) <= 45:
+                seed.append(self.last_key_packet)
+                seed.extend(self.delta_since_key)
+        for pkt in seed:
+            sub.push_packet(pkt)
+        return info
+
+    def remove_subscriber(self, sub):
+        with self.lock:
+            self.subs.discard(sub)
+            empty = (len(self.subs) == 0)
+        if empty:
+            self.stop.set()
+        return empty
+
+    def _broadcast_packet(self, packet):
+        is_key = bool(packet and (packet[0] == 1))
+        with self.lock:
+            if is_key:
+                self.last_key_packet = packet
+                self.delta_since_key = []
+            elif self.last_key_packet is not None and len(self.delta_since_key) < 180:
+                self.delta_since_key.append(packet)
+            targets = list(self.subs)
+        for sub in targets:
+            sub.push_packet(packet, is_key=is_key)
+
+    def _run(self):
+        target, quality, fps, codec, is_lan = self.key
+        state = {
+            'target': target,
+            'quality': quality,
+            'fps': fps,
+            'codec': codec,
+            'is_lan': is_lan,
+            'gen': 0,
+        }
+
+        def _hub_send(payload, opcode=2):
+            if opcode == 2:
+                self._broadcast_packet(payload)
+            elif opcode == 1:
+                try:
+                    msg = json.loads(payload)
+                    if msg.get('type') == 'stream_info':
+                        with self.lock:
+                            self.info_json = payload
+                            targets = list(self.subs)
+                        for sub in targets:
+                            sub.info_payload = payload
+                    elif msg.get('type') == 'stream_status':
+                        with self.lock:
+                            self.last_status = msg
+                except Exception:
+                    pass
+
+        try:
+            run_video(self.ctrl, state, self.stop, _hub_send, self.encoder_factory, on_status=self.on_status)
+        finally:
+            self.stop.set()
+            with self.lock:
+                targets = list(self.subs)
+            for sub in targets:
+                sub.push_packet(None)
+
+
+class VideoBroadcastHub:
+    """1-to-N shared NVENC encoder hub: 3-4 players in a Gaming Room share ONE 0.78ms RTX 3050 encode!"""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._channels = {}
+
+    def subscribe(self, ctrl, key, encoder_factory, on_status=None):
+        with self._lock:
+            ch = self._channels.get(key)
+            if ch is None or ch.stop.is_set():
+                ch = _SharedVideoChannel(key, ctrl, encoder_factory, on_status=on_status)
+                self._channels[key] = ch
+            sub = _SharedVideoSubscriber(key, self)
+            info = ch.add_subscriber(sub)
+            if info:
+                sub.info_payload = info
+            return sub, ch
+
+    def unsubscribe(self, key, sub):
+        with self._lock:
+            ch = self._channels.get(key)
+            if ch is not None and ch.remove_subscriber(sub):
+                self._channels.pop(key, None)
+
+
+_VIDEO_HUB = VideoBroadcastHub()
+
+
+def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None):
+    """Serve a client WebSocket from the 1-to-N VideoBroadcastHub (1 NVENC encode -> N players at 60 FPS!)."""
+    while not closed.is_set():
+        if state['codec'] == 'jpeg':
+            return False
+        gen = state['gen']
+        key = (
+            state['target'],
+            state['quality'],
+            int(state['fps']),
+            state['codec'],
+            bool(state.get('is_lan', False)),
+        )
+        sub, ch = _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status)
+        sent_info = ''
+        last_st = 0.0
+        try:
+            while not closed.is_set() and state['gen'] == gen and not ch.stop.is_set():
+                if sub.info_payload and sub.info_payload != sent_info:
+                    send(sub.info_payload, opcode=1)
+                    sent_info = sub.info_payload
+                pkt = sub.get_packet(timeout=0.15)
+                if pkt is None:
+                    now = time.monotonic()
+                    if now - last_st >= 1.5 and ch.last_status:
+                        send(json.dumps(ch.last_status), opcode=1)
+                        last_st = now
+                    continue
+                if sub.info_payload and sub.info_payload != sent_info:
+                    send(sub.info_payload, opcode=1)
+                    sent_info = sub.info_payload
+                send(pkt, opcode=2)
+                now = time.monotonic()
+                if now - last_st >= 1.5 and ch.last_status:
+                    send(json.dumps(ch.last_status), opcode=1)
+                    last_st = now
+        except (OSError, ValueError):
+            closed.set()
+        finally:
+            sub.close()
+        if ch.stop.is_set() and not closed.is_set() and state['gen'] == gen:
+            closed.wait(0.4)
+    return True

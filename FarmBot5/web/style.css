@@ -1280,6 +1280,13 @@ footer {
 .guest-no-bot [data-page="overview"], .guest-no-bot [data-page="analytics"],
 .guest-no-bot [data-act], .guest-no-bot [data-save-name], .guest-no-bot #ldplayerPanel,
 .guest-no-pc [data-hot], .guest-no-pc #desktopText, .guest-no-pc #sendText { display: none !important; }
+.gaming-buddy-only [data-page]:not([data-page="gamingroom"]),
+.gaming-buddy-only #grAdminPanel,
+.gaming-buddy-only #grInviteSection { display: none !important; }
+.gr-player-row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:10px 12px; border:1px solid var(--line); border-radius:10px; background:rgba(255,255,255,0.03); flex-wrap:wrap; }
+.gr-seat-pill { display:inline-flex; align-items:center; padding:3px 9px; border-radius:999px; font-weight:700; font-size:12px; background:#2B1F47; color:#C4B5FD; border:1px solid #4C3B6E; }
+.gr-seat-pill.active { background:#113A2F; color:#6EE7B7; border-color:#1E6B55; }
+.gr-game-row { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px; border:1px solid var(--line); border-radius:8px; background:rgba(255,255,255,0.02); }
 #streamHealth { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
 #hostIdentity, #viewInvite, #streamHealth p { overflow-wrap: anywhere; }
 /* Windows Explorer style side-by-side live preview pane + Phone-first Gallery & Swipe Lightbox */

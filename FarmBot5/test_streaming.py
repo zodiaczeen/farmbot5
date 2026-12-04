@@ -341,6 +341,61 @@ class StreamingControllerTests(unittest.TestCase):
         self.assertTrue(any(c[-3:] == ['fetch', 'origin', 'v6-native'] for c in calls))
         self.assertFalse(any('main' in c for c in calls))
 
+    def test_gaming_room_3_players_seat_hotswap_and_buddy_isolation(self):
+        fake_pool = Mock()
+        fake_pool.prepare_slots.return_value = {'ok': True, 'plugged_slots': [1, 2], 'xinput_ready': True, 'mode': 'xinput', 'error': ''}
+        fake_pool.status.return_value = {'mode': 'xinput', 'xinput_ready': True, 'plugged_slots': [1, 2], 'max_slots': 4, 'error': ''}
+        fake_pool.apply_slot_state.return_value = {'mode': 'xinput'}
+        fake_gp = Mock(pool=fake_pool)
+        with patch.object(host, '_gp', return_value=fake_gp):
+            # Admin X opens 2-slot 1v1 Multiplayer Gaming Room on Monitor 2
+            st, body, _ = dispatch(self.ctrl, 'POST', '/api/gaming/open',
+                                   {'mode': 'multiplayer', 'max_slots': 2, 'monitor': 'monitor:1'}, headers=self.auth)
+            self.assertEqual(st, 200)
+            rm = json.loads(body)['room']
+            self.assertTrue(rm['active'])
+            self.assertEqual(rm['monitor'], 'monitor:1')
+            self.assertEqual(rm['players'][0]['seat'], 1)
+
+            # Admin invites Buddy Y and Buddy Z (screen + controller ONLY!)
+            st_i, b_y, _ = dispatch(self.ctrl, 'POST', '/api/gaming/invite', {'label': 'Buddy Y'}, headers=self.auth)
+            self.assertEqual(st_i, 200)
+            inv_y = json.loads(b_y)
+            self.assertEqual(inv_y['role'], 'gaming_buddy')
+            buddy_y = self.pair(inv_y['token'])
+
+            st_i2, b_z, _ = dispatch(self.ctrl, 'POST', '/api/gaming/invite', {'label': 'Buddy Z'}, headers=self.auth)
+            self.assertEqual(st_i2, 200)
+            buddy_z = self.pair(json.loads(b_z)['token'])
+
+            # Strict isolation: Buddy Y CANNOT touch PC mouse, files, CoC bot, or Admin room controls
+            self.assertEqual(dispatch(self.ctrl, 'POST', '/api/input', {'kind': 'click', 'x': 0.5, 'y': 0.5}, headers=buddy_y)[0], 403)
+            self.assertEqual(dispatch(self.ctrl, 'GET', '/api/pc/drives', headers=buddy_y)[0], 403)
+            self.assertEqual(dispatch(self.ctrl, 'POST', '/api/action', {'serial': self.s0, 'action': 'start'}, headers=buddy_y)[0], 403)
+            self.assertEqual(dispatch(self.ctrl, 'POST', '/api/gaming/end', {}, headers=buddy_y)[0], 403)
+
+            # Buddy Y joins -> P2; Buddy Z joins -> Spectator (seat 0) in 2-slot 1v1 room!
+            st_jy, jy, _ = dispatch(self.ctrl, 'POST', '/api/gaming/join', {'controller_type': 'physical'}, headers=buddy_y)
+            self.assertEqual(st_jy, 200)
+            self.assertEqual(json.loads(jy)['room']['my_seat'], 2)
+            st_jz, jz, _ = dispatch(self.ctrl, 'POST', '/api/gaming/join', {'controller_type': 'touch_pad'}, headers=buddy_z)
+            self.assertEqual(st_jz, 200)
+            self.assertEqual(json.loads(jz)['room']['my_seat'], 0)
+
+            # Admin hot-swaps Spectator Z into Xbox Slot 2 (without unplugging controller!)
+            players = json.loads(jz)['room']['players']
+            dev_z = next(p['id'] for p in players if p['seat'] == 0)
+            st_sw, sw_b, _ = dispatch(self.ctrl, 'POST', '/api/gaming/assign-seat',
+                                      {'device_id': dev_z, 'seat': 2}, headers=self.auth)
+            self.assertEqual(st_sw, 200)
+            # Now Z routes to Slot 2!
+            self.ctrl.gaming().route_gamepad(dev_z, {'buttons': 4096, 'lx': 0.5})
+            fake_pool.apply_slot_state.assert_called_with(2, buttons=4096, lx=0.5, ly=0.0, rx=0.0, ry=0.0, lt=0.0, rt=0.0)
+
+            # End session cleanly unplugs all virtual Xbox controllers
+            self.assertEqual(dispatch(self.ctrl, 'POST', '/api/gaming/end', {}, headers=self.auth)[0], 200)
+            fake_pool.unplug_all.assert_called_once()
+
 
 class CaptureLifecycleTests(unittest.TestCase):
     def test_capture_owns_buffer_during_motion(self):

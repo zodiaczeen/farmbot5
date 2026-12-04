@@ -73,6 +73,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     public static final String EXTRA_TARGET = "target";
     public static final String EXTRA_QUALITY = "quality";
     public static final String EXTRA_FPS = "fps";
+    public static final String EXTRA_GAMING_MODE = "gaming_mode";
+    public static final String EXTRA_GAMING_SEAT = "gaming_seat";
 
     private SurfaceView surfaceView;
     private volatile Surface activeSurface;
@@ -98,8 +100,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private int videoHeight = 1080;
     private volatile boolean copyingToPhone = false;
     private Button copyBtnRef;
-    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef, fitModeBtnRef, touchModeBtnRef;
+    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef, fitModeBtnRef, touchModeBtnRef, vpadBtnRef, seatsBtnRef;
     private LinearLayout psStrip, kbBar, vkbRowsBox;
+    private FrameLayout virtualPadOverlay;
+    private boolean gamingMode = false;
+    private volatile int gamingSeat = 0;
+    private volatile boolean isAdminUser = true;
+    private volatile boolean allowGamingBuddy = true;
+    private boolean virtualPadVisible = false;
     private EditText kbInput;
     private boolean vkbShift = false;
     private boolean vkbSymbols = false;
@@ -194,6 +202,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 currentQuality = "1080".equals(q) ? "1080u" : q;
             }
             if (f >= 15 && f <= 60) currentFps = f;
+            gamingMode = getIntent().getBooleanExtra(EXTRA_GAMING_MODE, false);
+            gamingSeat = getIntent().getIntExtra(EXTRA_GAMING_SEAT, 0);
         }
 
         FrameLayout root = new FrameLayout(this);
@@ -207,12 +217,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         surfaceView.setOnHoverListener(this::handleSurfaceHover);
         root.addView(surfaceView, svLp);
 
+        buildVirtualGamepadOverlay(root);
         buildHudOverlay(root);
         buildPhotoshopStrip(root);
         buildKeyboardBar(root);
         setContentView(root);
         enterImmersive();
         loadSessionPermissions();
+        if (gamingMode) {
+            announceGamingControllerReady();
+        }
     }
 
     private int dp(int v) {
@@ -388,6 +402,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         zoomResetBtn.setVisibility(View.GONE);
         zoomResetBtn.setOnClickListener(v -> resetViewportZoom());
         hudBar.addView(zoomResetBtn);
+
+        vpadBtnRef = hudBtn("🎮 Pad", Color.parseColor("#251D38"));
+        vpadBtnRef.setOnClickListener(v -> toggleVirtualGamepad());
+        seatsBtnRef = hudBtn("Seats", Color.parseColor("#2D2246"));
+        seatsBtnRef.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
+        seatsBtnRef.setOnClickListener(v -> showSeatHotSwapDialog());
+        hudBar.addView(hudPairRow(vpadBtnRef, seatsBtnRef));
 
         Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
         bBack.setOnClickListener(v -> sendKey("back"));
@@ -981,9 +1002,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 String role = j.optString("role", "control");
                 JSONObject p = j.optJSONObject("perms");
                 boolean isAdmin = "control".equals(role) || (p != null && p.optBoolean("admin", false));
+                isAdminUser = isAdmin;
                 allowPcControl = isAdmin || (p != null && p.optBoolean("pc_control", false));
                 allowBotControl = isAdmin || (p != null && p.optBoolean("bot_control", false));
                 allowFiles = isAdmin || (p != null && p.optBoolean("files", false));
+                allowGamingBuddy = isAdmin || (p != null && p.optBoolean("gaming_buddy", false));
+                JSONObject gr = j.optJSONObject("gaming_room");
+                if (gr != null && gr.optBoolean("active", false)) {
+                    int s = gr.optInt("my_seat", gamingSeat);
+                    if (s >= 0) gamingSeat = s;
+                }
                 java.util.List<String> lans = new java.util.ArrayList<>();
                 org.json.JSONArray arr = j.optJSONArray("lan_urls");
                 if (arr != null) {
@@ -1016,8 +1044,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (ld2BtnRef != null) ld2BtnRef.setVisibility(allowBotControl ? View.VISIBLE : View.GONE);
                     if (copyBtnRef != null) copyBtnRef.setVisibility(allowFiles ? View.VISIBLE : View.GONE);
                     if (vaultBtnRef != null) vaultBtnRef.setVisibility(allowFiles ? View.VISIBLE : View.GONE);
-                    if (penModeBtnRef != null) penModeBtnRef.setVisibility(allowPcControl ? View.VISIBLE : View.GONE);
-                    if (psToggleBtnRef != null) psToggleBtnRef.setVisibility(allowPcControl ? View.VISIBLE : View.GONE);
+                    if (penModeBtnRef != null) penModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (psToggleBtnRef != null) psToggleBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (touchModeBtnRef != null) touchModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (kbToggleBtnRef != null) kbToggleBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (seatsBtnRef != null) seatsBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
                     if (!allowBotControl && currentTarget.startsWith("emu:")) {
                         switchStream("monitor:0", currentQuality);
                     }
@@ -1464,7 +1495,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (port <= 0) port = tls ? 443 : 80;
                 String wsPath = "/ws/stream?target=" + URLEncoder.encode(currentTarget, "UTF-8")
                     + "&quality=" + URLEncoder.encode(currentQuality, "UTF-8")
-                    + "&fps=" + currentFps + "&codec=" + preferredCodec;
+                    + "&fps=" + currentFps + "&codec=" + preferredCodec
+                    + (gamingMode ? "&gaming=1" : "");
 
                 if (tls) {
                     SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
@@ -1556,8 +1588,27 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         try {
                             JSONObject j = new JSONObject(new String(frame.data, StandardCharsets.UTF_8));
                             if ("open_keyboard".equals(j.optString("type"))) {
-                                uiHandler.post(() -> showKeyboardBar());
+                                if (!gamingMode) uiHandler.post(() -> showKeyboardBar());
                                 continue;
+                            }
+                            if ("rumble".equals(j.optString("type"))) {
+                                triggerPhoneRumble(j.optInt("large", 0), j.optInt("small", 0));
+                                continue;
+                            }
+                            if ("gaming_room_update".equals(j.optString("type")) || "gaming_room_start".equals(j.optString("type"))) {
+                                JSONObject rmObj = j.optJSONObject("room");
+                                if (rmObj != null) {
+                                    // Refresh our seat from PC session snapshot if swapped live!
+                                    loadSessionPermissions();
+                                }
+                                continue;
+                            }
+                            if ("gaming_room_ended".equals(j.optString("type")) && gamingMode && !isAdminUser) {
+                                uiHandler.post(() -> {
+                                    Toast.makeText(NativeConsoleActivity.this, "Host ended the Gaming Room", Toast.LENGTH_LONG).show();
+                                    finish();
+                                });
+                                break;
                             }
                             if ("stream_info".equals(j.optString("type"))) {
                                 String cName = j.optString("codec", "h264").toLowerCase(Locale.US);
@@ -1704,9 +1755,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                             frames++;
                                         } else {
                                             // WAN (Cellular 4G/5G): absorb radio bursts smoothly one frame per VSync!
+                                            // In Gaming Mode, use ultra-tight catch-up thresholds for minimum input-to-pixel delay!
                                             int backlog = packetQueue.size();
-                                            if (backlog >= 10) {
-                                                // Large cellular stall (>160ms): catch up smoothly by dropping stale queued outputs
+                                            int dropThresh = gamingMode ? 6 : 10;
+                                            int accelThresh = gamingMode ? 2 : 4;
+                                            if (backlog >= dropThresh) {
+                                                // Large cellular stall: catch up cleanly by dropping stale queued outputs
                                                 int latest = outIdx;
                                                 while (true) {
                                                     int nextIdx = dec.dequeueOutputBuffer(info, 0);
@@ -1725,8 +1779,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                 if (nextRenderNs == 0L || (nowNs - nextRenderNs) > framePeriodNs * 3L) {
                                                     nextRenderNs = nowNs;
                                                 }
-                                                // Gently accelerate (13ms/frame) if 4..9 frames buffered, exact 16.67ms otherwise
-                                                long stepNs = (backlog >= 4) ? ((framePeriodNs * 78L) / 100L) : framePeriodNs;
+                                                long stepNs = (backlog >= accelThresh) ? ((framePeriodNs * 75L) / 100L) : framePeriodNs;
                                                 long waitNs = nextRenderNs - nowNs;
                                                 if (waitNs > 1_500_000L && waitNs <= framePeriodNs * 2L) {
                                                     try {
@@ -1743,8 +1796,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                             final int fps = Math.round(frames * 1000f / (now - stamp));
                                             final int cw = videoWidth;
                                             final int ch = videoHeight;
+                                            final String seatPrefix = gamingMode
+                                                ? (gamingSeat > 0 ? ("🎮 P" + gamingSeat + " · ") : "🎮 SPEC · ")
+                                                : "";
                                             uiHandler.post(() -> {
-                                                hudBadge.setText(String.format(Locale.US, "%s · %s · %d FPS · %dx%d", linkTag, encTag, fps, cw, ch));
+                                                hudBadge.setText(String.format(Locale.US, "%s%s · %s · %d FPS · %dx%d", seatPrefix, linkTag, encTag, fps, cw, ch));
                                                 hudBadge.setTextColor(badgeColor);
                                             });
                                             frames = 0;
@@ -2018,6 +2074,20 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private boolean handleSurfaceTouch(View v, MotionEvent ev) {
+        // Gaming Mode / Gaming Buddy: locked Fullscreen No-Touch (gamepad only — zero accidental clicks!)
+        if (gamingMode) {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN && ev.getRawX() < dp(52)) {
+                leftEdgePullActive = true;
+                leftEdgeStartX = ev.getRawX();
+            } else if (act == MotionEvent.ACTION_MOVE && leftEdgePullActive && (ev.getRawX() - leftEdgeStartX) > dp(22)) {
+                leftEdgePullActive = false;
+                showHudBar(true);
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                leftEdgePullActive = false;
+            }
+            return true;
+        }
         boolean canControl = currentTarget.startsWith("monitor:") ? allowPcControl : allowBotControl;
         if (!canControl) return true;
         int w = v.getWidth();
@@ -2372,9 +2442,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void sendGamepadState(boolean immediate) {
-        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return;
+        if (!currentTarget.startsWith("monitor:") || (!allowPcControl && !allowGamingBuddy)) return;
         long now = System.currentTimeMillis();
-        if (!immediate && (now - lastGpSendMs) < 8L) return; // Up to 120 Hz analog polling!
+        if (!immediate && (now - lastGpSendMs) < 4L) return; // Up to 250 Hz zero-delay analog polling!
         lastGpSendMs = now;
         try {
             JSONObject j = new JSONObject();
@@ -2392,7 +2462,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (currentTarget.startsWith("monitor:") && allowPcControl && isGamepadSource(event.getSource())) {
+        if (currentTarget.startsWith("monitor:") && (allowPcControl || allowGamingBuddy) && isGamepadSource(event.getSource())) {
             int kc = event.getKeyCode();
             boolean down = (event.getAction() == KeyEvent.ACTION_DOWN);
             boolean up = (event.getAction() == KeyEvent.ACTION_UP);
@@ -2420,7 +2490,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent ev) {
-        if (currentTarget.startsWith("monitor:") && allowPcControl
+        if (currentTarget.startsWith("monitor:") && (allowPcControl || allowGamingBuddy)
                 && ev.getAction() == MotionEvent.ACTION_MOVE
                 && (ev.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
             gpLx = deadzone(ev.getAxisValue(MotionEvent.AXIS_X));
@@ -2451,6 +2521,259 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             return true;
         }
         return super.dispatchGenericMotionEvent(ev);
+    }
+
+    // ==================== GAMING ROOM: VIRTUAL XBOX PAD, RUMBLE & SEAT HOT-SWAP ====================
+
+    private String detectPhysicalGamepadName() {
+        try {
+            for (int id : InputDevice.getDeviceIds()) {
+                InputDevice dev = InputDevice.getDevice(id);
+                if (dev == null) continue;
+                int src = dev.getSources();
+                if ((src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+                        || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+                    return dev.getName() != null ? dev.getName() : "Bluetooth Gamepad";
+                }
+            }
+        } catch (Exception ignored) {}
+        return "";
+    }
+
+    private void announceGamingControllerReady() {
+        final String phys = detectPhysicalGamepadName();
+        // Auto-show translucent On-Screen Virtual Xbox Pad if player has no physical Bluetooth/USB-C gamepad!
+        if (phys.isEmpty()) {
+            virtualPadVisible = true;
+            if (virtualPadOverlay != null) virtualPadOverlay.setVisibility(View.VISIBLE);
+            if (vpadBtnRef != null) vpadBtnRef.setBackground(pillBg(Color.parseColor("#6D28D9"), Color.parseColor("#4C3B6E"), 8));
+        }
+        new Thread(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("controller_type", phys.isEmpty() ? "touch_pad" : "physical");
+                body.put("controller_name", phys.isEmpty() ? "On-Screen Xbox Pad" : phys);
+                body.put("ready", true);
+                FarmBotApi.postJson(NativeConsoleActivity.this, "/api/gaming/ready", body);
+            } catch (Exception ignored) {}
+        }, "FarmBot6-GameReady").start();
+    }
+
+    private void toggleVirtualGamepad() {
+        virtualPadVisible = !virtualPadVisible;
+        if (virtualPadOverlay != null) {
+            virtualPadOverlay.setVisibility(virtualPadVisible ? View.VISIBLE : View.GONE);
+        }
+        if (vpadBtnRef != null) {
+            vpadBtnRef.setBackground(pillBg(
+                Color.parseColor(virtualPadVisible ? "#6D28D9" : "#251D38"),
+                Color.parseColor("#4C3B6E"), 8));
+        }
+    }
+
+    private void triggerPhoneRumble(int largeMotor, int smallMotor) {
+        int strength = Math.max(largeMotor, smallMotor);
+        if (strength <= 12) return;
+        try {
+            android.os.Vibrator vib = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (vib == null || !vib.hasVibrator()) return;
+            long durMs = largeMotor > 120 ? 110L : 55L;
+            int amp = Math.max(20, Math.min(255, strength));
+            if (Build.VERSION.SDK_INT >= 26) {
+                vib.vibrate(android.os.VibrationEffect.createOneShot(durMs, amp));
+            } else {
+                vib.vibrate(durMs);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void showSeatHotSwapDialog() {
+        new Thread(() -> {
+            try {
+                JSONObject rm = FarmBotApi.getJson(NativeConsoleActivity.this, "/api/gaming/room");
+                org.json.JSONArray players = rm.optJSONArray("players");
+                if (players == null || players.length() == 0) {
+                    uiHandler.post(() -> Toast.makeText(NativeConsoleActivity.this, "No players in Gaming Room", Toast.LENGTH_SHORT).show());
+                    return;
+                }
+                final String[] labels = new String[players.length()];
+                final String[] devIds = new String[players.length()];
+                final int[] curSeats = new int[players.length()];
+                for (int i = 0; i < players.length(); i++) {
+                    JSONObject p = players.optJSONObject(i);
+                    devIds[i] = p.optString("id", "");
+                    curSeats[i] = p.optInt("seat", 0);
+                    String sTag = curSeats[i] > 0 ? ("P" + curSeats[i]) : "Spectator";
+                    labels[i] = sTag + " · " + p.optString("name", "Player");
+                }
+                uiHandler.post(() -> new android.app.AlertDialog.Builder(NativeConsoleActivity.this)
+                    .setTitle("Hot-Swap Xbox Controller Seat")
+                    .setItems(labels, (d, which) -> {
+                        final String targetDev = devIds[which];
+                        final String[] seatChoices = new String[]{"Xbox P1", "Xbox P2", "Xbox P3", "Xbox P4", "Spectator (Watch)"};
+                        final int[] seatVals = new int[]{1, 2, 3, 4, 0};
+                        new android.app.AlertDialog.Builder(NativeConsoleActivity.this)
+                            .setTitle("Assign " + labels[which])
+                            .setItems(seatChoices, (d2, sw) -> new Thread(() -> {
+                                try {
+                                    JSONObject body = new JSONObject();
+                                    body.put("device_id", targetDev);
+                                    body.put("seat", seatVals[sw]);
+                                    FarmBotApi.postJson(NativeConsoleActivity.this, "/api/gaming/assign-seat", body);
+                                    loadSessionPermissions();
+                                    uiHandler.post(() -> Toast.makeText(NativeConsoleActivity.this, "Swapped to " + seatChoices[sw], Toast.LENGTH_SHORT).show());
+                                } catch (Exception e) {
+                                    uiHandler.post(() -> Toast.makeText(NativeConsoleActivity.this, "Swap failed: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                                }
+                            }).start())
+                            .show();
+                    })
+                    .show());
+            } catch (Exception e) {
+                uiHandler.post(() -> Toast.makeText(NativeConsoleActivity.this, "Room error: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+            }
+        }, "FarmBot6-Seats").start();
+    }
+
+    private View makeVpadButton(String label, int fillColor, int sizeDp, final int bit, final int triggerKind) {
+        TextView tv = new TextView(this);
+        tv.setText(label);
+        tv.setTextColor(Color.WHITE);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeDp >= 48 ? 15 : 11);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(pillBg(fillColor, Color.parseColor("#88FFFFFF"), sizeDp / 2));
+        tv.setOnTouchListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            boolean down = (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN);
+            boolean up = (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP || act == MotionEvent.ACTION_CANCEL);
+            if (!down && !up) return true;
+            if (down) {
+                v.setAlpha(1.0f);
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                if (triggerKind == 1) gpLt = 1.0f;
+                else if (triggerKind == 2) gpRt = 1.0f;
+                else gpButtons |= bit;
+            } else {
+                v.setAlpha(0.75f);
+                if (triggerKind == 1) gpLt = 0.0f;
+                else if (triggerKind == 2) gpRt = 0.0f;
+                else gpButtons &= ~bit;
+            }
+            sendGamepadState(true);
+            return true;
+        });
+        tv.setAlpha(0.75f);
+        return tv;
+    }
+
+    private void buildVirtualGamepadOverlay(FrameLayout root) {
+        virtualPadOverlay = new FrameLayout(this);
+        virtualPadOverlay.setVisibility(View.GONE);
+
+        // --- LEFT SIDE: Virtual Analog Stick + LB/LT ---
+        FrameLayout leftStickBase = new FrameLayout(this);
+        int stickSize = dp(126);
+        leftStickBase.setBackground(pillBg(Color.parseColor("#44141022"), Color.parseColor("#88A78BFA"), 63));
+        final View nub = new View(this);
+        int nubSize = dp(46);
+        nub.setBackground(pillBg(Color.parseColor("#CC7C3AED"), Color.parseColor("#FFFFFFFF"), 23));
+        leftStickBase.addView(nub, new FrameLayout.LayoutParams(nubSize, nubSize, Gravity.CENTER));
+        leftStickBase.setOnTouchListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            float cx = v.getWidth() * 0.5f;
+            float cy = v.getHeight() * 0.5f;
+            float maxR = Math.max(1f, (v.getWidth() - nubSize) * 0.5f);
+            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                nub.setTranslationX(0f);
+                nub.setTranslationY(0f);
+                gpLx = 0f;
+                gpLy = 0f;
+                sendGamepadState(true);
+                return true;
+            }
+            float dx = ev.getX() - cx;
+            float dy = ev.getY() - cy;
+            float dist = (float) Math.hypot(dx, dy);
+            if (dist > maxR) {
+                dx = dx * maxR / dist;
+                dy = dy * maxR / dist;
+            }
+            nub.setTranslationX(dx);
+            nub.setTranslationY(dy);
+            gpLx = Math.max(-1f, Math.min(1f, dx / maxR));
+            gpLy = Math.max(-1f, Math.min(1f, dy / maxR));
+            sendGamepadState(false);
+            return true;
+        });
+        FrameLayout.LayoutParams lsLp = new FrameLayout.LayoutParams(stickSize, stickSize, Gravity.START | Gravity.BOTTOM);
+        lsLp.leftMargin = dp(44);
+        lsLp.bottomMargin = dp(24);
+        virtualPadOverlay.addView(leftStickBase, lsLp);
+
+        // Top-Left Shoulders (LT / LB)
+        LinearLayout leftSh = new LinearLayout(this);
+        leftSh.setOrientation(LinearLayout.HORIZONTAL);
+        View ltBtn = makeVpadButton("LT", Color.parseColor("#661E293B"), 40, 0, 1);
+        View lbBtn = makeVpadButton("LB", Color.parseColor("#661E293B"), 40, 1 << 8, 0);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(dp(56), dp(34));
+        shLp.rightMargin = dp(8);
+        leftSh.addView(ltBtn, shLp);
+        leftSh.addView(lbBtn, new LinearLayout.LayoutParams(dp(56), dp(34)));
+        FrameLayout.LayoutParams lshLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.TOP);
+        lshLp.leftMargin = dp(44);
+        lshLp.topMargin = dp(18);
+        virtualPadOverlay.addView(leftSh, lshLp);
+
+        // --- RIGHT SIDE: Xbox ABXY Diamond + RB/RT ---
+        FrameLayout abxyBox = new FrameLayout(this);
+        int boxSz = dp(156);
+        int bSz = dp(52);
+        View bY = makeVpadButton("Y", Color.parseColor("#99D97706"), 52, 1 << 15, 0);
+        View bA = makeVpadButton("A", Color.parseColor("#9916A34A"), 52, 1 << 12, 0);
+        View bX = makeVpadButton("X", Color.parseColor("#992563EB"), 52, 1 << 14, 0);
+        View bB = makeVpadButton("B", Color.parseColor("#99DC2626"), 52, 1 << 13, 0);
+        abxyBox.addView(bY, new FrameLayout.LayoutParams(bSz, bSz, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        abxyBox.addView(bA, new FrameLayout.LayoutParams(bSz, bSz, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        abxyBox.addView(bX, new FrameLayout.LayoutParams(bSz, bSz, Gravity.START | Gravity.CENTER_VERTICAL));
+        abxyBox.addView(bB, new FrameLayout.LayoutParams(bSz, bSz, Gravity.END | Gravity.CENTER_VERTICAL));
+        FrameLayout.LayoutParams abLp = new FrameLayout.LayoutParams(boxSz, boxSz, Gravity.END | Gravity.BOTTOM);
+        abLp.rightMargin = dp(24);
+        abLp.bottomMargin = dp(16);
+        virtualPadOverlay.addView(abxyBox, abLp);
+
+        // Top-Right Shoulders (RB / RT)
+        LinearLayout rightSh = new LinearLayout(this);
+        rightSh.setOrientation(LinearLayout.HORIZONTAL);
+        View rbBtn = makeVpadButton("RB", Color.parseColor("#661E293B"), 40, 1 << 9, 0);
+        View rtBtn = makeVpadButton("RT", Color.parseColor("#661E293B"), 40, 0, 2);
+        LinearLayout.LayoutParams rshItem = new LinearLayout.LayoutParams(dp(56), dp(34));
+        rshItem.rightMargin = dp(8);
+        rightSh.addView(rbBtn, rshItem);
+        rightSh.addView(rtBtn, new LinearLayout.LayoutParams(dp(56), dp(34)));
+        FrameLayout.LayoutParams rshLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.TOP);
+        rshLp.rightMargin = dp(24);
+        rshLp.topMargin = dp(18);
+        virtualPadOverlay.addView(rightSh, rshLp);
+
+        // Center-Bottom: Back / Start
+        LinearLayout midBtns = new LinearLayout(this);
+        midBtns.setOrientation(LinearLayout.HORIZONTAL);
+        View backBtn = makeVpadButton("BACK", Color.parseColor("#66312E81"), 34, 1 << 5, 0);
+        View startBtn = makeVpadButton("START", Color.parseColor("#66312E81"), 34, 1 << 4, 0);
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(dp(58), dp(28));
+        mLp.rightMargin = dp(12);
+        midBtns.addView(backBtn, mLp);
+        midBtns.addView(startBtn, new LinearLayout.LayoutParams(dp(58), dp(28)));
+        FrameLayout.LayoutParams midFrameLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        midFrameLp.bottomMargin = dp(14);
+        virtualPadOverlay.addView(midBtns, midFrameLp);
+
+        root.addView(virtualPadOverlay, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
     }
 
     @Override

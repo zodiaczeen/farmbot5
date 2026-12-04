@@ -237,6 +237,11 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void openGamingConsole(String target, String quality, int fps, int seat) {
+            runOnUiThread(() -> launchGamingConsole(target, quality, fps, seat));
+        }
+
+        @JavascriptInterface
         public void wakePc() {
             runOnUiThread(() -> triggerWakePc());
         }
@@ -534,6 +539,16 @@ public class MainActivity extends Activity {
         if (target != null && !target.isEmpty()) i.putExtra(NativeConsoleActivity.EXTRA_TARGET, target);
         if (quality != null && !quality.isEmpty()) i.putExtra(NativeConsoleActivity.EXTRA_QUALITY, quality);
         i.putExtra(NativeConsoleActivity.EXTRA_FPS, fps > 0 ? fps : 60);
+        startActivity(i);
+    }
+
+    private void launchGamingConsole(String target, String quality, int fps, int seat) {
+        Intent i = new Intent(this, NativeConsoleActivity.class);
+        if (target != null && !target.isEmpty()) i.putExtra(NativeConsoleActivity.EXTRA_TARGET, target);
+        if (quality != null && !quality.isEmpty()) i.putExtra(NativeConsoleActivity.EXTRA_QUALITY, quality);
+        i.putExtra(NativeConsoleActivity.EXTRA_FPS, fps > 0 ? fps : 60);
+        i.putExtra(NativeConsoleActivity.EXTRA_GAMING_MODE, true);
+        i.putExtra(NativeConsoleActivity.EXTRA_GAMING_SEAT, seat);
         startActivity(i);
     }
 

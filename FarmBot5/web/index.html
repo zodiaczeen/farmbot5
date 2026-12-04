@@ -53,6 +53,7 @@
       <p id="viewOnlyBanner" class="panel" hidden>View-only device · screen viewing is available; controls and files are disabled.</p>
       <nav id="nav" aria-label="Primary">
         <button data-page="pcoverview" class="active">Overview</button>
+        <button data-page="gamingroom">🎮 Gaming Room</button>
         <button data-page="desktop">Live Console</button>
         <button data-page="previews">All 4 Live</button>
         <button data-page="pcfiles">PC Files</button>
@@ -63,6 +64,119 @@
         <button data-page="logs">Logs</button>
         <button data-page="diagnostics">Diagnostics</button>
       </nav>
+
+      <!-- GAMING ROOM (SINGLE PLAYER & 2-4 PLAYER LOCAL MULTIPLAYER CO-OP) -->
+      <section id="gamingroom" class="page" hidden>
+        <div class="heading">
+          <div>
+            <small>CLOUD CO-OP · ZERO-DELAY XINPUT · SHARED 60 FPS NVENC</small>
+            <h1>🎮 Gaming Room</h1>
+          </div>
+          <div class="actions">
+            <span id="grStatusTag" class="tag">Idle</span>
+            <button id="grEnterFsBtn" type="button" hidden>🎮 Enter Game Fullscreen (60 FPS)</button>
+            <button id="grRefreshBtn" class="secondary" type="button">Refresh</button>
+          </div>
+        </div>
+
+        <div id="grBuddyHero" class="panel stack" hidden>
+          <div class="heading">
+            <div>
+              <small>GAMING BUDDY ACCESS · SCREEN + CONTROLLER ONLY</small>
+              <h2 id="grBuddyTitle">Waiting for Host to open Gaming Room...</h2>
+            </div>
+            <span id="grBuddySeatBadge" class="tag">Seat: —</span>
+          </div>
+          <p id="grBuddyHint" class="small-note">Connect your Bluetooth/USB-C controller or use the built-in On-Screen Virtual Xbox Pad once in fullscreen.</p>
+          <div class="actions">
+            <button id="grReadyBtn" type="button">🎮 Ready / Detect Controller</button>
+            <button id="grBuddyJoinFsBtn" class="accent-outline" type="button">🎮 Join Game Fullscreen (60 FPS)</button>
+          </div>
+        </div>
+
+        <div class="accounts">
+          <!-- LEFT COLUMN: ADMIN ROOM SETUP & GAME LAUNCHER -->
+          <div id="grAdminPanel" class="panel stack">
+            <div class="heading">
+              <div><small>HOST CONTROLS</small><h2>Session &amp; Game Launcher</h2></div>
+            </div>
+            <div class="toolbar" style="flex-wrap:wrap;gap:6px;">
+              <select id="grModeSelect">
+                <option value="multiplayer" selected>Local Multiplayer (2–4 Controllers)</option>
+                <option value="single">Single Player (1 Controller)</option>
+              </select>
+              <select id="grSlotsSelect">
+                <option value="1">1 Xbox Controller</option>
+                <option value="2" selected>2 Xbox Controllers (1v1 + Spectators)</option>
+                <option value="3">3 Xbox Controllers</option>
+                <option value="4">4 Xbox Controllers</option>
+              </select>
+              <select id="grMonitorSelect">
+                <option value="monitor:1" selected>Monitor 2 (Locked Fullscreen · No Touch)</option>
+                <option value="monitor:0">Monitor 1 (Primary · No Touch)</option>
+              </select>
+            </div>
+            <label class="checkbox-inline"><input id="grNoTouchLock" type="checkbox" checked>Lock Fullscreen No-Touch (Gamepad Only — prevents accidental clicks)</label>
+            <div class="actions" style="flex-wrap:wrap;">
+              <button id="grOpenRoomBtn" type="button">1. Open Room &amp; Plug Controllers</button>
+              <button id="grPrepPadsBtn" class="secondary" type="button">Re-Plug Xbox Controllers</button>
+              <button id="grStartGameBtn" class="accent-outline" type="button" hidden>2. Launch Game &amp; Lock Fullscreen</button>
+              <button id="grEndRoomBtn" class="danger secondary" type="button" hidden>End Session</button>
+            </div>
+            <p id="grControllerStatus" class="hint-line">Controllers: click "Open Room &amp; Plug Controllers" first so Mortal Kombat / FIFA detects all players before launch.</p>
+
+            <hr style="border:0;border-top:1px solid var(--line);margin:8px 0;">
+            <div class="heading">
+              <div><small>PINNED GAMES &amp; PC BROWSER</small><h2>Select Game (.exe / .lnk / Steam)</h2></div>
+              <button id="grToggleBrowserBtn" class="secondary small-btn" type="button">Browse PC Files</button>
+            </div>
+            <div id="grSelectedGameLine" class="small-note">No game selected yet (you can also launch any game manually on Monitor 2).</div>
+            <div id="grLibraryList" class="stack"></div>
+
+            <div id="grFileBrowserBox" class="panel stack" hidden style="margin-top:6px;">
+              <div class="toolbar" style="gap:6px;">
+                <button id="grBrowseUpBtn" class="secondary small-btn" type="button">↑ Up</button>
+                <span id="grBrowsePath" class="small-note" style="flex:1;overflow:hidden;text-overflow:ellipsis;">Drives</span>
+              </div>
+              <div id="grBrowseList" class="stack" style="max-height:220px;overflow:auto;"></div>
+            </div>
+          </div>
+
+          <!-- RIGHT COLUMN: LIVE PLAYER LOBBY, SEAT HOT-SWAP & GAMING BUDDY QR SHARE -->
+          <div class="panel stack">
+            <div class="heading">
+              <div><small>PRE-GAME CONTROLLER LOBBY &amp; SEAT HOT-SWAP</small><h2>Players &amp; Xbox Slots</h2></div>
+              <button id="grSelfReadyBtn" class="secondary small-btn" type="button">🎮 Mark Me Ready</button>
+            </div>
+            <p class="small-note">For 3 friends playing a 1v1 game (e.g. Mortal Kombat): keep 2 Xbox Slots plugged in, let P3 watch live at 60 FPS, and hot-swap P3 → P2 between rounds with zero game restart!</p>
+            <div id="grPlayersList" class="stack"></div>
+
+            <div id="grInviteSection" class="stack" style="margin-top:10px;border-top:1px solid var(--line);padding-top:10px;">
+              <strong>🎮 Invite Gaming Buddy (Screen + Controller Only)</strong>
+              <div class="toolbar" style="flex-wrap:wrap;gap:6px;">
+                <input id="grBuddyLabel" placeholder="Friend name (e.g. Friend Y)" value="Gaming Buddy">
+                <select id="grBuddyMins">
+                  <option value="60">1 hour</option>
+                  <option value="240" selected>4 hours</option>
+                  <option value="720">12 hours</option>
+                  <option value="0">Unlimited</option>
+                </select>
+                <button id="grCreateBuddyInviteBtn" type="button">Generate Buddy QR &amp; Link</button>
+              </div>
+              <div id="grBuddyInviteBox" class="qr-card" hidden>
+                <div id="grBuddyInviteQr" class="qr-svg-wrap"></div>
+                <div class="qr-meta">
+                  <strong id="grBuddyInviteTitle">Gaming Buddy Invite Ready</strong>
+                  <p id="grBuddyInviteLink" class="small-note"></p>
+                  <div class="actions">
+                    <button id="grCopyBuddyLinkBtn" class="small-btn" type="button">Copy 1-Tap Link</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
 
       <!-- PC OVERVIEW (DEFAULT HOME DASHBOARD) -->
       <section id="pcoverview" class="page">
@@ -485,6 +599,7 @@
               <label class="checkbox-inline"><input id="guestPermPc" type="checkbox">Control PC Screen</label>
               <label class="checkbox-inline"><input id="guestPermBot" type="checkbox">Control CoC Bot</label>
               <label class="checkbox-inline"><input id="guestPermFiles" type="checkbox">Browse &amp; Copy PC Files</label>
+              <label class="checkbox-inline"><input id="guestPermGaming" type="checkbox">🎮 Gaming Buddy (Game Screen + Controller Only)</label>
             </div>
             <div class="actions">
               <button id="createViewInvite" type="button">Generate Guest QR &amp; Key</button>

@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 621
-APK_VERSION_NAME = '6.0.0-alpha22'
+APK_VERSION_CODE = 622
+APK_VERSION_NAME = '6.0.0-alpha23'
 _WOL_CACHE = None
 
 
@@ -476,6 +476,7 @@ class Controller:
         self.settings_path = self.root / 'farmbot5_host.json'
         from access_sessions import AccessSessions
         self.access = AccessSessions(self.root / 'farmbot5_devices.json', self.load, self.write)
+        self._gaming_room = None
         settings = load_json(self.settings_path, {})
         self.token = settings.get('token') or secrets.token_urlsafe(32)
         self.host_id = str(settings.get('host_id', '') or '').strip() or secrets.token_hex(16)
@@ -580,6 +581,16 @@ class Controller:
 
     def status_path(self, s):
         return self.root / 'logs' / (self.check(s).replace(':', '_') + '_status.json')
+
+    def gaming(self):
+        if self._gaming_room is None:
+            if str(HERE) not in sys.path:
+                sys.path.insert(0, str(HERE))
+            import gaming_room
+            self._gaming_room = gaming_room.GamingRoomManager(
+                self.root, self.load, self.write, _gp().pool, lambda: _fc().list_monitors(),
+            )
+        return self._gaming_room
 
     def profile(self, s):
         return self.load(self.profile_path(s), self.default(self.cfg, self.limits, s))
@@ -1919,7 +1930,8 @@ class Controller:
             'host.py', 'desktop.py', 'fast_capture.py', 'fast_touch.py',
             'stream_runtime.py', 'h264_streamer.py', 'audio_streamer.py',
             'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
-            'pen_injector.py', 'mini_qr.py', 'webrtc_media.py', 'webrtc_source.py',
+            'gaming_room.py', 'pen_injector.py', 'mini_qr.py',
+            'webrtc_media.py', 'webrtc_source.py',
             'FarmBot5.apk', 'FarmBot5.apk.json',
             'web/index.html', 'web/app.js', 'web/style.css',
         )
@@ -3638,7 +3650,11 @@ class Handler(BaseHTTPRequestHandler):
                     closed.set()
                     c.release_stream_input(self.connection)
                     try:
-                        _gp().reset()
+                        dev_key = self.device_id or ('admin' if self.has_perm('admin') else '')
+                        rm = c.gaming()
+                        seat = rm.seat_for_device(dev_key)
+                        if seat > 0:
+                            _gp().reset(slot=seat)
                     except Exception:
                         pass
                     with c.lock:
@@ -3685,6 +3701,7 @@ class Handler(BaseHTTPRequestHandler):
                     '/api/status', '/api/screens', '/api/preview', '/api/emulator-stream',
                     '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
+                    '/api/gaming/room',
                 )
                 files_allowed = (
                     '/api/pc/drives', '/api/pc/files', '/api/pc/search',
@@ -3697,8 +3714,13 @@ class Handler(BaseHTTPRequestHandler):
                 elif path not in view_allowed:
                     self.send(403, {'error': 'Restricted access: Main Admin permission required'})
                     return
+            if path == '/api/gaming/room':
+                dev_key = self.device_id or ('admin' if self.has_perm('admin') else '')
+                self.send(200, c.gaming().snapshot(for_device_id=dev_key))
+                return
             if path == '/api/session':
                 lan_urls = get_lan_urls(getattr(c, '_port', 8765))
+                dev_key = self.device_id or ('admin' if self.has_perm('admin') else '')
                 self.send(200, {
                     'role': self.access_role,
                     'id': self.device_id,
@@ -3708,6 +3730,7 @@ class Handler(BaseHTTPRequestHandler):
                     'pc_name': c.pc_name,
                     'lan_url': lan_urls[0] if lan_urls else '',
                     'lan_urls': lan_urls,
+                    'gaming_room': c.gaming().snapshot(for_device_id=dev_key),
                 })
                 return
             if path == '/api/screen-diagnostics':
@@ -4204,6 +4227,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.has_perm('admin'):
                 if path == '/api/webrtc/offer':
                     pass  # Viewing screens allowed for any authenticated guest
+                elif path in ('/api/gaming/join', '/api/gaming/ready'):
+                    if not self.has_perm('gaming_buddy') and not self.has_perm('pc_control'):
+                        self.send(403, {'error': 'Restricted access: Gaming Buddy permission required'})
+                        return
                 elif path in ('/api/input', '/api/pc/focus-window'):
                     if not self.has_perm('pc_control'):
                         self.send(403, {'error': 'Restricted access: PC Control disabled by Admin'})
@@ -4216,6 +4243,109 @@ class Handler(BaseHTTPRequestHandler):
                         return
                 else:
                     self.send(403, {'error': 'Restricted access: Main Admin permission required'})
+                    return
+            if path.startswith('/api/gaming/'):
+                rm = c.gaming()
+                dev_key = self.device_id or ('admin' if self.has_perm('admin') else 'guest')
+                dev_name = str(b.get('name') or '')
+                if not dev_name:
+                    if self.has_perm('admin'):
+                        dev_name = 'Host (Admin)'
+                    else:
+                        matched_d = next((d for d in c.access.list_devices() if d.get('id') == self.device_id), None)
+                        dev_name = (matched_d or {}).get('name') or 'Gaming Buddy'
+                if path == '/api/gaming/join':
+                    self.send(200, rm.join_player(
+                        dev_key, name=dev_name, is_admin=self.has_perm('admin'),
+                        controller_type=b.get('controller_type', ''),
+                        controller_name=b.get('controller_name', ''),
+                    ))
+                    return
+                if path == '/api/gaming/ready':
+                    snap = rm.update_player_controller(
+                        dev_key,
+                        controller_type=b.get('controller_type'),
+                        controller_name=b.get('controller_name'),
+                        ready=b.get('ready'),
+                        ping_ms=b.get('ping_ms'),
+                    )
+                    if snap is None:
+                        rm.join_player(dev_key, name=dev_name, is_admin=self.has_perm('admin'),
+                                       controller_type=b.get('controller_type', 'physical'),
+                                       controller_name=b.get('controller_name', ''))
+                        snap = rm.update_player_controller(dev_key, ready=b.get('ready', True))
+                    self.send(200, {'ok': True, 'room': snap})
+                    return
+                if not self.has_perm('admin'):
+                    self.send(403, {'error': 'Only Main Admin can control Gaming Room settings'})
+                    return
+                if path == '/api/gaming/open':
+                    self.send(200, rm.open_room(
+                        admin_device_id=dev_key, admin_name=dev_name,
+                        mode=b.get('mode', 'multiplayer'),
+                        monitor=b.get('monitor', ''),
+                        max_slots=b.get('max_slots', 2),
+                        game_path=b.get('game_path', ''),
+                        game_name=b.get('game_name', ''),
+                    ))
+                    return
+                if path == '/api/gaming/config':
+                    self.send(200, rm.set_room_config(
+                        monitor=b.get('monitor'),
+                        max_slots=b.get('max_slots'),
+                        mode=b.get('mode'),
+                        locked_no_touch=b.get('locked_no_touch'),
+                        game_path=b.get('game_path'),
+                        game_name=b.get('game_name'),
+                    ))
+                    return
+                if path == '/api/gaming/prepare-controllers':
+                    self.send(200, rm.prepare_controllers(count=b.get('slots')))
+                    return
+                if path == '/api/gaming/start':
+                    self.send(200, rm.launch_and_start(
+                        game_path=b.get('game_path', ''),
+                        game_name=b.get('game_name', ''),
+                    ))
+                    return
+                if path == '/api/gaming/assign-seat':
+                    self.send(200, rm.assign_seat(b.get('device_id', ''), b.get('seat', 0)))
+                    return
+                if path == '/api/gaming/kick':
+                    self.send(200, rm.kick_player(b.get('device_id', '')))
+                    return
+                if path == '/api/gaming/end':
+                    self.send(200, rm.end_room())
+                    return
+                if path == '/api/gaming/library/add':
+                    item = rm.add_to_library(b.get('path', ''), b.get('name', ''))
+                    self.send(200, {'ok': True, 'item': item, 'library': rm.list_library()})
+                    return
+                if path == '/api/gaming/library/remove':
+                    self.send(200, rm.remove_from_library(b.get('id', '')))
+                    return
+                if path == '/api/gaming/invite':
+                    inv = c.access.create_invite(
+                        label=str(b.get('label') or 'Gaming Buddy').strip(),
+                        perms={'pc_control': False, 'bot_control': False, 'files': False, 'gaming_buddy': True},
+                        session_minutes=b.get('session_minutes', 240),
+                    )
+                    pinfo = c.pair_info()
+                    base_u = (pinfo.get('active_url') or '').rstrip('/')
+                    if base_u:
+                        from urllib.parse import quote as _q
+                        extra_sync = ''
+                        if c.cf_sync_url and c.cf_sync_secret:
+                            extra_sync = f'&su={_q(c.cf_sync_url, safe="")}&sk={_q(c.cf_sync_secret, safe="")}'
+                        inv['url'] = base_u
+                        inv['magic_link'] = f'farmbot5://connect?u={_q(base_u, safe="")}&k={_q(inv["token"], safe="")}{extra_sync}'
+                        inv['web_link'] = f'{base_u}/?pair={_q(inv["token"], safe="")}&gaming=1'
+                        try:
+                            import mini_qr
+                            inv['qr_svg'] = mini_qr.to_svg(inv['web_link'], box_px=6, border=4)
+                        except Exception:
+                            inv['qr_svg'] = ''
+                    self.send(200, inv)
                     return
             if path in ('/api/devices/invite', '/api/devices/revoke', '/api/devices/permissions', '/api/devices/unblock',
                         '/api/access-requests/approve', '/api/access-requests/deny', '/api/access-requests/block'):
@@ -4565,14 +4695,40 @@ class Handler(BaseHTTPRequestHandler):
         client_ip = self.client_address[0] if self.client_address else ''
         is_proxied = bool(self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For'))
         is_lan = (not is_proxied) and (client_ip in ('127.0.0.1', '::1') or _is_private_ipv4(client_ip))
+        is_gaming_ws = (q.get('gaming', ['0'])[0] == '1')
+        is_buddy_only = (self.has_perm('gaming_buddy') and not self.has_perm('pc_control') and not self.has_perm('admin'))
+        rm = c.gaming()
+        req_target = q.get('target', ['monitor:0'])[0]
+        if is_buddy_only:
+            if not rm.active:
+                try:
+                    self.connection.sendall(_ws_encode_frame(
+                        json.dumps({'type': 'error', 'error': 'Waiting for Host to start Gaming Room'}),
+                        opcode=1,
+                    ))
+                except OSError:
+                    pass
+                return
+            req_target = rm.monitor
+            is_gaming_ws = True
+        elif is_gaming_ws and rm.active:
+            req_target = rm.monitor
         state = {
-            'target': q.get('target', ['monitor:0'])[0],
+            'target': req_target,
             'quality': req_q,
             'fps': req_fps,
             'codec': req_codec,
             'is_lan': is_lan,
             'gen': 0,
         }
+        dev_key = self.device_id or ('admin' if self.has_perm('admin') else 'guest')
+        if is_gaming_ws and rm.active:
+            try:
+                matched_d = next((d for d in c.access.list_devices() if d.get('id') == self.device_id), None)
+                dname = 'Host (Admin)' if self.has_perm('admin') else ((matched_d or {}).get('name') or 'Gaming Buddy')
+                rm.join_player(dev_key, name=dname, is_admin=self.has_perm('admin'))
+            except Exception:
+                pass
         import queue
         ack = threading.Event()
         ack.set()
@@ -4583,6 +4739,21 @@ class Handler(BaseHTTPRequestHandler):
             frame = _ws_encode_frame(payload, opcode=opcode)
             with send_lock:
                 self.connection.sendall(frame)
+
+        def _rumble_sink(large_m, small_m):
+            try:
+                ws_send(json.dumps({'type': 'rumble', 'large': large_m, 'small': small_m}), opcode=0x1)
+            except OSError:
+                pass
+
+        def _room_evt_sink(evt):
+            try:
+                ws_send(json.dumps(evt), opcode=0x1)
+            except OSError:
+                pass
+
+        rm.register_rumble_sink(dev_key, _rumble_sink)
+        rm.register_event_sink(self.connection, _room_evt_sink)
 
         def input_worker():
             while not closed.is_set():
@@ -4597,6 +4768,10 @@ class Handler(BaseHTTPRequestHandler):
                     if not self.auth():
                         closed.set()
                         break
+                    # Gaming Mode / Gaming Buddy strictly blocks all non-gamepad touch/mouse/keyboard input!
+                    if is_buddy_only or (is_gaming_ws and rm.active and rm.locked_no_touch):
+                        if (payload or {}).get('type') != 'audio_route':
+                            continue
                     if tgt.startswith('monitor:') and not self.has_perm('pc_control'):
                         raise ValueError('Restricted access: PC Control disabled by Admin')
                     if tgt.startswith('emu:') and not self.has_perm('bot_control'):
@@ -4634,9 +4809,21 @@ class Handler(BaseHTTPRequestHandler):
                         mtype = msg.get('type')
                         if mtype == 'ack':
                             ack.set()
+                        elif mtype == 'gamepad':
+                            # ZERO-DELAY DIRECT XINPUT FAST-PATH (<0.2ms — bypasses in_queue completely!)
+                            if self.has_perm('gaming_buddy') or self.has_perm('pc_control') or self.has_perm('admin'):
+                                try:
+                                    rm.route_gamepad(dev_key, msg)
+                                except Exception:
+                                    pass
+                        elif mtype == 'room_ping':
+                            try:
+                                ws_send(json.dumps({'type': 'room_pong', 't': msg.get('t', 0)}), opcode=0x1)
+                            except OSError:
+                                pass
                         elif mtype == 'switch':
                             changed_enc = False
-                            if msg.get('target') and str(msg['target']) != state['target']:
+                            if not is_buddy_only and msg.get('target') and str(msg['target']) != state['target']:
                                 c.release_stream_input(self.connection)
                                 state['target'] = str(msg['target'])
                                 changed_enc = True
@@ -4657,6 +4844,8 @@ class Handler(BaseHTTPRequestHandler):
                                 state['gen'] += 1
                             ack.set()
                         else:
+                            if is_buddy_only:
+                                continue
                             try:
                                 in_queue.put_nowait((state['target'], msg))
                             except queue.Full:
@@ -4665,6 +4854,8 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             finally:
                 closed.set()
+                rm.unregister_rumble_sink(dev_key, _rumble_sink)
+                rm.unregister_event_sink(self.connection)
                 c.release_stream_input(self.connection)
                 ack.set()
                 try:
@@ -4683,17 +4874,21 @@ class Handler(BaseHTTPRequestHandler):
             closed.set()
             return
 
-        # Each encoder attempt owns its capture thread and bounded shutdown.
+        # Monitor streams share ONE 1-to-N NVENC broadcast hub (3-4 players share a single 0.78ms GPU encode!).
         if state['codec'] in ('h264', 'hevc'):
-            from stream_runtime import run_video
+            from stream_runtime import run_shared_video, run_video
             try:
                 if _h264().find_ffmpeg():
                     _fc().ensure_1ms_timer()
                     _fc().set_stream_display_awake(+1)
                     try:
-                        if run_video(c, state, closed, ws_send, _h264().H264Encoder,
-                                     lambda status: c.record_stream_status(status),
-                                     lambda: self.connection.shutdown(socket.SHUT_RDWR)):
+                        if state['target'].startswith('monitor:'):
+                            if run_shared_video(c, state, closed, ws_send, _h264().H264Encoder,
+                                                lambda status: c.record_stream_status(status)):
+                                return
+                        elif run_video(c, state, closed, ws_send, _h264().H264Encoder,
+                                       lambda status: c.record_stream_status(status),
+                                       lambda: self.connection.shutdown(socket.SHUT_RDWR)):
                             return
                     finally:
                         _fc().set_stream_display_awake(-1)

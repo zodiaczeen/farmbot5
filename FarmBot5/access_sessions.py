@@ -5,8 +5,9 @@ import secrets
 import threading
 import time
 
-ADMIN_PERMS = {'pc_control': True, 'bot_control': True, 'files': True, 'admin': True}
-VIEW_ONLY_PERMS = {'pc_control': False, 'bot_control': False, 'files': False, 'admin': False}
+ADMIN_PERMS = {'pc_control': True, 'bot_control': True, 'files': True, 'gaming_buddy': True, 'admin': True}
+VIEW_ONLY_PERMS = {'pc_control': False, 'bot_control': False, 'files': False, 'gaming_buddy': False, 'admin': False}
+GAMING_BUDDY_PERMS = {'pc_control': False, 'bot_control': False, 'files': False, 'gaming_buddy': True, 'admin': False}
 
 
 def normalize_guest_perms(raw):
@@ -15,6 +16,7 @@ def normalize_guest_perms(raw):
         'pc_control': bool(src.get('pc_control', False)),
         'bot_control': bool(src.get('bot_control', False)),
         'files': bool(src.get('files', False)),
+        'gaming_buddy': bool(src.get('gaming_buddy', False)),
         'admin': False,  # Guests can never escalate to admin
     }
 
@@ -73,7 +75,10 @@ class AccessSessions:
             self._prune()
             clean_perms = normalize_guest_perms(perms)
             has_any_ctrl = clean_perms['pc_control'] or clean_perms['bot_control'] or clean_perms['files']
-            role = 'guest' if has_any_ctrl else 'view'
+            if clean_perms['gaming_buddy'] and not has_any_ctrl:
+                role = 'gaming_buddy'
+            else:
+                role = 'guest' if has_any_ctrl else 'view'
             token = secrets.token_urlsafe(32)
             expires_at = time.time() + 900  # 15 min to redeem once
             ttl_sec = self._ttl_seconds(session_minutes=session_minutes, session_hours=session_hours)
@@ -157,7 +162,10 @@ class AccessSessions:
                 raise ValueError('Access request not found or already handled')
             clean_perms = normalize_guest_perms(perms)
             has_any = clean_perms['pc_control'] or clean_perms['bot_control'] or clean_perms['files']
-            role = 'guest' if has_any else 'view'
+            if clean_perms['gaming_buddy'] and not has_any:
+                role = 'gaming_buddy'
+            else:
+                role = 'guest' if has_any else 'view'
             ttl_sec = self._ttl_seconds(session_minutes=session_minutes)
             credential = secrets.token_urlsafe(32)
             digest = hashlib.sha256(credential.encode()).hexdigest()
