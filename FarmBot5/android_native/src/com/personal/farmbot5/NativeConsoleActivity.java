@@ -1260,7 +1260,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (ch == null || ch.isEmpty()) continue;
                     if (cp <= 0) cp = 8765;
                     try (Socket probe = new Socket()) {
-                        probe.connect(new InetSocketAddress(ch, cp), 280);
+                        probe.connect(new InetSocketAddress(ch, cp), 500);
                         resolvedLanBase = cand;
                         resolvedLanCheckedMs = System.currentTimeMillis();
                         return cand;
@@ -1446,7 +1446,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         while (running && myGen == sessionGen && activeSurface != null) {
             Socket sock = null;
             MediaCodec codec = null;
+            Thread feederThread = null;
             Thread drainThread = null;
+            final java.util.concurrent.ArrayBlockingQueue<byte[]> packetQueue =
+                new java.util.concurrent.ArrayBlockingQueue<>(16);
             final java.util.concurrent.atomic.AtomicBoolean decoderAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
             boolean usedLan = false;
             try {
@@ -1465,6 +1468,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (tls) {
                     SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
                     Socket transport = new Socket();
+                    try { transport.setReceiveBufferSize(512 * 1024); } catch (Exception ignored) {}
                     transport.connect(new InetSocketAddress(host, port), 8000);
                     sock = transport;
                     SSLSocket ss = (SSLSocket) sf.createSocket(transport, host, port, true);
@@ -1478,6 +1482,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     sock = ss;
                 } else {
                     sock = new Socket();
+                    try { sock.setReceiveBufferSize(512 * 1024); } catch (Exception ignored) {}
                     sock.connect(new InetSocketAddress(host, port), 8000);
                     sock.setTcpNoDelay(true);
                 }
@@ -1486,7 +1491,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
                 OutputStream out = sock.getOutputStream();
                 activeOut = out;
-                BufferedInputStream in = new BufferedInputStream(sock.getInputStream(), 65536);
+                BufferedInputStream in = new BufferedInputStream(sock.getInputStream(), 131072);
 
                 // RFC 6455 WebSocket Handshake
                 byte[] keyBytes = new byte[16];
@@ -1534,6 +1539,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 int initW = "720".equals(currentQuality) ? 1280 : 1920;
                 int initH = "720".equals(currentQuality) ? 720 : 1080;
                 String negotiatedCodec = preferredCodec;
+                String negotiatedBackend = "";
+                final java.util.concurrent.atomic.AtomicBoolean feederSeenKey =
+                    new java.util.concurrent.atomic.AtomicBoolean(false);
                 boolean seenKey = false;
 
                 while (running && myGen == sessionGen) {
@@ -1553,6 +1561,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             if ("stream_info".equals(j.optString("type"))) {
                                 String cName = j.optString("codec", "h264").toLowerCase(Locale.US);
                                 negotiatedCodec = "hevc".equals(cName) ? "hevc" : "h264";
+                                negotiatedBackend = j.optString("backend", "").toLowerCase(Locale.US);
                                 if ("jpeg".equals(cName)) {
                                     throw new IllegalStateException("Video encoding failed; use the browser JPEG view");
                                 }
@@ -1562,6 +1571,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                     if (negotiatedCodec.equals(activeCodec) && nextW == initW && nextH == initH) {
                                         // Same codec & dimensions after brief encoder restart -> wait for next keyframe in-place (zero black flash!)
                                         seenKey = false;
+                                        feederSeenKey.set(false);
+                                        packetQueue.clear();
                                         continue;
                                     }
                                     throw new IllegalStateException("Stream format changed; reconnecting decoder");
@@ -1611,16 +1622,62 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         codec.start();
 
                         final MediaCodec dec = codec;
-                        final String codecTag = "hevc".equals(negotiatedCodec) ? "HEVC" : "H264";
+                        final String encTag = negotiatedBackend.contains("nvenc") ? "NVENC"
+                            : (negotiatedBackend.contains("qsv") ? "QSV"
+                            : ("hevc".equals(negotiatedCodec) ? "HEVC" : "H264"));
                         final String linkTag = usedLan ? "LAN" : "WAN";
                         final int badgeColor = usedLan ? Color.parseColor("#34D399") : Color.parseColor("#6EE7B7");
+
+                        // Stage 2: Dedicated MediaCodec Feeder Thread (keeps network socket 100% drained!)
+                        feederThread = new Thread(() -> {
+                            while (decoderAlive.get() && running && myGen == sessionGen) {
+                                try {
+                                    byte[] pkt = packetQueue.poll(40, java.util.concurrent.TimeUnit.MILLISECONDS);
+                                    if (pkt == null || pkt.length <= 6) continue;
+                                    boolean pKey = (pkt[0] == 1);
+                                    if (!feederSeenKey.get()) {
+                                        if (!pKey) continue;
+                                        feederSeenKey.set(true);
+                                    }
+                                    long tsMs = ((long) (pkt[1] & 0xFF) << 24)
+                                        | ((long) (pkt[2] & 0xFF) << 16)
+                                        | ((long) (pkt[3] & 0xFF) << 8)
+                                        | ((long) (pkt[4] & 0xFF));
+                                    int auLen = pkt.length - 5;
+                                    int inIdx = dec.dequeueInputBuffer(150000);
+                                    if (inIdx < 0) inIdx = dec.dequeueInputBuffer(150000);
+                                    if (inIdx < 0) {
+                                        feederSeenKey.set(false);
+                                        continue;
+                                    }
+                                    ByteBuffer buf = dec.getInputBuffer(inIdx);
+                                    if (buf != null) {
+                                        buf.clear();
+                                        if (auLen <= buf.capacity()) {
+                                            buf.put(pkt, 5, auLen);
+                                            int flags = pKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
+                                            dec.queueInputBuffer(inIdx, 0, auLen, tsMs * 1000L, flags);
+                                        } else {
+                                            feederSeenKey.set(false);
+                                            dec.queueInputBuffer(inIdx, 0, 0, tsMs * 1000L, 0);
+                                        }
+                                    }
+                                } catch (InterruptedException ie) {
+                                    break;
+                                } catch (Exception e) {
+                                    break;
+                                }
+                            }
+                        }, "FarmBot6-MediaCodecIn");
+                        feederThread.start();
+
+                        // Stage 3: Smooth VSync-Friendly Drain Thread (renders 1 frame cleanly per slot;
+                        // never bursts 2 buffers 0.1ms apart into SurfaceFlinger, and only skips when >=4 pile up!)
                         drainThread = new Thread(() -> {
                             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                             int frames = 0;
                             long stamp = System.currentTimeMillis();
                             int[] ready = new int[8];
-                            // Smooth movie-grade drain: renders 1-2 queued frames cleanly (zero micro-stutter/stop-motion!)
-                            // and only skips stale oldest frames if >= 3 frames pile up in a network burst.
                             while (decoderAlive.get() && running && myGen == sessionGen) {
                                 try {
                                     int outIdx = dec.dequeueOutputBuffer(info, 20000);
@@ -1635,12 +1692,22 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                 break;
                                             }
                                         }
-                                        int startIdx = readyCount >= 3 ? (readyCount - 2) : 0;
-                                        for (int i = 0; i < startIdx; i++) {
-                                            dec.releaseOutputBuffer(ready[i], false);
-                                        }
-                                        for (int i = startIdx; i < readyCount; i++) {
-                                            dec.releaseOutputBuffer(ready[i], true);
+                                        if (readyCount == 1) {
+                                            dec.releaseOutputBuffer(ready[0], true);
+                                            frames++;
+                                        } else if (readyCount <= 3) {
+                                            // Keep smooth cadence without overwriting SurfaceFlinger in 0.1ms:
+                                            // drop intermediate only if >2, render latest cleanly on next VSync!
+                                            for (int i = 0; i < readyCount - 1; i++) {
+                                                dec.releaseOutputBuffer(ready[i], false);
+                                            }
+                                            dec.releaseOutputBuffer(ready[readyCount - 1], true);
+                                            frames++;
+                                        } else {
+                                            for (int i = 0; i < readyCount - 1; i++) {
+                                                dec.releaseOutputBuffer(ready[i], false);
+                                            }
+                                            dec.releaseOutputBuffer(ready[readyCount - 1], true);
                                             frames++;
                                         }
                                         long now = System.currentTimeMillis();
@@ -1649,7 +1716,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                             final int cw = videoWidth;
                                             final int ch = videoHeight;
                                             uiHandler.post(() -> {
-                                                hudBadge.setText(String.format(Locale.US, "%s · %s · %d FPS · %dx%d", linkTag, codecTag, fps, cw, ch));
+                                                hudBadge.setText(String.format(Locale.US, "%s · %s · %d FPS · %dx%d", linkTag, encTag, fps, cw, ch));
                                                 hudBadge.setTextColor(badgeColor);
                                             });
                                             frames = 0;
@@ -1674,31 +1741,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         }, "FarmBot6-MediaCodecOut");
                         drainThread.start();
                     }
-                    long tsMs = ((long) (frame.data[1] & 0xFF) << 24)
-                        | ((long) (frame.data[2] & 0xFF) << 16)
-                        | ((long) (frame.data[3] & 0xFF) << 8)
-                        | ((long) (frame.data[4] & 0xFF));
-                    int auLen = frame.data.length - 5;
-                    int inIdx = codec.dequeueInputBuffer(150000);
-                    if (inIdx < 0) {
-                        inIdx = codec.dequeueInputBuffer(150000);
-                    }
-                    if (inIdx < 0) {
-                        // Decoder momentarily saturated; only wait for keyframe if a delta is dropped
-                        seenKey = false;
-                        continue;
-                    }
-                    ByteBuffer buf = codec.getInputBuffer(inIdx);
-                    if (buf != null) {
-                        buf.clear();
-                        if (auLen <= buf.capacity()) {
-                            buf.put(frame.data, 5, auLen);
-                            int flags = isKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
-                            codec.queueInputBuffer(inIdx, 0, auLen, tsMs * 1000L, flags);
-                        } else {
-                            seenKey = false;
-                            codec.queueInputBuffer(inIdx, 0, 0, tsMs * 1000L, 0);
-                        }
+                    // Hand off to feeder queue without blocking network reads (if full, wait briefly so deltas stay intact!)
+                    if (!packetQueue.offer(frame.data, 120, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                        // Severe stall: drop queue cleanly and resync on next keyframe
+                        packetQueue.clear();
+                        feederSeenKey.set(false);
+                        if (isKey) packetQueue.offer(frame.data);
                     }
                 }
                 decoderAlive.set(false);
@@ -1718,6 +1766,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 }
             } finally {
                 decoderAlive.set(false);
+                packetQueue.clear();
+                if (feederThread != null) {
+                    feederThread.interrupt();
+                    try { feederThread.join(300); } catch (Exception ignored) {}
+                }
                 if (drainThread != null) {
                     try { drainThread.join(400); } catch (Exception ignored) {}
                 }

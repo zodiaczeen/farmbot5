@@ -109,23 +109,23 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         quality = state['quality']
         is_hevc = (state['codec'] == 'hevc')
         is_lan = bool(state.get('is_lan', False))
-        # Direct LAN has zero Cloudflare proxy hop -> Blu-ray bitrate!
-        # WAN/Cloudflare uses smooth low-delay bitrate to prevent TCP HoL movie stop-motion!
+        # Direct Wi-Fi 6 LAN has zero Cloudflare hop -> Blu-ray 14 Mbps HEVC clarity!
+        # WAN/Cloudflare uses smooth intra-refresh NVENC bitrate to prevent TCP HoL movie stop-motion!
         if is_lan:
             presets = {
-                '360': (640, 360, 500 if is_hevc else 650),
-                '720': (1280, 720, 3200 if is_hevc else 4500),
-                '1080': (1920, 1080, 5500 if is_hevc else 7500),
-                '1080u': (1920, 1080, 8000 if is_hevc else 11000),
+                '360': (640, 360, 600 if is_hevc else 800),
+                '720': (1280, 720, 4500 if is_hevc else 6000),
+                '1080': (1920, 1080, 9000 if is_hevc else 12000),
+                '1080u': (1920, 1080, 14000 if is_hevc else 18000),
             }
         else:
             presets = {
                 '360': (640, 360, 450 if is_hevc else 550),
-                '720': (1280, 720, 2000 if is_hevc else 2800),
-                '1080': (1920, 1080, 3400 if is_hevc else 4800),
-                '1080u': (1920, 1080, 4800 if is_hevc else 6500),
+                '720': (1280, 720, 2400 if is_hevc else 3400),
+                '1080': (1920, 1080, 4200 if is_hevc else 5800),
+                '1080u': (1920, 1080, 6000 if is_hevc else 8000),
             }
-        w, h, kbps = presets.get(quality, (1920, 1080, 3400 if is_hevc else 4800))
+        w, h, kbps = presets.get(quality, (1920, 1080, 4200 if is_hevc else 5800))
         stop = threading.Event()
         enc = None
         threads = []
@@ -135,8 +135,12 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         }
         slot = CaptureSlot(lambda: ctrl.fast_stream_bgra(target), stop, 1.0 / fps)
         try:
-            enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
-                                  codec=state['codec'], force_software=failures > 0)
+            try:
+                enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
+                                      codec=state['codec'], force_software=failures > 0, is_lan=is_lan)
+            except TypeError:
+                enc = encoder_factory(w, h, fps=fps, bitrate_kbps=kbps,
+                                      codec=state['codec'], force_software=failures > 0)
             send(json.dumps({'type': 'stream_info', 'codec': enc.active_codec,
                              'codec_string': 'avc1.64002a' if enc.active_codec == 'h264' else '',
                              'backend': enc.backend, 'width': w, 'height': h,

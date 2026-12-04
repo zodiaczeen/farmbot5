@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 618
-APK_VERSION_NAME = '6.0.0-alpha19'
+APK_VERSION_CODE = 619
+APK_VERSION_NAME = '6.0.0-alpha20'
 _WOL_CACHE = None
 
 
@@ -4466,6 +4466,7 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.sendall(resp.encode('ascii'))
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
         except OSError:
             pass
         self.close_connection = True
@@ -4532,6 +4533,7 @@ class Handler(BaseHTTPRequestHandler):
         self.connection.sendall(resp.encode('ascii'))
         try:
             self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 512 * 1024)
         except OSError:
             pass
         self.close_connection = True

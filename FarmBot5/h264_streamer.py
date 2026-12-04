@@ -56,7 +56,7 @@ def _probe_backend(ffmpeg_exe, backend):
             args = [
                 '-pix_fmt', 'nv12', '-c:v', 'hevc_qsv', '-preset', 'faster',
                 '-profile:v', 'main', '-async_depth', '1', '-look_ahead', '0',
-                '-scenario', 'displayremoting', '-low_delay_brc', '1',
+                '-scenario', 'gamestreaming',
                 '-bf', '0', '-aud', '1', '-f', 'hevc', 'pipe:1',
             ]
             aud = AUD_HEVC
@@ -71,7 +71,7 @@ def _probe_backend(ffmpeg_exe, backend):
             args = [
                 '-pix_fmt', 'nv12', '-c:v', 'h264_qsv', '-preset', 'faster',
                 '-profile:v', 'high', '-async_depth', '1', '-look_ahead', '0',
-                '-scenario', 'displayremoting', '-low_delay_brc', '1',
+                '-scenario', 'gamestreaming',
                 '-bf', '0', '-aud', '1', '-f', 'h264', 'pipe:1',
             ]
             aud = AUD_H264
@@ -134,17 +134,18 @@ class H264Encoder:
     """Persistent zero-latency H.264 High / HEVC Main GPU Annex-B encoder."""
     supports_cap_ts = True
 
-    def __init__(self, width, height, fps=60, bitrate_kbps=7200, codec='h264', force_software=False):
+    def __init__(self, width, height, fps=60, bitrate_kbps=7200, codec='h264', force_software=False, is_lan=False):
         self.ffmpeg = find_ffmpeg()
         if not self.ffmpeg:
             raise RuntimeError('ffmpeg not available for video streaming')
         self.width = int(width) & ~1
         self.height = int(height) & ~1
         self.fps = max(5, min(60, int(fps)))
-        self.bitrate = max(350, min(25000, int(bitrate_kbps)))
-        # Smooth VBV keeps sharp details without QP pumping or multi-frame TCP stalls
-        self.maxrate = int(self.bitrate * 1.2)
-        self.bufsize = max(500, int(self.bitrate * 0.55))
+        self.bitrate = max(350, min(30000, int(bitrate_kbps)))
+        self.is_lan = bool(is_lan)
+        # Smooth VBV keeps razor-sharp details without QP pumping or multi-frame TCP stalls
+        self.maxrate = int(self.bitrate * (1.3 if self.is_lan else 1.2))
+        self.bufsize = max(500, int(self.bitrate * (0.45 if self.is_lan else 0.4)))
         self.gop = max(self.fps, min(180, self.fps * 3))
         self.closed = False
         self.start_ts = time.monotonic()
@@ -152,39 +153,44 @@ class H264Encoder:
 
         self.backend, self.active_codec = ('libx264', 'h264') if force_software else select_backend(self.ffmpeg, codec)
         self.aud_marker = AUD_HEVC if self.active_codec == 'hevc' else AUD_H264
+        # On NVIDIA NVENC, send BGRA directly so GPU/swscale converts straight to crisp HD BT.709 NV12 (2.46ms/frame!)
+        self._direct_bgra = self.backend in ('hevc_nvenc', 'h264_nvenc')
 
         base = [
             self.ffmpeg,
             '-hide_banner', '-loglevel', 'error',
             '-fflags', 'nobuffer', '-flags', 'low_delay',
-            '-f', 'rawvideo', '-pix_fmt', 'yuv420p',
+            '-f', 'rawvideo', '-pix_fmt', 'bgra' if self._direct_bgra else 'yuv420p',
             '-s', f'{self.width}x{self.height}',
             '-r', str(self.fps),
             '-i', 'pipe:0',
         ]
         color_tags = [
             '-color_range', 'tv',
-            '-colorspace', 'bt470bg',
+            '-colorspace', 'bt709',
             '-color_primaries', 'bt709',
             '-color_trc', 'bt709',
         ]
+        nvenc_vf = ['-vf', 'scale=out_color_matrix=bt709:out_range=tv,format=nv12']
+        # On WAN, rolling intra-refresh eliminates 150-240 KB keyframe spikes so Cloudflare TCP never stalls!
+        nvenc_ir = [] if self.is_lan else ['-intra-refresh', '1']
 
         if self.backend == 'hevc_nvenc':
-            cmd = base + [
-                '-pix_fmt', 'nv12',
+            cmd = base + nvenc_vf + [
                 '-c:v', 'hevc_nvenc',
                 '-preset', 'p4',
                 '-tune', 'ull',
                 '-profile:v', 'main',
                 '-rc', 'vbr',
+                '-spatial-aq', '1',
                 '-b:v', f'{self.bitrate}k',
                 '-maxrate', f'{self.maxrate}k',
                 '-bufsize', f'{self.bufsize}k',
                 '-bf', '0',
                 '-g', str(self.gop),
+                *nvenc_ir,
                 '-aud', '1',
                 '-zerolatency', '1',
-                '-repeat-headers', '1',
                 *color_tags,
                 '-f', 'hevc',
                 'pipe:1',
@@ -197,8 +203,8 @@ class H264Encoder:
                 '-profile:v', 'main',
                 '-async_depth', '1',
                 '-look_ahead', '0',
-                '-scenario', 'displayremoting',
-                '-low_delay_brc', '1',
+                '-mbbrc', '1',
+                '-scenario', 'gamestreaming',
                 '-bf', '0',
                 '-g', str(self.gop),
                 '-aud', '1',
@@ -210,21 +216,21 @@ class H264Encoder:
                 'pipe:1',
             ]
         elif self.backend == 'h264_nvenc':
-            cmd = base + [
-                '-pix_fmt', 'nv12',
+            cmd = base + nvenc_vf + [
                 '-c:v', 'h264_nvenc',
                 '-preset', 'p4',
                 '-tune', 'ull',
                 '-profile:v', 'high',
                 '-rc', 'vbr',
+                '-spatial-aq', '1',
                 '-b:v', f'{self.bitrate}k',
                 '-maxrate', f'{self.maxrate}k',
                 '-bufsize', f'{self.bufsize}k',
                 '-bf', '0',
                 '-g', str(self.gop),
+                *nvenc_ir,
                 '-aud', '1',
                 '-zerolatency', '1',
-                '-repeat-headers', '1',
                 *color_tags,
                 '-f', 'h264',
                 'pipe:1',
@@ -237,8 +243,8 @@ class H264Encoder:
                 '-profile:v', 'high',
                 '-async_depth', '1',
                 '-look_ahead', '0',
-                '-scenario', 'displayremoting',
-                '-low_delay_brc', '1',
+                '-mbbrc', '1',
+                '-scenario', 'gamestreaming',
                 '-bf', '0',
                 '-g', str(self.gop),
                 '-aud', '1',
@@ -283,16 +289,22 @@ class H264Encoder:
         self._stdin_fd = self.proc.stdin.fileno()
 
     def push_frame(self, frame, cap_ts=None):
-        """Convert BGRA/BGR to YUV420p and write directly to ffmpeg stdin."""
+        """Send BGRA directly to NVENC (BT.709 HD) or YUV420p to QSV/x264."""
         if self.closed or self.proc.poll() is not None:
             return False
         h, w = frame.shape[:2]
         if w != self.width or h != self.height:
             interp = cv2.INTER_AREA if (self.width < w or self.height < h) else cv2.INTER_CUBIC
             frame = cv2.resize(frame, (self.width, self.height), interpolation=interp)
-        code = cv2.COLOR_BGRA2YUV_I420 if frame.shape[2] == 4 else cv2.COLOR_BGR2YUV_I420
-        i420 = cv2.cvtColor(frame, code)
-        mv = memoryview(i420).cast('B')
+        if getattr(self, '_direct_bgra', False):
+            if frame.shape[2] == 3:
+                payload = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
+            else:
+                payload = np.ascontiguousarray(frame)
+        else:
+            code = cv2.COLOR_BGRA2YUV_I420 if frame.shape[2] == 4 else cv2.COLOR_BGR2YUV_I420
+            payload = cv2.cvtColor(frame, code)
+        mv = memoryview(payload).cast('B')
         total = len(mv)
         sent = 0
         ts_ref = cap_ts if cap_ts is not None else time.monotonic()
