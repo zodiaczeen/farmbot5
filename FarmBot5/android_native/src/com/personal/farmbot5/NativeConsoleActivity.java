@@ -27,10 +27,13 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 
 import org.json.JSONObject;
 
@@ -76,8 +79,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private int videoHeight = 1080;
     private volatile boolean copyingToPhone = false;
     private Button copyBtnRef;
-    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef;
-    private LinearLayout psStrip;
+    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef;
+    private LinearLayout psStrip, kbBar;
+    private EditText kbInput;
     private boolean penOnlyMode = false;
     private boolean psStripVisible = false;
     private boolean altHeld = false;
@@ -86,6 +90,20 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private long lastHoverSendMs = 0L;
     private int multiFingerMaxCount = 0;
     private long multiFingerDownMs = 0L;
+    // Mobile touchscreen gestures: pinch-zoom, 2-finger pan/scroll, double-tap
+    private float viewScale = 1.0f;
+    private float viewPanX = 0f;
+    private float viewPanY = 0f;
+    private boolean multiGestureActive = false;
+    private boolean multiMoved = false;
+    private boolean pinching = false;
+    private float prevPinchSpan = 0f;
+    private float prevMidX = 0f;
+    private float prevMidY = 0f;
+    private float scrollAccumY = 0f;
+    private long lastTapMs = 0L;
+    private float lastTapX = -1000f;
+    private float lastTapY = -1000f;
     private volatile boolean allowPcControl = true;
     private volatile boolean allowBotControl = true;
     private volatile boolean allowFiles = true;
@@ -138,6 +156,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         buildHudOverlay(root);
         buildPhotoshopStrip(root);
+        buildKeyboardBar(root);
         setContentView(root);
         enterImmersive();
         loadSessionPermissions();
@@ -244,6 +263,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         vaultBtnRef.setOnClickListener(v -> openPhoneVault("vault"));
         hudBar.addView(vaultBtnRef);
 
+        kbToggleBtnRef = hudBtn("KB", Color.parseColor("#251D38"));
+        kbToggleBtnRef.setOnClickListener(v -> toggleKeyboardBar());
+        hudBar.addView(kbToggleBtnRef);
+
+        zoomResetBtn = hudBtn("1.0×", Color.parseColor("#0E7490"));
+        zoomResetBtn.setVisibility(View.GONE);
+        zoomResetBtn.setOnClickListener(v -> resetViewportZoom());
+        hudBar.addView(zoomResetBtn);
+
         Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
         bBack.setOnClickListener(v -> sendKey("back"));
         hudBar.addView(bBack);
@@ -251,6 +279,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         Button bHome = hudBtn("Home", Color.parseColor("#251D38"));
         bHome.setOnClickListener(v -> sendKey("home"));
         hudBar.addView(bHome);
+
+        appsBtnRef = hudBtn("Apps", Color.parseColor("#251D38"));
+        appsBtnRef.setOnClickListener(v -> sendKey("recents"));
+        hudBar.addView(appsBtnRef);
 
         Button bHide = hudBtn("Hide", Color.parseColor("#251D38"));
         bHide.setOnClickListener(v -> {
@@ -350,6 +382,129 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL);
         slp.leftMargin = dp(8);
         root.addView(psStrip, slp);
+    }
+
+    private void buildKeyboardBar(FrameLayout root) {
+        kbBar = new LinearLayout(this);
+        kbBar.setOrientation(LinearLayout.HORIZONTAL);
+        kbBar.setGravity(Gravity.CENTER_VERTICAL);
+        kbBar.setBackground(pillBg(Color.parseColor("#EE140F21"), Color.parseColor("#6D44D5"), 12));
+        kbBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        kbBar.setVisibility(View.GONE);
+
+        kbInput = new EditText(this);
+        kbInput.setHint("Type text to PC...");
+        kbInput.setHintTextColor(Color.parseColor("#A699BA"));
+        kbInput.setTextColor(Color.WHITE);
+        kbInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        kbInput.setSingleLine(true);
+        kbInput.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        kbInput.setBackground(pillBg(Color.parseColor("#241B38"), Color.parseColor("#4C3B6E"), 8));
+        kbInput.setPadding(dp(10), dp(6), dp(10), dp(6));
+        kbInput.setOnEditorActionListener((v, actionId, event) -> {
+            sendKbText(true);
+            return true;
+        });
+        kbBar.addView(kbInput, new LinearLayout.LayoutParams(dp(220), ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        Button bSend = hudBtn("Send", Color.parseColor("#7544D5"));
+        bSend.setOnClickListener(v -> sendKbText(false));
+        kbBar.addView(bSend);
+
+        Button bEnt = hudBtn("Enter", Color.parseColor("#251D38"));
+        bEnt.setOnClickListener(v -> sendKey("enter"));
+        kbBar.addView(bEnt);
+
+        Button bBksp = hudBtn("⌫", Color.parseColor("#251D38"));
+        bBksp.setOnClickListener(v -> sendKey("backspace"));
+        kbBar.addView(bBksp);
+
+        Button bEsc = hudBtn("Esc", Color.parseColor("#251D38"));
+        bEsc.setOnClickListener(v -> sendKey("esc"));
+        kbBar.addView(bEsc);
+
+        Button bClose = hudBtn("✕", Color.parseColor("#251D38"));
+        bClose.setOnClickListener(v -> hideKeyboardBar());
+        kbBar.addView(bClose);
+
+        FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        klp.bottomMargin = dp(10);
+        root.addView(kbBar, klp);
+    }
+
+    private void toggleKeyboardBar() {
+        if (kbBar == null) return;
+        if (kbBar.getVisibility() == View.VISIBLE) {
+            hideKeyboardBar();
+        } else {
+            kbBar.setVisibility(View.VISIBLE);
+            kbInput.requestFocus();
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(kbInput, InputMethodManager.SHOW_IMPLICIT);
+        }
+    }
+
+    private void hideKeyboardBar() {
+        if (kbBar != null) kbBar.setVisibility(View.GONE);
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (imm != null && kbInput != null) imm.hideSoftInputFromWindow(kbInput.getWindowToken(), 0);
+        enterImmersive();
+    }
+
+    private void sendKbText(boolean pressEnter) {
+        if (kbInput == null) return;
+        String txt = kbInput.getText().toString();
+        if (!txt.isEmpty()) {
+            try {
+                JSONObject j = new JSONObject();
+                j.put("type", "text");
+                j.put("text", txt);
+                sendJson(j);
+            } catch (Exception ignored) {}
+            kbInput.setText("");
+        }
+        if (pressEnter) sendKey("enter");
+    }
+
+    private void applyViewportTransform() {
+        if (surfaceView == null) return;
+        viewScale = Math.max(1.0f, Math.min(4.0f, viewScale));
+        float maxPanX = surfaceView.getWidth() * (viewScale - 1.0f) * 0.5f;
+        float maxPanY = surfaceView.getHeight() * (viewScale - 1.0f) * 0.5f;
+        viewPanX = Math.max(-maxPanX, Math.min(maxPanX, viewPanX));
+        viewPanY = Math.max(-maxPanY, Math.min(maxPanY, viewPanY));
+        surfaceView.setScaleX(viewScale);
+        surfaceView.setScaleY(viewScale);
+        surfaceView.setTranslationX(viewPanX);
+        surfaceView.setTranslationY(viewPanY);
+        if (zoomResetBtn != null) {
+            if (viewScale > 1.05f) {
+                zoomResetBtn.setText(String.format(Locale.US, "%.1f×", viewScale));
+                zoomResetBtn.setVisibility(View.VISIBLE);
+            } else {
+                zoomResetBtn.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private void resetViewportZoom() {
+        viewScale = 1.0f;
+        viewPanX = 0f;
+        viewPanY = 0f;
+        applyViewportTransform();
+    }
+
+    private void sendScroll(int amount, float nx, float ny) {
+        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return;
+        try {
+            JSONObject j = new JSONObject();
+            j.put("type", "scroll");
+            j.put("amount", Math.max(-12, Math.min(12, amount)));
+            j.put("x", nx);
+            j.put("y", ny);
+            sendJson(j);
+        } catch (Exception ignored) {}
     }
 
     private void loadSessionPermissions() {
@@ -1017,21 +1172,97 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             return true;
         }
 
-        // 2. Two-Finger Undo (Ctrl+Z) & Three-Finger Redo (Ctrl+Shift+Z) on PC screens!
+        // 2. Multi-Finger Mobile Touchscreen Gestures (Pinch-Zoom, 2-Finger Scroll/Pan, 2-Finger Undo, 3-Finger Redo!)
         int act = ev.getActionMasked();
-        if (currentTarget.startsWith("monitor:")) {
-            if (act == MotionEvent.ACTION_DOWN) {
-                multiFingerMaxCount = 1;
-                multiFingerDownMs = System.currentTimeMillis();
-            } else if (act == MotionEvent.ACTION_POINTER_DOWN) {
-                multiFingerMaxCount = Math.max(multiFingerMaxCount, ev.getPointerCount());
-                if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+        if (act == MotionEvent.ACTION_DOWN) {
+            multiFingerMaxCount = 1;
+            multiFingerDownMs = System.currentTimeMillis();
+            multiGestureActive = false;
+            multiMoved = false;
+            pinching = false;
+            scrollAccumY = 0f;
+        } else if (act == MotionEvent.ACTION_POINTER_DOWN) {
+            multiFingerMaxCount = Math.max(multiFingerMaxCount, ev.getPointerCount());
+            multiGestureActive = true;
+            if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+            if (dragging) {
+                // Release single-finger drag cleanly before transitioning to pinch/scroll
+                try {
+                    JSONObject j = new JSONObject();
+                    j.put("type", "pup");
+                    j.put("x", nx);
+                    j.put("y", ny);
+                    j.put("button", "left");
+                    sendJson(j);
+                } catch (Exception ignored) {}
+                dragging = false;
+            }
+            if (ev.getPointerCount() >= 2) {
+                float dx = (ev.getX(0) - ev.getX(1)) * viewScale;
+                float dy = (ev.getY(0) - ev.getY(1)) * viewScale;
+                prevPinchSpan = (float) Math.hypot(dx, dy);
+                prevMidX = ((ev.getX(0) + ev.getX(1)) * 0.5f) * viewScale + viewPanX;
+                prevMidY = ((ev.getY(0) + ev.getY(1)) * 0.5f) * viewScale + viewPanY;
+                scrollAccumY = 0f;
+            }
+            return true;
+        } else if (multiGestureActive && act == MotionEvent.ACTION_MOVE && ev.getPointerCount() >= 2) {
+            float dx = (ev.getX(0) - ev.getX(1)) * viewScale;
+            float dy = (ev.getY(0) - ev.getY(1)) * viewScale;
+            float span = (float) Math.hypot(dx, dy);
+            float midX = ((ev.getX(0) + ev.getX(1)) * 0.5f) * viewScale + viewPanX;
+            float midY = ((ev.getY(0) + ev.getY(1)) * 0.5f) * viewScale + viewPanY;
+            float dSpan = span - prevPinchSpan;
+            float dMidX = midX - prevMidX;
+            float dMidY = midY - prevMidY;
+
+            if (!pinching && Math.abs(dSpan) > dp(16)) {
+                pinching = true;
+                multiMoved = true;
+            }
+            if (pinching && prevPinchSpan > 10f) {
+                float ratio = span / prevPinchSpan;
+                viewScale = Math.max(1.0f, Math.min(4.0f, viewScale * ratio));
+                viewPanX += dMidX;
+                viewPanY += dMidY;
+                applyViewportTransform();
+                prevPinchSpan = span;
+                prevMidX = ((ev.getX(0) + ev.getX(1)) * 0.5f) * viewScale + viewPanX;
+                prevMidY = ((ev.getY(0) + ev.getY(1)) * 0.5f) * viewScale + viewPanY;
                 return true;
-            } else if (act == MotionEvent.ACTION_UP && multiFingerMaxCount >= 2) {
+            }
+            if (Math.hypot(dMidX, dMidY) > dp(6)) {
+                multiMoved = true;
+                if (viewScale > 1.08f) {
+                    // Zoomed in: 2-finger smooth pan around PC screen
+                    viewPanX += dMidX;
+                    viewPanY += dMidY;
+                    applyViewportTransform();
+                    prevMidX = ((ev.getX(0) + ev.getX(1)) * 0.5f) * viewScale + viewPanX;
+                    prevMidY = ((ev.getY(0) + ev.getY(1)) * 0.5f) * viewScale + viewPanY;
+                } else if (currentTarget.startsWith("monitor:")) {
+                    // Normal 1.0x view: 2-finger natural mobile vertical scroll on PC!
+                    scrollAccumY += dMidY;
+                    float step = dp(18);
+                    if (Math.abs(scrollAccumY) >= step) {
+                        int notches = (int) (scrollAccumY / step);
+                        scrollAccumY -= notches * step;
+                        sendScroll(notches * 2, nx, ny);
+                    }
+                    prevMidX = midX;
+                    prevMidY = midY;
+                }
+            }
+            return true;
+        } else if (multiGestureActive && (act == MotionEvent.ACTION_POINTER_UP || act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL)) {
+            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
                 long dur = System.currentTimeMillis() - multiFingerDownMs;
                 int fingers = multiFingerMaxCount;
+                boolean moved = multiMoved;
+                multiGestureActive = false;
                 multiFingerMaxCount = 0;
-                if (dur < 380L) {
+                pinching = false;
+                if (!moved && dur < 380L && currentTarget.startsWith("monitor:")) {
                     if (fingers == 2) {
                         sendHotkey("ctrl", "z");
                         Toast.makeText(this, "Undo (Ctrl+Z)", Toast.LENGTH_SHORT).show();
@@ -1040,8 +1271,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         Toast.makeText(this, "Redo (Ctrl+Shift+Z)", Toast.LENGTH_SHORT).show();
                     }
                 }
-                return true;
             }
+            return true;
         }
 
         // 3. True Palm Rejection: ignore finger/palm touches while S Pen is active OR in Pen Only mode!
@@ -1118,13 +1349,20 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         sendJson(j);
                     } catch (Exception ignored) {}
                 } else if (!longPressTriggered) {
+                    long nowTap = System.currentTimeMillis();
+                    boolean isDoubleTap = currentTarget.startsWith("monitor:")
+                        && (nowTap - lastTapMs) < 280L
+                        && Math.hypot(ev.getX() - lastTapX, ev.getY() - lastTapY) < dp(36);
+                    lastTapMs = isDoubleTap ? 0L : nowTap;
+                    lastTapX = ev.getX();
+                    lastTapY = ev.getY();
                     try {
                         JSONObject j = new JSONObject();
                         j.put("type", "tap");
                         j.put("x", nx);
                         j.put("y", ny);
                         j.put("button", "left");
-                        j.put("clicks", 1);
+                        j.put("clicks", isDoubleTap ? 2 : 1);
                         sendJson(j);
                     } catch (Exception ignored) {}
                 }

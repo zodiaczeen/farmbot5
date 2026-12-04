@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 608
-APK_VERSION_NAME = '6.0.0-alpha9'
+APK_VERSION_CODE = 609
+APK_VERSION_NAME = '6.0.0-alpha10'
 _WOL_CACHE = None
 
 
@@ -2649,8 +2649,9 @@ class Controller:
                 allowed_hotkeys = (
                     ['ctrl', 's'], ['ctrl', 'c'], ['ctrl', 'v'], ['ctrl', 'a'], ['ctrl', 'z'],
                     ['ctrl', 'shift', 'z'], ['ctrl', 'alt', 'z'], ['ctrl', 'shift', 'p'],
-                    ['ctrl', '`'], ['ctrl', '='], ['ctrl', '-'], ['ctrl', '0'],
-                    ['alt', 'tab'], ['alt', 'f4'],
+                    ['ctrl', '`'], ['ctrl', '='], ['ctrl', '-'], ['ctrl', '0'], ['ctrl', 'w'],
+                    ['alt', 'tab'], ['alt', 'f4'], ['alt', 'left'], ['alt', 'right'],
+                    ['win', 'tab'], ['win', 'd'],
                 )
                 if keys not in allowed_hotkeys:
                     raise ValueError('Unsupported shortcut')
@@ -2664,6 +2665,16 @@ class Controller:
             elif kind == 'key':
                 import pyautogui as pg
                 key = body.get('key')
+                # Translate Android mobile navigation buttons seamlessly on Windows PC screens!
+                if key == 'back':
+                    pg.hotkey('alt', 'left')
+                    return
+                if key == 'home':
+                    pg.press('win')
+                    return
+                if key == 'recents':
+                    pg.hotkey('win', 'tab')
+                    return
                 allowed = {
                     'enter', 'esc', 'backspace', 'tab', 'up', 'down', 'left', 'right',
                     'space', 'win', 'f5', 'delete', '[', ']', 'b', 'e', 'h', 'v', 'l', 'x', 'd',

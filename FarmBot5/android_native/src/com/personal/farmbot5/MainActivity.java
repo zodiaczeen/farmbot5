@@ -59,8 +59,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 608;
-    private static final String APP_VERSION_NAME = "6.0.0-alpha9";
+    private static final int APP_VERSION_CODE = 609;
+    private static final String APP_VERSION_NAME = "6.0.0-alpha10";
     private static final String KEY_PROFILES_JSON = "pc_profiles_json";
     private static final String KEY_ACTIVE_PROFILE_ID = "active_pc_profile_id";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
