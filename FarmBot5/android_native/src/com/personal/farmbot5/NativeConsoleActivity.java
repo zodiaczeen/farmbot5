@@ -31,12 +31,14 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
+import android.view.VelocityTracker;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -75,8 +77,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile Surface activeSurface;
     private TextView hudBadge;
     private LinearLayout hudBar;
-    private Button hudToggleBtn;
+    private HorizontalScrollView hudScrollWrap;
+    private Button hudToggleBtn, hudPinBtnRef;
     private boolean hudHidden = false;
+    private boolean hudPinned = false; // false = Auto-Hide (swipe down from top edge to reveal for 4s), true = Permanent
+    private Runnable hudAutoHideRunnable;
+    private boolean topEdgePullActive = false;
+    private float topEdgeStartY = 0f;
 
     private String currentTarget = "emu:emulator-5554";
     private String currentQuality = "1080u";
@@ -96,8 +103,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private String audioRouteMode = "both"; // "both", "phone", "pc", "mute"
     private boolean singleFingerScrollMode = true; // Mobile touchscreen: 1-finger swipe scrolls YouTube/Chrome/WhatsApp!
     private float singleScrollAccumY = 0f;
+    private float singleScrollAccumX = 0f;
     private float singlePrevY = 0f;
+    private float singlePrevX = 0f;
     private boolean singleScrolling = false;
+    private VelocityTracker scrollVelocity;
+    private float flingVelY = 0f;
+    private float flingVelX = 0f;
+    private float flingNx = 0.5f, flingNy = 0.5f;
+    private boolean flingActive = false;
+    private Runnable flingRunnable;
+    private long lastSmoothScrollMs = 0L;
     private volatile boolean audioEnabled = true;
     private volatile boolean audioRunning = false;
     private volatile int audioGen = 0;
@@ -366,36 +382,81 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         appsBtnRef.setOnClickListener(v -> sendKey("recents"));
         hudBar.addView(appsBtnRef);
 
-        Button bHide = hudBtn("Hide", Color.parseColor("#251D38"));
-        bHide.setOnClickListener(v -> {
-            hudHidden = true;
-            hudBar.setVisibility(View.GONE);
-            hudToggleBtn.setVisibility(View.VISIBLE);
+        hudPinBtnRef = hudBtn("Auto", Color.parseColor("#251D38"));
+        hudPinBtnRef.setOnClickListener(v -> {
+            hudPinned = !hudPinned;
+            hudPinBtnRef.setText(hudPinned ? "Pinned" : "Auto");
+            hudPinBtnRef.setBackground(pillBg(
+                Color.parseColor(hudPinned ? "#0E7490" : "#251D38"),
+                Color.parseColor("#4C3B6E"), 8));
+            if (hudPinned) {
+                cancelHudAutoHide();
+                showHudBar(false);
+                Toast.makeText(this, "Top bar: Permanent (Pinned)", Toast.LENGTH_SHORT).show();
+            } else {
+                scheduleHudAutoHide(3000L);
+                Toast.makeText(this, "Top bar: Auto-Hide (swipe down from top edge to reveal)", Toast.LENGTH_SHORT).show();
+            }
         });
-        hudBar.addView(bHide);
+        hudBar.addView(hudPinBtnRef);
 
         Button bExit = hudBtn("Exit", Color.parseColor("#7544D5"));
         bExit.setOnClickListener(v -> finish());
         hudBar.addView(bExit);
 
-        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-        barLp.topMargin = dp(8);
-        barLp.rightMargin = dp(10);
-        root.addView(hudBar, barLp);
-
-        hudToggleBtn = hudBtn("HUD", Color.parseColor("#99140F21"));
-        hudToggleBtn.setVisibility(View.GONE);
-        hudToggleBtn.setOnClickListener(v -> {
-            hudHidden = false;
-            hudToggleBtn.setVisibility(View.GONE);
-            hudBar.setVisibility(View.VISIBLE);
+        hudScrollWrap = new HorizontalScrollView(this);
+        hudScrollWrap.setHorizontalScrollBarEnabled(false);
+        hudScrollWrap.addView(hudBar);
+        // Any touch on the top bar refreshes the auto-hide countdown so it never vanishes mid-tap
+        hudScrollWrap.setOnTouchListener((v, ev) -> {
+            if (!hudPinned) scheduleHudAutoHide(4200L);
+            return false;
         });
-        FrameLayout.LayoutParams togLp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
-        togLp.topMargin = dp(8);
-        togLp.rightMargin = dp(10);
-        root.addView(hudToggleBtn, togLp);
+
+        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        barLp.topMargin = dp(6);
+        barLp.leftMargin = dp(8);
+        barLp.rightMargin = dp(8);
+        root.addView(hudScrollWrap, barLp);
+
+        hudAutoHideRunnable = () -> {
+            if (!hudPinned && hudScrollWrap != null) {
+                hudHidden = true;
+                hudScrollWrap.animate().alpha(0f).translationY(-dp(56)).setDuration(180)
+                    .withEndAction(() -> {
+                        if (hudHidden && hudScrollWrap != null) hudScrollWrap.setVisibility(View.GONE);
+                    }).start();
+            }
+        };
+        // Show briefly on entry, then auto-disappear for clean fullscreen video
+        scheduleHudAutoHide(3500L);
+    }
+
+    private void cancelHudAutoHide() {
+        if (hudAutoHideRunnable != null) uiHandler.removeCallbacks(hudAutoHideRunnable);
+    }
+
+    private void scheduleHudAutoHide(long delayMs) {
+        cancelHudAutoHide();
+        if (!hudPinned && hudAutoHideRunnable != null) {
+            uiHandler.postDelayed(hudAutoHideRunnable, delayMs);
+        }
+    }
+
+    private void showHudBar(boolean autoHideAfter) {
+        if (hudScrollWrap == null) return;
+        hudHidden = false;
+        hudScrollWrap.animate().cancel();
+        hudScrollWrap.setVisibility(View.VISIBLE);
+        hudScrollWrap.setAlpha(0f);
+        hudScrollWrap.setTranslationY(-dp(36));
+        hudScrollWrap.animate().alpha(1f).translationY(0f).setDuration(160).start();
+        if (autoHideAfter && !hudPinned) {
+            scheduleHudAutoHide(4200L);
+        } else {
+            cancelHudAutoHide();
+        }
     }
 
     private Button psBtn(String label, int fill) {
@@ -729,6 +790,59 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             j.put("y", ny);
             sendJson(j);
         } catch (Exception ignored) {}
+    }
+
+    private void sendSmoothScroll(int dyUnits, int dxUnits, float nx, float ny) {
+        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return;
+        if (dyUnits == 0 && dxUnits == 0) return;
+        try {
+            JSONObject j = new JSONObject();
+            j.put("type", "smooth_scroll");
+            j.put("dy", Math.max(-960, Math.min(960, dyUnits)));
+            j.put("dx", Math.max(-960, Math.min(960, dxUnits)));
+            j.put("x", nx);
+            j.put("y", ny);
+            sendJson(j);
+        } catch (Exception ignored) {}
+    }
+
+    private void stopScrollFling() {
+        flingActive = false;
+        flingVelY = 0f;
+        flingVelX = 0f;
+        if (flingRunnable != null) uiHandler.removeCallbacks(flingRunnable);
+    }
+
+    private void startScrollFling(float velYPerSec, float velXPerSec, float nx, float ny) {
+        stopScrollFling();
+        // Convert px/sec into smooth Windows precision wheel units per 16ms frame
+        float scale = 1.0f / Math.max(1f, getResources().getDisplayMetrics().density);
+        flingVelY = velYPerSec * scale * 0.032f;
+        flingVelX = velXPerSec * scale * 0.028f;
+        if (Math.abs(flingVelY) < 8f && Math.abs(flingVelX) < 8f) return;
+        flingNx = nx;
+        flingNy = ny;
+        flingActive = true;
+        flingRunnable = new Runnable() {
+            @Override
+            public void run() {
+                if (!flingActive || !running) return;
+                int dy = Math.round(flingVelY);
+                int dx = Math.round(-flingVelX); // Natural horizontal swipe direction
+                if (Math.abs(dy) >= 4 || Math.abs(dx) >= 4) {
+                    sendSmoothScroll(dy, dx, flingNx, flingNy);
+                }
+                // Realistic Android OverScroller friction decay (~60 Hz)
+                flingVelY *= 0.91f;
+                flingVelX *= 0.90f;
+                if (Math.abs(flingVelY) < 5f && Math.abs(flingVelX) < 5f) {
+                    flingActive = false;
+                    return;
+                }
+                uiHandler.postDelayed(this, 16L);
+            }
+        };
+        uiHandler.postDelayed(flingRunnable, 16L);
     }
 
     private void loadSessionPermissions() {
@@ -1287,39 +1401,24 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                             int frames = 0;
                             long stamp = System.currentTimeMillis();
-                            // Ultra-smooth VSync pacer: 36ms jitter cushion absorbs Cloudflare TCP variance with zero snap-hitches
-                            final long targetJitterNs = 36_000_000L;
-                            final long maxLeadNs = 95_000_000L;
-                            final long minStepNs = 14_000_000L;
-                            boolean clockAnchored = false;
-                            long clockOffsetNs = 0L;
-                            long lastRenderNs = 0L;
+                            // Zero-starvation immediate VSync render (matches scrcpy / Moonlight Low-Latency):
+                            // Never traps scarce KEY_LOW_LATENCY output buffers in future timestamps!
                             while (decoderAlive.get() && running && myGen == sessionGen) {
                                 try {
                                     int outIdx = dec.dequeueOutputBuffer(info, 20000);
                                     if (outIdx >= 0) {
-                                        long nowNs = System.nanoTime();
-                                        long ptsNs = info.presentationTimeUs * 1000L;
-                                        long idealOffset = nowNs + targetJitterNs - ptsNs;
-                                        if (!clockAnchored || Math.abs(idealOffset - clockOffsetNs) > 180_000_000L) {
-                                            clockOffsetNs = idealOffset;
-                                            clockAnchored = true;
-                                        } else {
-                                            // Ultra-gentle 1.5% clock-drift tracking (zero micro-jumps!)
-                                            clockOffsetNs += (long) ((idealOffset - clockOffsetNs) * 0.015);
+                                        // If TCP burst already decoded a newer frame behind this one, skip stale frame cleanly
+                                        int latestIdx = outIdx;
+                                        while (true) {
+                                            int nextIdx = dec.dequeueOutputBuffer(info, 0);
+                                            if (nextIdx >= 0) {
+                                                dec.releaseOutputBuffer(latestIdx, false);
+                                                latestIdx = nextIdx;
+                                            } else {
+                                                break;
+                                            }
                                         }
-                                        long renderNs = ptsNs + clockOffsetNs;
-                                        if (renderNs < nowNs) {
-                                            renderNs = nowNs;
-                                        } else if (renderNs > nowNs + maxLeadNs) {
-                                            renderNs = nowNs + targetJitterNs;
-                                            clockOffsetNs = renderNs - ptsNs;
-                                        }
-                                        if (lastRenderNs > 0L && renderNs < lastRenderNs + minStepNs) {
-                                            renderNs = lastRenderNs + minStepNs;
-                                        }
-                                        lastRenderNs = renderNs;
-                                        dec.releaseOutputBuffer(outIdx, renderNs);
+                                        dec.releaseOutputBuffer(latestIdx, true);
                                         frames++;
                                         long now = System.currentTimeMillis();
                                         if (now - stamp >= 1000L) {
@@ -1744,58 +1843,98 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         switch (act) {
             case MotionEvent.ACTION_DOWN:
+                // Swipe-down from top edge reveals the auto-hidden fullscreen top bar!
+                if (ev.getRawY() < dp(44)) {
+                    topEdgePullActive = true;
+                    topEdgeStartY = ev.getRawY();
+                } else {
+                    topEdgePullActive = false;
+                }
+                boolean caughtFling = flingActive;
+                stopScrollFling();
+                if (scrollVelocity != null) {
+                    scrollVelocity.recycle();
+                    scrollVelocity = null;
+                }
+                scrollVelocity = VelocityTracker.obtain();
+                scrollVelocity.addMovement(ev);
                 downX = ev.getX();
                 downY = ev.getY();
                 singlePrevY = ev.getY();
+                singlePrevX = ev.getX();
                 singleScrollAccumY = 0f;
-                singleScrolling = false;
+                singleScrollAccumX = 0f;
+                singleScrolling = caughtFling; // Tapping during kinetic fling catches/stops it without clicking a video!
                 dragging = false;
                 longPressTriggered = false;
                 if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
-                longPressRunnable = () -> {
-                    if (!dragging && !singleScrolling) {
-                        longPressTriggered = true;
-                        lastLongPressNx = nx;
-                        lastLongPressNy = ny;
-                        v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                        try {
-                            JSONObject j = new JSONObject();
-                            if (currentTarget.startsWith("monitor:")) {
-                                // Smart cursor-aware long-press: opens half-screen virtual keyboard on text/I-beam cursors, right-click otherwise!
-                                j.put("type", "long_press");
-                                j.put("x", nx);
-                                j.put("y", ny);
-                            } else {
-                                j.put("type", "tap");
-                                j.put("x", nx);
-                                j.put("y", ny);
-                                j.put("button", "right");
-                                j.put("clicks", 1);
-                            }
-                            sendJson(j);
-                        } catch (Exception ignored) {}
-                    }
-                };
-                uiHandler.postDelayed(longPressRunnable, 450);
+                if (!caughtFling) {
+                    longPressRunnable = () -> {
+                        if (!dragging && !singleScrolling && !topEdgePullActive) {
+                            longPressTriggered = true;
+                            lastLongPressNx = nx;
+                            lastLongPressNy = ny;
+                            v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                            try {
+                                JSONObject j = new JSONObject();
+                                if (currentTarget.startsWith("monitor:")) {
+                                    // Smart cursor-aware long-press: opens half-screen virtual keyboard on text/I-beam cursors, right-click otherwise!
+                                    j.put("type", "long_press");
+                                    j.put("x", nx);
+                                    j.put("y", ny);
+                                } else {
+                                    j.put("type", "tap");
+                                    j.put("x", nx);
+                                    j.put("y", ny);
+                                    j.put("button", "right");
+                                    j.put("clicks", 1);
+                                }
+                                sendJson(j);
+                            } catch (Exception ignored) {}
+                        }
+                    };
+                    uiHandler.postDelayed(longPressRunnable, 450);
+                }
                 return true;
 
             case MotionEvent.ACTION_MOVE:
+                if (topEdgePullActive && (ev.getRawY() - topEdgeStartY) > dp(22)) {
+                    topEdgePullActive = false;
+                    singleScrolling = true; // consume gesture so it doesn't scroll page
+                    if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+                    showHudBar(true);
+                    return true;
+                }
+                if (scrollVelocity != null) scrollVelocity.addMovement(ev);
                 float dist = (float) Math.hypot(ev.getX() - downX, ev.getY() - downY);
                 if (currentTarget.startsWith("monitor:") && singleFingerScrollMode) {
-                    // 1-Finger Phone Scroll Mode: swipe up/down naturally on YouTube, Chrome, WhatsApp, Explorer!
-                    if (!singleScrolling && dist > dp(10)) {
+                    // Seamless Phone-YouTube Precision Scroll (sub-notch pixel-smooth + natural direction + kinetic fling!)
+                    if (!singleScrolling && dist > dp(8)) {
                         singleScrolling = true;
+                        topEdgePullActive = false;
                         if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
                     }
                     if (singleScrolling) {
-                        float dyScroll = ev.getY() - singlePrevY;
+                        float dyPx = ev.getY() - singlePrevY;
+                        float dxPx = ev.getX() - singlePrevX;
                         singlePrevY = ev.getY();
-                        singleScrollAccumY += dyScroll;
-                        float step = dp(16);
-                        if (Math.abs(singleScrollAccumY) >= step) {
-                            int notches = (int) (singleScrollAccumY / step);
-                            singleScrollAccumY -= notches * step;
-                            sendScroll(notches * 2, nx, ny);
+                        singlePrevX = ev.getX();
+                        float density = Math.max(1f, getResources().getDisplayMetrics().density);
+                        // Scale dp movement directly into sub-notch Windows Precision Wheel units
+                        singleScrollAccumY += (dyPx / density) * 2.1f;
+                        singleScrollAccumX += (dxPx / density) * 1.8f;
+                        long nowS = System.currentTimeMillis();
+                        if (nowS - lastSmoothScrollMs >= 14L) {
+                            int sendDy = Math.round(singleScrollAccumY);
+                            int sendDx = Math.round(-singleScrollAccumX);
+                            if (Math.abs(sendDy) >= 4 || Math.abs(sendDx) >= 12) {
+                                lastSmoothScrollMs = nowS;
+                                singleScrollAccumY -= sendDy;
+                                // Lock axis slightly so vertical YouTube scrolling doesn't trigger accidental horizontal wobble
+                                int finalDx = Math.abs(sendDx) > Math.abs(sendDy) * 1.6f ? sendDx : 0;
+                                if (finalDx != 0) singleScrollAccumX = 0f;
+                                sendSmoothScroll(sendDy, finalDx, nx, ny);
+                            }
                         }
                     }
                     return true;
@@ -1832,9 +1971,26 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+                topEdgePullActive = false;
                 if (singleScrolling) {
+                    if (act == MotionEvent.ACTION_UP && scrollVelocity != null && currentTarget.startsWith("monitor:") && singleFingerScrollMode) {
+                        scrollVelocity.computeCurrentVelocity(1000, 6000f);
+                        float vy = scrollVelocity.getYVelocity();
+                        float vx = scrollVelocity.getXVelocity();
+                        if (Math.abs(vy) > dp(180)) {
+                            startScrollFling(vy, Math.abs(vx) > Math.abs(vy) * 1.5f ? vx : 0f, nx, ny);
+                        }
+                    }
+                    if (scrollVelocity != null) {
+                        scrollVelocity.recycle();
+                        scrollVelocity = null;
+                    }
                     singleScrolling = false;
                     return true;
+                }
+                if (scrollVelocity != null) {
+                    scrollVelocity.recycle();
+                    scrollVelocity = null;
                 }
                 if (dragging) {
                     try {
