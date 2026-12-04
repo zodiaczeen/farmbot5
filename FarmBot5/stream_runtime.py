@@ -131,9 +131,9 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
             presets = {
                 '360': (640, 360, 600 if is_hevc else 800),
                 '720': (1280, 720, 4500 if is_hevc else 6000),
-                '900': (1600, 900, 11000 if is_hevc else 14000),
-                '1080': (1920, 1080, 9000 if is_hevc else 12000),
-                '1080u': (1920, 1080, 14000 if is_hevc else 18000),
+                '900': (1600, 900, 8500 if is_gaming else (11000 if is_hevc else 14000)),
+                '1080': (1920, 1080, 8000 if is_gaming else (9000 if is_hevc else 12000)),
+                '1080u': (1920, 1080, (9500 if is_hevc else 12500) if is_gaming else (14000 if is_hevc else 18000)),
             }
             wan_scale = 1.0
         else:

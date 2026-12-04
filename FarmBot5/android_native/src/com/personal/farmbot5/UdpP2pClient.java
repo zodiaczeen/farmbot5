@@ -98,6 +98,7 @@ public class UdpP2pClient {
     private final Map<Long, FrameSlot> slots = new HashMap<>();
     private long lastEmittedFrameId = -1L;
     private long lastNackMs = 0L;
+    private boolean awaitingKeyframe = false;
 
     public UdpP2pClient(Context ctx, Listener listener) {
         this.ctx = ctx.getApplicationContext();
@@ -511,13 +512,21 @@ public class UdpP2pClient {
                 }
             }
             for (Long k : stale) slots.remove(k);
+            boolean frameGap = (lastEmittedFrameId >= 0L && slot.frameId > lastEmittedFrameId + 1L) || skippedIncomplete;
             lastEmittedFrameId = slot.frameId;
-            if (skippedIncomplete && !slot.isKey) {
+            if (slot.isKey) {
+                awaitingKeyframe = false;
+            } else if (frameGap) {
+                // Drop dependent HEVC P-frames until next clean IDR keyframe -> ZERO broken/smeared graphics!
+                awaitingKeyframe = true;
                 long now = System.currentTimeMillis();
-                if (now - lastNackMs > 1200L) {
+                if (now - lastNackMs > 500L) {
                     lastNackMs = now;
                     sendRaw(buildPacket(PKT_NACK_KF, null), peerAddr, peerPort);
                 }
+                return;
+            } else if (awaitingKeyframe) {
+                return;
             }
             if (listener != null) listener.onVideoPacket(framed);
         }

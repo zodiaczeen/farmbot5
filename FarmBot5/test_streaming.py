@@ -889,13 +889,14 @@ class CaptureLifecycleTests(unittest.TestCase):
                 fid, gs, gl, flags, ts, lxor, ccnt = struct.unpack_from('>IBBBIHB', body, 0)
                 fecs.append((gs, gl, lxor, body[14:]))
         self.assertGreaterEqual(len(fecs), 1)
-        # Drop chunk #3 from group 0..5 and verify XOR-FEC recovers exact bytes!
-        dropped_orig = chunks.pop(3)
+        # Drop 1 chunk inside fecs[0]'s group and verify XOR-FEC recovers exact bytes!
         gs, gl, lxor, pdata = fecs[0]
+        drop_idx = gs + 1
+        dropped_orig = chunks.pop(drop_idx)
         rec = p2p.decode_xor_fec_recovery(chunks, gs, gl, lxor, pdata)
         self.assertIsNotNone(rec)
         rec_idx, rec_bytes = rec
-        self.assertEqual(rec_idx, 3)
+        self.assertEqual(rec_idx, drop_idx)
         self.assertEqual(rec_bytes, dropped_orig)
         chunks[rec_idx] = rec_bytes
         rebuilt = b''.join(chunks[i] for i in range(len(chunks)))
@@ -935,7 +936,7 @@ class CaptureLifecycleTests(unittest.TestCase):
                         self.store[int(k)] = int(v)
                 return len(smap)
 
-        fake_driver = {rgp.NV_ANISO_LEVEL_ID: 8}  # User had custom 8x AF, everything else default
+        fake_driver = {rgp.NV_ANISO_LEVEL_ID: 4}  # User had custom 4x AF, everything else default
         with tempfile.TemporaryDirectory() as td:
             mgr = rgp.RemoteGpuProfileManager(td, nv_client_factory=lambda: _FakeNv(fake_driver))
             res_apply = mgr.apply(fps_cap=60)
@@ -943,17 +944,34 @@ class CaptureLifecycleTests(unittest.TestCase):
             self.assertTrue(mgr.status()['active'])
             self.assertEqual(fake_driver[rgp.NV_FRL_FPS_ID], 60)
             self.assertEqual(fake_driver[rgp.NV_PRERENDER_LIMIT_ID], 1)
-            self.assertEqual(fake_driver[rgp.NV_ANISO_LEVEL_ID], 16)
+            self.assertEqual(fake_driver[rgp.NV_ANISO_LEVEL_ID], 8)
+            self.assertEqual(fake_driver[rgp.NV_TEX_QUALITY_ID], 0x0000000A)
             self.assertTrue(mgr.backup_path.is_file())
             # Simulate crash recovery via a brand-new manager instance reading remote_gpu_backup.json
             mgr2 = rgp.RemoteGpuProfileManager(td, nv_client_factory=lambda: _FakeNv(fake_driver))
             res_rec = mgr2.recover_if_dirty()
             self.assertTrue(res_rec['restored'])
             self.assertFalse(mgr2.backup_path.is_file())
-            # User's original 8x AF restored; driver-default keys cleanly deleted!
-            self.assertEqual(fake_driver.get(rgp.NV_ANISO_LEVEL_ID), 8)
+            # User's original 4x AF restored; driver-default keys cleanly deleted!
+            self.assertEqual(fake_driver.get(rgp.NV_ANISO_LEVEL_ID), 4)
             self.assertNotIn(rgp.NV_FRL_FPS_ID, fake_driver)
             self.assertNotIn(rgp.NV_PRERENDER_LIMIT_ID, fake_driver)
+
+    def test_gaming_encoder_disables_direct_bgra_and_spatial_aq(self):
+        import h264_streamer as h
+        if not h.find_ffmpeg():
+            return
+        enc = h.H264Encoder(1920, 1080, fps=60, bitrate_kbps=9500, codec='hevc', is_lan=True, gaming=True)
+        try:
+            self.assertFalse(enc._direct_bgra)
+            self.assertLessEqual(enc.gop, 60)
+            if enc.backend in ('hevc_nvenc', 'h264_nvenc'):
+                idx_aq = enc.cmd.index('-spatial-aq')
+                self.assertEqual(enc.cmd[idx_aq + 1], '0')
+                idx_p = enc.cmd.index('-preset')
+                self.assertEqual(enc.cmd[idx_p + 1], 'p1')
+        finally:
+            enc.close()
 
     def test_fast_capture_dxgi_uses_retry_cooldown_not_permanent_ban(self):
         import fast_capture as fc

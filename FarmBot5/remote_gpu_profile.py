@@ -60,8 +60,8 @@ def _remote_profile_values(fps_cap=60):
         NV_POWER_MGT_ID: 1,                  # Prefer Maximum Performance (no clock-boost stutter)
         NV_VSYNC_MODE_ID: 0x08416747,        # Force V-Sync Off (zero V-Sync queue delay)
         NV_ANISO_MODE_ID: 1,                 # User-defined Anisotropic Filtering
-        NV_ANISO_LEVEL_ID: 16,               # 16x AF (razor-sharp textures at ~0% FPS cost)
-        NV_TEX_QUALITY_ID: 0xFFFFFFF6,       # High Quality texture filtering
+        NV_ANISO_LEVEL_ID: 8,                # 8x AF (crisp textures without heavy RTX 3050 VRAM pressure)
+        NV_TEX_QUALITY_ID: 0x0000000A,       # Performance texture filtering (higher FPS in RE Requiem & Elden Ring!)
         NV_THREADED_OPT_ID: 1,               # Threaded optimization ON
     }
 

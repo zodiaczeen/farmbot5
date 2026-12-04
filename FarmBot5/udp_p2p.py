@@ -25,7 +25,7 @@ PKT_FEC_PARITY = 8
 
 HEADER_LEN = 13  # MAGIC(4) + pkt_type(1) + token_prefix(8)
 MAX_CHUNK_DATA = 1152
-FEC_GROUP_SIZE = 6
+FEC_GROUP_SIZE = 4
 
 STUN_MAGIC_COOKIE = 0x2112A442
 DEFAULT_STUN_SERVERS = (
@@ -118,10 +118,11 @@ def encode_video_frame_packets(token_prefix, frame_id, is_key, ts_ms, payload_by
         hdr = struct.pack('>IBBBI', frame_id & 0xFFFFFFFF, idx, chunk_cnt, flags, ts_ms & 0xFFFFFFFF)
         out.append(build_packet(PKT_VIDEO_CHUNK, token_prefix, hdr + part))
 
-    # Emit lightweight XOR parity FEC packet for every group of up to FEC_GROUP_SIZE chunks (when chunk_cnt >= 2)
+    # Emit lightweight XOR parity FEC packet for every group (3 chunks on keyframes, 4 chunks on P-frames!)
     if chunk_cnt >= 2:
-        for g_start in range(0, chunk_cnt, FEC_GROUP_SIZE):
-            group = chunks[g_start:g_start + FEC_GROUP_SIZE]
+        gsize = 3 if (is_key and chunk_cnt >= 4) else FEC_GROUP_SIZE
+        for g_start in range(0, chunk_cnt, gsize):
+            group = chunks[g_start:g_start + gsize]
             g_len = len(group)
             if g_len < 2:
                 continue
@@ -398,11 +399,11 @@ class UdpP2pSession:
                 au = pkt[5:]
                 self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
                 dgrams = encode_video_frame_packets(self.token_prefix, self._frame_id, is_key, ts_ms, au)
-                pace = len(dgrams) > 8
+                pace = len(dgrams) > 4
                 for idx_d, dg in enumerate(dgrams):
                     self._send_raw(dg)
-                    if pace and (idx_d & 7) == 7:
-                        time.sleep(0.0003)
+                    if pace and (idx_d & 3) == 3:
+                        time.sleep(0.00025)
         finally:
             try:
                 sub.close()
