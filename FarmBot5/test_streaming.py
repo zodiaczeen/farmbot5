@@ -979,6 +979,14 @@ class CaptureLifecycleTests(unittest.TestCase):
         fc._DXGI_RETRY_AT[99] = 999999999.0
         fc.reset_capture()
         self.assertNotIn(99, fc._DXGI_RETRY_AT)
+        self.assertIsInstance(fc.get_capture_mode(0), str)
+        try:
+            import dxcam
+            old_factory = dxcam.__factory
+            fc.reset_capture()
+            self.assertIsNot(dxcam.__factory, old_factory)
+        except ImportError:
+            pass
 
     def test_gaming_room_close_active_game_restores_state(self):
         import tempfile

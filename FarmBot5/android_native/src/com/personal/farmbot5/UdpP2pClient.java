@@ -99,6 +99,8 @@ public class UdpP2pClient {
     private long lastEmittedFrameId = -1L;
     private long lastNackMs = 0L;
     private boolean awaitingKeyframe = false;
+    private long awaitingKeyframeSinceMs = 0L;
+    private int consecutiveLossEvents = 0;
 
     public UdpP2pClient(Context ctx, Listener listener) {
         this.ctx = ctx.getApplicationContext();
@@ -516,16 +518,32 @@ public class UdpP2pClient {
             lastEmittedFrameId = slot.frameId;
             if (slot.isKey) {
                 awaitingKeyframe = false;
+                awaitingKeyframeSinceMs = 0L;
+                consecutiveLossEvents = 0;
             } else if (frameGap) {
                 // Drop dependent HEVC P-frames until next clean IDR keyframe -> ZERO broken/smeared graphics!
-                awaitingKeyframe = true;
                 long now = System.currentTimeMillis();
+                if (!awaitingKeyframe) {
+                    awaitingKeyframe = true;
+                    awaitingKeyframeSinceMs = now;
+                    consecutiveLossEvents++;
+                }
                 if (now - lastNackMs > 500L) {
                     lastNackMs = now;
                     sendRaw(buildPacket(PKT_NACK_KF, null), peerAddr, peerPort);
                 }
+                if (consecutiveLossEvents >= 4 && active.getAndSet(false) && listener != null) {
+                    listener.onFallbackToWs("High UDP packet loss");
+                }
                 return;
             } else if (awaitingKeyframe) {
+                long now = System.currentTimeMillis();
+                if (awaitingKeyframeSinceMs > 0L && (now - awaitingKeyframeSinceMs) > 950L) {
+                    // Never hang >950ms waiting for a lost keyframe on weak 4G -> fall back cleanly to TCP WS!
+                    if (active.getAndSet(false) && listener != null) {
+                        listener.onFallbackToWs("Keyframe wait timeout");
+                    }
+                }
                 return;
             }
             if (listener != null) listener.onVideoPacket(framed);

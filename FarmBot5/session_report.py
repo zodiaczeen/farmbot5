@@ -129,7 +129,8 @@ def format_report_text(record):
         )
     if host:
         lines.append(
-            f'PC Host Metrics : enc_fps={host.get("enc_fps", 0)} | max_send_ms={host.get("max_send_ms", 0)} | '
+            f'PC Host Metrics : enc_fps={host.get("enc_fps", 0)} | cap={host.get("cap_mode", "?")} | '
+            f'max_send_ms={host.get("max_send_ms", 0)} | '
             f'retries={host.get("retries", 0)} | queue_max={host.get("input_max_depth", 0)}'
         )
     lines.append('')

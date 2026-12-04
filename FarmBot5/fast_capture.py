@@ -65,7 +65,7 @@ def capture_error(operation):
 
 
 def reset_capture():
-    """Discard stale DXGI handles and refresh dxcam's DXFactory after a display/primary transition."""
+    """Discard stale DXGI handles and cleanly recreate dxcam's Singleton DXFactory after a Primary switch."""
     with _DXGI_LOCK:
         for cam in _DXGI_CAMS.values():
             try:
@@ -75,18 +75,7 @@ def reset_capture():
         _DXGI_CAMS.clear()
         _DXGI_LAST.clear()
         _DXGI_RETRY_AT.clear()
-        try:
-            import dxcam
-            old_f = getattr(dxcam, '__factory', None)
-            if old_f is not None and hasattr(old_f, 'clean_up'):
-                try:
-                    old_f.clean_up()
-                except Exception:
-                    pass
-            if hasattr(dxcam, 'DXFactory'):
-                dxcam.__factory = dxcam.DXFactory()
-        except Exception:
-            pass
+        _refresh_dxcam_factory_unlocked()
 
 
 def set_stream_display_awake(delta):
@@ -110,6 +99,12 @@ _DXGI_LOCK = threading.Lock()
 _DXGI_CAMS = {}
 _DXGI_LAST = {}
 _DXGI_RETRY_AT = {}
+_DXGI_LAST_MODE = {}
+
+
+def get_capture_mode(mon_idx):
+    """Return last active capture path ('dxgi' or 'gdi') for monitor index."""
+    return _DXGI_LAST_MODE.get(int(mon_idx), 'unknown')
 
 
 class POINT(ctypes.Structure):
@@ -120,11 +115,21 @@ def _refresh_dxcam_factory_unlocked():
     try:
         import dxcam
         old_f = getattr(dxcam, '__factory', None)
-        if old_f is not None and hasattr(old_f, 'clean_up'):
-            try:
-                old_f.clean_up()
-            except Exception:
-                pass
+        if old_f is not None:
+            if hasattr(old_f, 'clean_up'):
+                try:
+                    old_f.clean_up()
+                except Exception:
+                    pass
+            if hasattr(old_f, '_camera_instances'):
+                try:
+                    old_f._camera_instances.clear()
+                except Exception:
+                    pass
+        # Critical: DXFactory uses metaclass=Singleton; clear _instances so DXFactory() actually re-enumerates!
+        singleton_cls = getattr(dxcam, 'Singleton', None)
+        if singleton_cls is not None and hasattr(singleton_cls, '_instances'):
+            singleton_cls._instances.pop(getattr(dxcam, 'DXFactory', None), None)
         if hasattr(dxcam, 'DXFactory'):
             dxcam.__factory = dxcam.DXFactory()
             return dxcam.__factory
@@ -217,8 +222,12 @@ def capture_monitor_dxgi_bgra(mon_idx=0):
             except Exception:
                 pass
             _DXGI_LAST[int(mon_idx)] = frame
+            _DXGI_LAST_MODE[int(mon_idx)] = 'dxgi'
             return frame
-        return _DXGI_LAST.get(int(mon_idx))
+        cached = _DXGI_LAST.get(int(mon_idx))
+        if cached is not None:
+            _DXGI_LAST_MODE[int(mon_idx)] = 'dxgi'
+        return cached
     except Exception:
         with _DXGI_LOCK:
             old = _DXGI_CAMS.pop(int(mon_idx), None)
@@ -584,6 +593,7 @@ def capture_monitor_bgra_into(monitor_index=0, reuse=None):
     idx = int(monitor_index)
     if not 0 <= idx < len(mons):
         raise ValueError(f'Monitor {idx} not found (have {len(mons)})')
+    _DXGI_LAST_MODE[idx] = 'gdi'
     m = mons[idx]
     x, y, w, h = m['x'], m['y'], m['width'], m['height']
     if w <= 0 or h <= 0:

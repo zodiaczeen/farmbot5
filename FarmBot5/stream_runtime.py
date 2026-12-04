@@ -236,11 +236,19 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                     last_pkts = cur_pkts
                     max_s_ms = round(activity['max_send_ms'], 1)
                     activity['max_send_ms'] = 0.0
+                    cap_mode = ''
+                    if str(target).startswith('monitor:'):
+                        try:
+                            import fast_capture as _fc
+                            cap_mode = _fc.get_capture_mode(int(str(target).split(':', 1)[1]))
+                        except Exception:
+                            cap_mode = ''
                     status = {'type': 'stream_status', 'target': target,
                               'frame_age': age, 'error': error if frame is None else '',
                               'backend': enc.backend, 'codec': enc.active_codec,
                               'quality': quality, 'retries': failures,
                               'enc_fps': enc_fps, 'max_send_ms': max_s_ms,
+                              'cap_mode': cap_mode,
                               'link': 'lan' if is_lan else 'wan'}
                     if on_status:
                         on_status(status)
