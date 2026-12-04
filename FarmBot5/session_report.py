@@ -163,8 +163,14 @@ class SessionReportStore:
             if tgt:
                 self._host_by_target[tgt] = snap
 
-    def save(self, payload, build='6.0.0'):
+    def save(self, payload, build='6.0.0', force=False):
         record = dict(payload or {})
+        src_val = str(record.get('source') or '').strip()
+        dur_val = float(record.get('duration_sec') or 0)
+        actual_d = record.get('actual') if isinstance(record.get('actual'), dict) else {}
+        has_any_metric = bool(actual_d.get('frames') or actual_d.get('fps_avg') or actual_d.get('fps_last'))
+        if not force and not src_val and dur_val < 1.0 and not has_any_metric:
+            return {'ok': False, 'skipped': True, 'error': 'Skipped empty 0s session report', 'text': ''}
         record['build'] = str(record.get('build') or build)
         record['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         record['saved_at'] = time.time()

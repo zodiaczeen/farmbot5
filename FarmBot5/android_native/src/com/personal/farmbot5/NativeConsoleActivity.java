@@ -2145,9 +2145,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         long nowNs = System.nanoTime();
                                         int backlog = packetQueue.size();
                                         if (isLanLink) {
-                                            // LAN: keep ultra-low latency while locking each frame to its own OLED VSync!
-                                            // Only skip stale frames if a real backlog builds (>= 3 queued packets); never drop 2-packet Wi-Fi bursts.
-                                            if (backlog >= 3) {
+                                            // LAN (~5ms): present immediately with releaseOutputBuffer(idx, true) so Tensor Exynos MFC
+                                            // NEVER traps 2 of its 3 low-latency GraphicBuffers in SurfaceFlinger's future queue
+                                            // (eliminates 130-188ms buffer-pool stalls!). Only skip stale frames if real backlog >= 4.
+                                            if (backlog >= 4) {
                                                 int latest = outIdx;
                                                 while (true) {
                                                     int nextIdx = dec.dequeueOutputBuffer(info, 0);
@@ -2158,28 +2159,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                         break;
                                                     }
                                                 }
-                                                long ts = snapToNextVsync(nowNs + 1_500_000L, nowNs);
-                                                ts = Math.min(ts, nowNs + framePeriodNs + 4_000_000L);
-                                                dec.releaseOutputBuffer(latest, ts);
-                                                lastPresentedNs = ts;
+                                                dec.releaseOutputBuffer(latest, true);
+                                                lastPresentedNs = nowNs;
                                                 frames++;
                                             } else {
-                                                long minNextNs = (lastPresentedNs == 0L || (nowNs - lastPresentedNs) > framePeriodNs * 2L)
-                                                    ? (nowNs + 1_500_000L)
-                                                    : (lastPresentedNs + (framePeriodNs * 82L) / 100L);
-                                                long renderTsNs = snapToNextVsync(minNextNs, nowNs);
-                                                // Never queue > 1.25 frames ahead in SurfaceFlinger so low-latency codec pool never starves.
-                                                long maxAheadNs = nowNs + framePeriodNs + 4_000_000L;
-                                                if (renderTsNs > maxAheadNs) {
-                                                    renderTsNs = maxAheadNs;
-                                                }
-                                                dec.releaseOutputBuffer(outIdx, renderTsNs);
-                                                lastPresentedNs = renderTsNs;
+                                                dec.releaseOutputBuffer(outIdx, true);
+                                                lastPresentedNs = nowNs;
                                                 frames++;
                                             }
                                         } else {
-                                            // WAN (Cellular 4G/5G): hardware VSync-timed presentation absorbs 20-50ms radio bursts
-                                            // smoothly with zero Thread.sleep() wake jitter!
+                                            // WAN (Cellular 4G/5G): hardware VSync-timed presentation capped to <= 1.0 frame ahead
+                                            // (at most 1 future buffer in SurfaceFlinger so low-latency codec pool NEVER starves!).
                                             int dropThresh = gamingMode ? 6 : 10;
                                             int accelThresh = gamingMode ? 2 : 4;
                                             if (backlog >= dropThresh) {
@@ -2193,10 +2183,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                         break;
                                                     }
                                                 }
-                                                long ts = snapToNextVsync(nowNs + 1_500_000L, nowNs);
-                                                ts = Math.min(ts, nowNs + framePeriodNs + 4_000_000L);
-                                                dec.releaseOutputBuffer(latest, ts);
-                                                lastPresentedNs = ts;
+                                                dec.releaseOutputBuffer(latest, true);
+                                                lastPresentedNs = nowNs;
                                                 frames++;
                                             } else {
                                                 long stepNs = (backlog >= accelThresh)
@@ -2206,8 +2194,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                     ? (nowNs + 2_000_000L)
                                                     : (lastPresentedNs + stepNs);
                                                 long renderTsNs = snapToNextVsync(desiredNs, nowNs);
-                                                // Keep <= 1.85 frames ahead in SurfaceFlinger; if slightly early, wait briefly before submit
-                                                long maxAheadNs = nowNs + (framePeriodNs * 185L) / 100L;
+                                                // Strict <= 1.0 frame ahead cap prevents Tensor MFC buffer starvation!
+                                                long maxAheadNs = nowNs + framePeriodNs;
                                                 if (renderTsNs > maxAheadNs) {
                                                     long trimNs = Math.min(renderTsNs - maxAheadNs, framePeriodNs);
                                                     if (trimNs > 1_000_000L) {
@@ -2216,7 +2204,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                         } catch (InterruptedException ignored) {}
                                                     }
                                                     nowNs = System.nanoTime();
-                                                    renderTsNs = Math.min(renderTsNs, nowNs + (framePeriodNs * 185L) / 100L);
+                                                    renderTsNs = Math.min(renderTsNs, nowNs + framePeriodNs);
                                                 }
                                                 dec.releaseOutputBuffer(outIdx, renderTsNs);
                                                 lastPresentedNs = renderTsNs;
@@ -3051,7 +3039,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             j.put("ry", applyStickCurve(gpRy));
             j.put("lt", gpLt);
             j.put("rt", gpRt);
-            sendJson(j);
+            // Coalesce analog-only moves ("gp") so sticks never build lag; button/D-Pad presses always send strictly in order!
+            enqueueOutboundFrame(0x1, j.toString().getBytes(StandardCharsets.UTF_8), immediate ? null : "gp");
         } catch (Exception ignored) {}
     }
 
@@ -3106,13 +3095,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
             float hx = ev.getAxisValue(MotionEvent.AXIS_HAT_X);
             float hy = ev.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            int prevDpad = gpButtons & 0x0F;
             gpButtons &= ~0x0F; // Clear DPAD bits 0..3
             if (hy < -0.5f) gpButtons |= (1 << 0);
             if (hy > 0.5f) gpButtons |= (1 << 1);
             if (hx < -0.5f) gpButtons |= (1 << 2);
             if (hx > 0.5f) gpButtons |= (1 << 3);
+            int nextDpad = gpButtons & 0x0F;
 
-            sendGamepadState(false);
+            // D-Pad changes send immediately (0ms delay) for fighting game combos!
+            sendGamepadState(nextDpad != prevDpad);
             return true;
         }
         return super.dispatchGenericMotionEvent(ev);
@@ -3305,6 +3297,23 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         lsLp.leftMargin = dp(44);
         lsLp.bottomMargin = dp(24);
         virtualPadOverlay.addView(leftStickBase, lsLp);
+
+        // Tactile 4-Way D-Pad beside Left Stick (essential for Mortal Kombat / Tekken / menu combos!)
+        FrameLayout dpadBox = new FrameLayout(this);
+        int dpBoxSz = dp(112);
+        int dpBtnSz = dp(38);
+        View dUp = makeVpadButton("▲", Color.parseColor("#661E293B"), 38, 1 << 0, 0);
+        View dDn = makeVpadButton("▼", Color.parseColor("#661E293B"), 38, 1 << 1, 0);
+        View dLt = makeVpadButton("◀", Color.parseColor("#661E293B"), 38, 1 << 2, 0);
+        View dRt = makeVpadButton("▶", Color.parseColor("#661E293B"), 38, 1 << 3, 0);
+        dpadBox.addView(dUp, new FrameLayout.LayoutParams(dpBtnSz, dpBtnSz, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        dpadBox.addView(dDn, new FrameLayout.LayoutParams(dpBtnSz, dpBtnSz, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        dpadBox.addView(dLt, new FrameLayout.LayoutParams(dpBtnSz, dpBtnSz, Gravity.START | Gravity.CENTER_VERTICAL));
+        dpadBox.addView(dRt, new FrameLayout.LayoutParams(dpBtnSz, dpBtnSz, Gravity.END | Gravity.CENTER_VERTICAL));
+        FrameLayout.LayoutParams dpLp = new FrameLayout.LayoutParams(dpBoxSz, dpBoxSz, Gravity.START | Gravity.BOTTOM);
+        dpLp.leftMargin = dp(188);
+        dpLp.bottomMargin = dp(26);
+        virtualPadOverlay.addView(dpadBox, dpLp);
 
         // Top-Left Shoulders (LT / LB)
         LinearLayout leftSh = new LinearLayout(this);

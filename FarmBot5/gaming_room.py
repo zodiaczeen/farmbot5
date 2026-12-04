@@ -73,6 +73,7 @@ class GamingRoomManager:
     def __init__(self, root_path, read_json, write_json, gamepad_pool, list_monitors_fn):
         self.root = Path(root_path)
         self.lib_path = self.root / 'gaming_library.json'
+        self.icon_cache_dir = self.root / 'game_icons'
         self._read = read_json
         self._write = write_json
         self.pool = gamepad_pool
@@ -159,7 +160,59 @@ class GamingRoomManager:
             except Exception:
                 pass
 
-    # -------------------- Game Library --------------------
+    # -------------------- Game Library, Shortcut Resolver & Icons --------------------
+
+    def _catalog(self):
+        import game_catalog as gc
+        return gc
+
+    def quick_folders(self):
+        return self._catalog().quick_game_folders()
+
+    def scan_games(self, limit=40):
+        gc = self._catalog()
+        found = gc.scan_installed_games(limit=limit)
+        for g in found:
+            png = gc.get_cached_icon_png(g['path'], self.icon_cache_dir,
+                                         icon_path=g.get('icon_path', ''),
+                                         icon_index=g.get('icon_index', 0))
+            g['has_icon'] = bool(png)
+        return found
+
+    def get_icon_png(self, item_id='', path_str=''):
+        gc = self._catalog()
+        target_path = str(path_str or '').strip()
+        icon_path = ''
+        icon_index = 0
+        if item_id:
+            with self.lock:
+                match = next((x for x in self.library if x.get('id') == item_id), None)
+            if match:
+                target_path = match.get('path', '') or target_path
+                icon_path = match.get('icon_path', '')
+                icon_index = int(match.get('icon_index', 0) or 0)
+        if not target_path:
+            return None
+        return gc.get_cached_icon_png(target_path, self.icon_cache_dir,
+                                      icon_path=icon_path, icon_index=icon_index)
+
+    def test_rumble(self, device_id):
+        """Send a crisp 350ms test vibration to the player's phone and verify their controller seat."""
+        did = str(device_id or '').strip()
+        with self.lock:
+            sink = self._rumble_sinks.get(did)
+            p = self.players.get(did)
+            seat = int(p.get('seat', 0)) if p else (1 if not self.active else 0)
+        if sink is not None:
+            def _pulse():
+                try:
+                    sink(210, 140)
+                    time.sleep(0.32)
+                    sink(0, 0)
+                except Exception:
+                    pass
+            threading.Thread(target=_pulse, daemon=True).start()
+        return {'ok': True, 'seat': seat, 'vibrating': sink is not None}
 
     def list_library(self):
         with self.lock:
@@ -172,17 +225,36 @@ class GamingRoomManager:
         ext = p.suffix.lower()
         if ext not in ('.exe', '.lnk', '.url', '.bat', '.cmd'):
             raise ValueError('Select a game executable or shortcut (.exe, .lnk, .url)')
-        clean_name = str(name or p.stem).strip()[:80] or p.stem
+        gc = self._catalog()
+        meta = gc.resolve_shortcut(str(p))
+        clean_name = str(name or meta.get('name') or p.stem).strip()[:80] or p.stem
+        png = gc.get_cached_icon_png(str(p), self.icon_cache_dir,
+                                     icon_path=meta.get('icon_path', ''),
+                                     icon_index=meta.get('icon_index', 0))
         with self.lock:
             for item in self.library:
                 if str(item.get('path', '')).lower() == str(p).lower():
                     item['name'] = clean_name
+                    item['target'] = meta.get('target', str(p))
+                    item['arguments'] = meta.get('arguments', '')
+                    item['working_dir'] = meta.get('working_dir', str(p.parent))
+                    item['kind'] = meta.get('kind', 'exe')
+                    item['icon_path'] = meta.get('icon_path', '')
+                    item['icon_index'] = int(meta.get('icon_index', 0) or 0)
+                    item['has_icon'] = bool(png)
                     self._write(self.lib_path, self.library)
                     return item
             item = {
                 'id': secrets.token_hex(6),
                 'name': clean_name,
                 'path': str(p),
+                'target': meta.get('target', str(p)),
+                'arguments': meta.get('arguments', ''),
+                'working_dir': meta.get('working_dir', str(p.parent)),
+                'kind': meta.get('kind', 'exe'),
+                'icon_path': meta.get('icon_path', ''),
+                'icon_index': int(meta.get('icon_index', 0) or 0),
+                'has_icon': bool(png),
                 'added_at': time.time(),
             }
             self.library.append(item)
@@ -414,15 +486,26 @@ class GamingRoomManager:
             self.controllers_ready = bool(prep.get('xinput_ready'))
             self.state = 'playing'
 
-        # 2. Launch the game executable/shortcut and move its window onto Monitor 2!
+        # 2. Launch the game executable/shortcut (resolving .lnk/.url cleanly!) and move its window onto Monitor 2!
         launched = False
         if gp:
             p = Path(gp)
             if not p.is_file():
                 raise ValueError(f'Game file not found: {gp}')
+            meta = self._catalog().resolve_shortcut(str(p))
             before_hwnds = set(_enum_visible_top_windows().keys())
             if os.name == 'nt':
-                if p.suffix.lower() in ('.lnk', '.url'):
+                ext = p.suffix.lower()
+                resolved_target = meta.get('target') or ''
+                resolved_cwd = meta.get('working_dir') or str(p.parent)
+                resolved_args = meta.get('arguments') or ''
+                if ext == '.lnk' and resolved_target and Path(resolved_target).is_file() and Path(resolved_target).suffix.lower() == '.exe':
+                    import shlex as _shlex
+                    argv = [resolved_target] + (_shlex.split(resolved_args, posix=False) if resolved_args else [])
+                    cwd = resolved_cwd if Path(resolved_cwd).is_dir() else str(Path(resolved_target).parent)
+                    proc = subprocess.Popen(argv, cwd=cwd)
+                    proc_pid = proc.pid
+                elif ext in ('.lnk', '.url'):
                     os.startfile(str(p))
                     proc_pid = 0
                 else:
@@ -494,8 +577,11 @@ class GamingRoomManager:
                     p['seat'] = 0
                     seat = 0
                 p['last_seen'] = time.monotonic()
-                # Pressing any button in lobby auto-marks the player's controller Ready!
                 btns = int(msg.get('buttons', 0) or 0)
+                p['active_buttons'] = btns
+                if btns:
+                    p['last_input_at'] = time.time()
+                # Pressing any button in lobby auto-marks the player's controller Ready!
                 if btns and not p.get('ready'):
                     p['ready'] = True
                     if p.get('controller_type') == 'none':

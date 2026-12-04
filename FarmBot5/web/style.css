@@ -1332,3 +1332,68 @@ footer {
   .pcprev-img { max-height: 76dvh; }
   .pcprev-vid { max-height: 70dvh; }
 }
+
+/* Console-Style Visual Game Library Grid */
+.gr-game-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(158px, 1fr));
+  gap: 8px;
+}
+.gr-game-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: 10px;
+  background: rgba(24, 18, 42, 0.85);
+  border: 1px solid rgba(167, 139, 250, 0.25);
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+.gr-game-card.selected {
+  border-color: #34d399;
+  box-shadow: 0 0 0 1px rgba(52, 211, 153, 0.35);
+}
+.gr-game-card-top {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.gr-game-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
+  object-fit: contain;
+  background: rgba(255, 255, 255, 0.06);
+  padding: 3px;
+  flex-shrink: 0;
+}
+.gr-game-icon-fallback {
+  width: 42px;
+  height: 42px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 22px;
+  background: linear-gradient(135deg, rgba(109, 40, 217, 0.45), rgba(14, 116, 144, 0.45));
+  flex-shrink: 0;
+}
+.gr-game-title {
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.25;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.gr-kind-pill {
+  font-size: 10px;
+  text-transform: uppercase;
+  padding: 1px 6px;
+  border-radius: 99px;
+  background: rgba(167, 139, 250, 0.18);
+  color: #c4b5fd;
+  display: inline-block;
+  margin-top: 2px;
+}

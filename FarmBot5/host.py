@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 627
-APK_VERSION_NAME = '6.0.0-alpha28'
+APK_VERSION_CODE = 628
+APK_VERSION_NAME = '6.0.0-alpha29'
 _WOL_CACHE = None
 
 
@@ -1939,7 +1939,7 @@ class Controller:
             'host.py', 'desktop.py', 'fast_capture.py', 'fast_touch.py',
             'stream_runtime.py', 'h264_streamer.py', 'audio_streamer.py',
             'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
-            'gaming_room.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py',
+            'gaming_room.py', 'game_catalog.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py',
             'webrtc_media.py', 'webrtc_source.py',
             'FarmBot5.apk', 'FarmBot5.apk.json',
             'web/index.html', 'web/app.js', 'web/style.css',
@@ -3833,7 +3833,7 @@ class Handler(BaseHTTPRequestHandler):
                     '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
                     '/api/session-reports', '/api/session-reports/latest', '/api/session-reports/file',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
-                    '/api/gaming/room',
+                    '/api/gaming/room', '/api/gaming/icon',
                 )
                 files_allowed = (
                     '/api/pc/drives', '/api/pc/files', '/api/pc/search',
@@ -3849,6 +3849,19 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/gaming/room':
                 dev_key = self.device_id or ('admin' if self.has_perm('admin') else '')
                 self.send(200, c.gaming().snapshot(for_device_id=dev_key))
+                return
+            if path == '/api/gaming/icon':
+                png = c.gaming().get_icon_png(
+                    item_id=q.get('id', [''])[0],
+                    path_str=q.get('path', [''])[0],
+                )
+                if not png:
+                    self.send(404, {'error': 'No icon available'})
+                else:
+                    self.send(200, png, 'image/png', headers={'Cache-Control': 'public, max-age=3600'})
+                return
+            if path == '/api/gaming/quick-folders':
+                self.send(200, {'folders': c.gaming().quick_folders()})
                 return
             if path == '/api/session':
                 lan_urls = get_lan_urls(getattr(c, '_port', 8765))
@@ -4322,7 +4335,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.has_perm('admin'):
                 if path in ('/api/webrtc/offer', '/api/session-report'):
                     pass  # Viewing screens and uploading session diagnostics allowed for any authenticated guest
-                elif path in ('/api/gaming/join', '/api/gaming/ready'):
+                elif path in ('/api/gaming/join', '/api/gaming/ready', '/api/gaming/test-rumble'):
                     if not self.has_perm('gaming_buddy') and not self.has_perm('pc_control'):
                         self.send(403, {'error': 'Restricted access: Gaming Buddy permission required'})
                         return
@@ -4371,8 +4384,14 @@ class Handler(BaseHTTPRequestHandler):
                         snap = rm.update_player_controller(dev_key, ready=b.get('ready', True))
                     self.send(200, {'ok': True, 'room': snap})
                     return
+                if path == '/api/gaming/test-rumble':
+                    self.send(200, rm.test_rumble(dev_key))
+                    return
                 if not self.has_perm('admin'):
                     self.send(403, {'error': 'Only Main Admin can control Gaming Room settings'})
+                    return
+                if path == '/api/gaming/scan':
+                    self.send(200, {'games': rm.scan_games()})
                     return
                 if path == '/api/gaming/open':
                     self.send(200, rm.open_room(

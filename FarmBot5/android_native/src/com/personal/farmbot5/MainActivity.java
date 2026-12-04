@@ -251,6 +251,26 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String getDetectedGamepad() {
+            try {
+                for (int id : android.view.InputDevice.getDeviceIds()) {
+                    android.view.InputDevice dev = android.view.InputDevice.getDevice(id);
+                    if (dev == null) continue;
+                    int src = dev.getSources();
+                    boolean isGp = (src & android.view.InputDevice.SOURCE_GAMEPAD) == android.view.InputDevice.SOURCE_GAMEPAD
+                        || (src & android.view.InputDevice.SOURCE_JOYSTICK) == android.view.InputDevice.SOURCE_JOYSTICK;
+                    if (isGp) {
+                        org.json.JSONObject o = new org.json.JSONObject();
+                        o.put("type", "physical");
+                        o.put("name", dev.getName() != null ? dev.getName() : "Bluetooth Gamepad");
+                        return o.toString();
+                    }
+                }
+            } catch (Exception ignored) {}
+            return "{\"type\":\"touch_pad\",\"name\":\"On-Screen Xbox Pad\"}";
+        }
+
+        @JavascriptInterface
         public void wakePc() {
             runOnUiThread(() -> triggerWakePc());
         }

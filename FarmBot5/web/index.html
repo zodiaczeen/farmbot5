@@ -127,19 +127,24 @@
             <p id="grControllerStatus" class="hint-line">Controllers: click "Open Room &amp; Plug Controllers" first so Mortal Kombat / FIFA detects all players before launch.</p>
 
             <hr style="border:0;border-top:1px solid var(--line);margin:8px 0;">
-            <div class="heading">
-              <div><small>PINNED GAMES &amp; PC BROWSER</small><h2>Select Game (.exe / .lnk / Steam)</h2></div>
-              <button id="grToggleBrowserBtn" class="secondary small-btn" type="button">Browse PC Files</button>
+            <div class="heading" style="flex-wrap:wrap;gap:6px;">
+              <div><small>GAME LIBRARY · REAL ICONS &amp; SHORTCUTS</small><h2>Game Shelf (.exe / .lnk / Steam / Epic)</h2></div>
+              <div class="actions" style="gap:6px;">
+                <button id="grScanGamesBtn" class="small-btn" type="button">🔍 Auto-Scan PC Games</button>
+                <button id="grToggleBrowserBtn" class="secondary small-btn" type="button">Browse PC Files</button>
+              </div>
             </div>
             <div id="grSelectedGameLine" class="small-note">No game selected yet (you can also launch any game manually on Monitor 2).</div>
-            <div id="grLibraryList" class="stack"></div>
+            <div id="grScanResults" class="gr-game-grid" hidden style="margin:6px 0;"></div>
+            <div id="grLibraryList" class="gr-game-grid"></div>
 
             <div id="grFileBrowserBox" class="panel stack" hidden style="margin-top:6px;">
+              <div id="grQuickFoldersBar" class="actions" style="flex-wrap:wrap;gap:4px;"></div>
               <div class="toolbar" style="gap:6px;">
                 <button id="grBrowseUpBtn" class="secondary small-btn" type="button">↑ Up</button>
                 <span id="grBrowsePath" class="small-note" style="flex:1;overflow:hidden;text-overflow:ellipsis;">Drives</span>
               </div>
-              <div id="grBrowseList" class="stack" style="max-height:220px;overflow:auto;"></div>
+              <div id="grBrowseList" class="stack" style="max-height:240px;overflow:auto;"></div>
             </div>
           </div>
 
@@ -147,7 +152,16 @@
           <div class="panel stack">
             <div class="heading">
               <div><small>PRE-GAME CONTROLLER LOBBY &amp; SEAT HOT-SWAP</small><h2>Players &amp; Xbox Slots</h2></div>
-              <button id="grSelfReadyBtn" class="secondary small-btn" type="button">🎮 Mark Me Ready</button>
+              <div class="actions" style="gap:4px;">
+                <button id="grTestRumbleBtn" class="secondary small-btn" type="button">📳 Test Rumble</button>
+                <button id="grSelfReadyBtn" class="secondary small-btn" type="button">🎮 Mark Me Ready</button>
+              </div>
+            </div>
+            <div id="grLivePadBanner" class="panel" style="padding:8px 10px;background:rgba(109,40,217,0.12);border:1px solid rgba(167,139,250,0.35);font-size:12px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
+                <strong id="grPadDetectName">🎮 Checking controller...</strong>
+                <span id="grPadLiveInput" class="tag">Press any button to test</span>
+              </div>
             </div>
             <p class="small-note">For 3 friends playing a 1v1 game (e.g. Mortal Kombat): keep 2 Xbox Slots plugged in, let P3 watch live at 60 FPS, and hot-swap P3 → P2 between rounds with zero game restart!</p>
             <div id="grPlayersList" class="stack"></div>

@@ -766,6 +766,31 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertEqual(_adaptive_wan_bitrate(4500, 0.62), 2790)
         self.assertEqual(_adaptive_wan_bitrate(450, 0.38), 400)
 
+    def test_game_catalog_resolves_url_shortcut_and_extracts_icon(self):
+        import os, tempfile
+        import game_catalog as gc
+        with tempfile.TemporaryDirectory() as td:
+            url_file = Path(td) / 'Mortal Kombat 11.url'
+            url_file.write_text('[InternetShortcut]\nURL=steam://rungameid/976310\nIconFile=C:\\Windows\\System32\\notepad.exe\nIconIndex=0\n', encoding='utf-8')
+            meta = gc.resolve_shortcut(str(url_file))
+            self.assertEqual(meta['kind'], 'steam')
+            self.assertEqual(meta['target'], 'steam://rungameid/976310')
+            if os.name == 'nt' and Path(r'C:\Windows\System32\notepad.exe').is_file():
+                png = gc.get_cached_icon_png(str(url_file), Path(td) / 'icons',
+                                             icon_path=meta['icon_path'], icon_index=meta['icon_index'])
+                self.assertIsNotNone(png)
+                self.assertTrue(png.startswith(b'\x89PNG'))
+
+    def test_empty_0s_noise_session_report_is_skipped(self):
+        import tempfile
+        import session_report as sr
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.SessionReportStore(td, max_files=5)
+            res = store.save({'duration_sec': 0, 'actual': {}})
+            self.assertFalse(res['ok'])
+            self.assertTrue(res.get('skipped'))
+            self.assertEqual(store.list_reports(), [])
+
 
 if __name__ == '__main__':
     unittest.main()
