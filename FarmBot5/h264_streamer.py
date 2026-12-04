@@ -6,6 +6,7 @@ Automatically picks the sharpest available GPU encoder:
 
 Emits individual Annex-B Access Units framed as [is_key(1B)][ts_ms(4B)][AU bytes].
 """
+import collections
 import os
 import shutil
 import struct
@@ -129,8 +130,9 @@ def _is_keyframe_au(au_bytes, codec='h264'):
 
 class H264Encoder:
     """Persistent zero-latency H.264 High / HEVC Main GPU Annex-B encoder."""
+    supports_cap_ts = True
 
-    def __init__(self, width, height, fps=60, bitrate_kbps=8500, codec='h264', force_software=False):
+    def __init__(self, width, height, fps=60, bitrate_kbps=7200, codec='h264', force_software=False):
         self.ffmpeg = find_ffmpeg()
         if not self.ffmpeg:
             raise RuntimeError('ffmpeg not available for video streaming')
@@ -138,11 +140,13 @@ class H264Encoder:
         self.height = int(height) & ~1
         self.fps = max(5, min(60, int(fps)))
         self.bitrate = max(350, min(25000, int(bitrate_kbps)))
-        self.maxrate = int(self.bitrate * 1.45)
-        self.bufsize = max(500, int(self.bitrate * 0.75))
+        # Tight VBV ceiling prevents multi-frame TCP burst stalls on Wi-Fi / Cloudflare Tunnel
+        self.maxrate = int(self.bitrate * 1.15)
+        self.bufsize = max(400, int(self.bitrate * 0.40))
         self.gop = max(self.fps, min(120, self.fps * 2))
         self.closed = False
         self.start_ts = time.monotonic()
+        self._pts_queue = collections.deque(maxlen=128)
 
         self.backend, self.active_codec = ('libx264', 'h264') if force_software else select_backend(self.ffmpeg, codec)
         self.aud_marker = AUD_HEVC if self.active_codec == 'hevc' else AUD_H264
@@ -272,7 +276,7 @@ class H264Encoder:
         )
         self._stdin_fd = self.proc.stdin.fileno()
 
-    def push_frame(self, frame):
+    def push_frame(self, frame, cap_ts=None):
         """Convert BGRA/BGR to YUV420p and write directly to ffmpeg stdin."""
         if self.closed or self.proc.poll() is not None:
             return False
@@ -285,7 +289,10 @@ class H264Encoder:
         mv = memoryview(i420).cast('B')
         total = len(mv)
         sent = 0
+        ts_ref = cap_ts if cap_ts is not None else time.monotonic()
+        ts_ms = int(max(0.0, ts_ref - self.start_ts) * 1000.0) & 0xFFFFFFFF
         try:
+            self._pts_queue.append(ts_ms)
             while sent < total:
                 n = os.write(self._stdin_fd, mv[sent:])
                 if n <= 0:
@@ -326,7 +333,11 @@ class H264Encoder:
                 del buf[:second]
                 if len(au) > 8:
                     is_key = 1 if _is_keyframe_au(au, codec=codec) else 0
-                    ts_ms = int((time.monotonic() - self.start_ts) * 1000) & 0xFFFFFFFF
+                    pts_q = getattr(self, '_pts_queue', None)
+                    if pts_q:
+                        ts_ms = pts_q.popleft()
+                    else:
+                        ts_ms = int((time.monotonic() - self.start_ts) * 1000) & 0xFFFFFFFF
                     yield struct.pack('!BI', is_key, ts_ms) + au
 
     def close(self):

@@ -6,6 +6,9 @@ import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
+import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCodecList;
@@ -15,10 +18,15 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.Base64;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
+import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -79,9 +87,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private int videoHeight = 1080;
     private volatile boolean copyingToPhone = false;
     private Button copyBtnRef;
-    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef;
+    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef;
     private LinearLayout psStrip, kbBar;
     private EditText kbInput;
+    private volatile boolean audioEnabled = true;
+    private volatile boolean audioRunning = false;
+    private volatile int audioGen = 0;
+    private volatile Socket audioSocket;
+    // Gamepad (Cosmic Byte Stellaris / XInput Bluetooth & USB-C) state
+    private int gpButtons = 0;
+    private float gpLx = 0f, gpLy = 0f, gpRx = 0f, gpRy = 0f, gpLt = 0f, gpRt = 0f;
+    private long lastGpSendMs = 0L;
     private boolean penOnlyMode = false;
     private boolean psStripVisible = false;
     private boolean altHeld = false;
@@ -121,6 +137,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private float downX, downY;
     private boolean dragging = false;
     private boolean longPressTriggered = false;
+    private float lastLongPressNx = 0.5f;
+    private float lastLongPressNy = 0.5f;
+    private boolean kbSuppressWatch = false;
     private long lastMoveSendMs = 0L;
     private Runnable longPressRunnable;
 
@@ -267,6 +286,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         kbToggleBtnRef.setOnClickListener(v -> toggleKeyboardBar());
         hudBar.addView(kbToggleBtnRef);
 
+        audioBtnRef = hudBtn("🔊", Color.parseColor("#1D4E4A"));
+        audioBtnRef.setOnClickListener(v -> {
+            audioEnabled = !audioEnabled;
+            audioBtnRef.setText(audioEnabled ? "🔊" : "🔇");
+            audioBtnRef.setBackground(pillBg(
+                Color.parseColor(audioEnabled ? "#1D4E4A" : "#251D38"),
+                Color.parseColor("#4C3B6E"), 8));
+            if (audioEnabled) restartAudio();
+            else stopAudio();
+        });
+        hudBar.addView(audioBtnRef);
+
         zoomResetBtn = hudBtn("1.0×", Color.parseColor("#0E7490"));
         zoomResetBtn.setVisibility(View.GONE);
         zoomResetBtn.setOnClickListener(v -> resetViewportZoom());
@@ -386,51 +417,143 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     private void buildKeyboardBar(FrameLayout root) {
         kbBar = new LinearLayout(this);
-        kbBar.setOrientation(LinearLayout.HORIZONTAL);
-        kbBar.setGravity(Gravity.CENTER_VERTICAL);
-        kbBar.setBackground(pillBg(Color.parseColor("#EE140F21"), Color.parseColor("#6D44D5"), 12));
+        kbBar.setOrientation(LinearLayout.VERTICAL);
+        kbBar.setGravity(Gravity.CENTER_HORIZONTAL);
+        kbBar.setBackground(pillBg(Color.parseColor("#F0140F21"), Color.parseColor("#6D44D5"), 12));
         kbBar.setPadding(dp(8), dp(6), dp(8), dp(6));
         kbBar.setVisibility(View.GONE);
 
+        // Compact PC key strip (Row 1)
+        LinearLayout keyRow = new LinearLayout(this);
+        keyRow.setOrientation(LinearLayout.HORIZONTAL);
+        keyRow.setGravity(Gravity.CENTER_VERTICAL);
+        String[][] miniKeys = new String[][]{
+            {"Esc", "key:esc"},
+            {"Tab", "key:tab"},
+            {"←", "key:left"},
+            {"↓", "key:down"},
+            {"↑", "key:up"},
+            {"→", "key:right"},
+            {"Ctrl+A", "hk:ctrl:a"},
+            {"Ctrl+V", "hk:ctrl:v"},
+            {"⌫", "key:backspace"},
+            {"↵", "key:enter"},
+            {"RClick", "rclick"},
+            {"✕", "close"},
+        };
+        for (String[] mk : miniKeys) {
+            int bg = "↵".equals(mk[0]) ? Color.parseColor("#7544D5")
+                : ("✕".equals(mk[0]) ? Color.parseColor("#3B1F2E") : Color.parseColor("#251D38"));
+            Button b = hudBtn(mk[0], bg);
+            final String act = mk[1];
+            b.setOnClickListener(v -> {
+                if ("close".equals(act)) {
+                    hideKeyboardBar();
+                } else if ("rclick".equals(act)) {
+                    try {
+                        JSONObject j = new JSONObject();
+                        j.put("type", "tap");
+                        j.put("x", lastLongPressNx);
+                        j.put("y", lastLongPressNy);
+                        j.put("button", "right");
+                        j.put("clicks", 1);
+                        sendJson(j);
+                    } catch (Exception ignored) {}
+                    hideKeyboardBar();
+                } else if (act.startsWith("key:")) {
+                    sendKey(act.substring(4));
+                } else if (act.startsWith("hk:")) {
+                    String[] parts = act.substring(3).split(":");
+                    sendHotkey(parts);
+                }
+            });
+            keyRow.addView(b);
+        }
+        kbBar.addView(keyRow);
+
+        // Live-typing input row (Row 2) — every character streams straight to PC in real time
+        LinearLayout typeRow = new LinearLayout(this);
+        typeRow.setOrientation(LinearLayout.HORIZONTAL);
+        typeRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        trLp.topMargin = dp(4);
+        kbBar.addView(typeRow, trLp);
+
         kbInput = new EditText(this);
-        kbInput.setHint("Type text to PC...");
+        kbInput.setHint("Live typing to PC...");
         kbInput.setHintTextColor(Color.parseColor("#A699BA"));
         kbInput.setTextColor(Color.WHITE);
         kbInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
         kbInput.setSingleLine(true);
+        kbInput.setInputType(InputType.TYPE_CLASS_TEXT
+            | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
         kbInput.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
         kbInput.setBackground(pillBg(Color.parseColor("#241B38"), Color.parseColor("#4C3B6E"), 8));
-        kbInput.setPadding(dp(10), dp(6), dp(10), dp(6));
+        kbInput.setPadding(dp(10), dp(5), dp(10), dp(5));
+        resetKbSentinel();
+        kbInput.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (kbSuppressWatch) return;
+                String cur = s.toString();
+                if (cur.isEmpty()) {
+                    // User hit Backspace on phone keyboard
+                    sendKey("backspace");
+                    resetKbSentinel();
+                } else if (cur.length() > 1) {
+                    String added = cur.startsWith("\u200B") ? cur.substring(1) : cur;
+                    if (!added.isEmpty()) {
+                        try {
+                            JSONObject j = new JSONObject();
+                            j.put("type", "text");
+                            j.put("text", added);
+                            sendJson(j);
+                        } catch (Exception ignored) {}
+                    }
+                    resetKbSentinel();
+                }
+            }
+        });
         kbInput.setOnEditorActionListener((v, actionId, event) -> {
-            sendKbText(true);
+            sendKey("enter");
             return true;
         });
-        kbBar.addView(kbInput, new LinearLayout.LayoutParams(dp(220), ViewGroup.LayoutParams.WRAP_CONTENT));
+        typeRow.addView(kbInput, new LinearLayout.LayoutParams(dp(260), ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        Button bSend = hudBtn("Send", Color.parseColor("#7544D5"));
-        bSend.setOnClickListener(v -> sendKbText(false));
-        kbBar.addView(bSend);
-
-        Button bEnt = hudBtn("Enter", Color.parseColor("#251D38"));
-        bEnt.setOnClickListener(v -> sendKey("enter"));
-        kbBar.addView(bEnt);
-
-        Button bBksp = hudBtn("⌫", Color.parseColor("#251D38"));
-        bBksp.setOnClickListener(v -> sendKey("backspace"));
-        kbBar.addView(bBksp);
-
-        Button bEsc = hudBtn("Esc", Color.parseColor("#251D38"));
-        bEsc.setOnClickListener(v -> sendKey("esc"));
-        kbBar.addView(bEsc);
-
-        Button bClose = hudBtn("✕", Color.parseColor("#251D38"));
-        bClose.setOnClickListener(v -> hideKeyboardBar());
-        kbBar.addView(bClose);
+        Button bSp = hudBtn("Space", Color.parseColor("#251D38"));
+        bSp.setOnClickListener(v -> sendKey("space"));
+        typeRow.addView(bSp);
 
         FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        klp.bottomMargin = dp(10);
+        klp.bottomMargin = dp(8);
         root.addView(kbBar, klp);
+    }
+
+    private void resetKbSentinel() {
+        if (kbInput == null) return;
+        kbSuppressWatch = true;
+        try {
+            kbInput.setText("\u200B");
+            kbInput.setSelection(1);
+        } finally {
+            kbSuppressWatch = false;
+        }
+    }
+
+    private void showKeyboardBar() {
+        if (kbBar == null || kbInput == null) return;
+        kbBar.setVisibility(View.VISIBLE);
+        resetKbSentinel();
+        kbInput.requestFocus();
+        kbInput.postDelayed(() -> {
+            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+            if (imm != null) imm.showSoftInput(kbInput, InputMethodManager.SHOW_IMPLICIT);
+        }, 40);
     }
 
     private void toggleKeyboardBar() {
@@ -438,10 +561,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         if (kbBar.getVisibility() == View.VISIBLE) {
             hideKeyboardBar();
         } else {
-            kbBar.setVisibility(View.VISIBLE);
-            kbInput.requestFocus();
-            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null) imm.showSoftInput(kbInput, InputMethodManager.SHOW_IMPLICIT);
+            showKeyboardBar();
         }
     }
 
@@ -454,7 +574,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     private void sendKbText(boolean pressEnter) {
         if (kbInput == null) return;
-        String txt = kbInput.getText().toString();
+        String txt = kbInput.getText().toString().replace("\u200B", "");
         if (!txt.isEmpty()) {
             try {
                 JSONObject j = new JSONObject();
@@ -462,7 +582,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 j.put("text", txt);
                 sendJson(j);
             } catch (Exception ignored) {}
-            kbInput.setText("");
+            resetKbSentinel();
         }
         if (pressEnter) sendKey("enter");
     }
@@ -696,6 +816,187 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         final int myGen = ++sessionGen;
         running = true;
         new Thread(() -> runNativeStreamLoop(myGen), "FarmBot6-NativeH264").start();
+        if (audioEnabled && currentTarget.startsWith("monitor:")) {
+            restartAudio();
+        } else {
+            stopAudio();
+        }
+    }
+
+    private void stopAudio() {
+        audioRunning = false;
+        audioGen++;
+        Socket s = audioSocket;
+        audioSocket = null;
+        if (s != null) {
+            try { s.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void restartAudio() {
+        stopAudio();
+        if (!audioEnabled || !currentTarget.startsWith("monitor:")) return;
+        final int myAGen = ++audioGen;
+        audioRunning = true;
+        new Thread(() -> runAudioStreamLoop(myAGen), "FarmBot6-Audio").start();
+    }
+
+    private void runAudioStreamLoop(int myAGen) {
+        String base = FarmBotApi.getCleanBaseUrl(this);
+        String cookie = FarmBotApi.getCookie(this);
+        if (base.isEmpty() || !cookie.contains("fb_session=")) return;
+
+        while (audioRunning && myAGen == audioGen && audioEnabled) {
+            Socket sock = null;
+            MediaCodec acodec = null;
+            AudioTrack track = null;
+            Thread drain = null;
+            final java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
+            try {
+                Uri u = Uri.parse(base);
+                boolean tls = "https".equalsIgnoreCase(u.getScheme());
+                String host = u.getHost();
+                int port = u.getPort();
+                if (port <= 0) port = tls ? 443 : 80;
+                if (tls) {
+                    SSLSocketFactory sf = (SSLSocketFactory) SSLSocketFactory.getDefault();
+                    Socket transport = new Socket();
+                    transport.connect(new InetSocketAddress(host, port), 8000);
+                    sock = transport;
+                    SSLSocket ss = (SSLSocket) sf.createSocket(transport, host, port, true);
+                    javax.net.ssl.SSLParameters params = ss.getSSLParameters();
+                    params.setEndpointIdentificationAlgorithm("HTTPS");
+                    ss.setSSLParameters(params);
+                    ss.setTcpNoDelay(true);
+                    ss.setSoTimeout(15000);
+                    ss.startHandshake();
+                    sock = ss;
+                } else {
+                    sock = new Socket();
+                    sock.connect(new InetSocketAddress(host, port), 8000);
+                    sock.setTcpNoDelay(true);
+                    sock.setSoTimeout(15000);
+                }
+                audioSocket = sock;
+                OutputStream out = sock.getOutputStream();
+                BufferedInputStream in = new BufferedInputStream(sock.getInputStream(), 32768);
+
+                byte[] keyBytes = new byte[16];
+                rng.nextBytes(keyBytes);
+                String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
+                String hostHeader = (port == 80 || port == 443) ? host : (host + ":" + port);
+                String req = "GET /ws/audio?bitrate=128 HTTP/1.1\r\n"
+                    + "Host: " + hostHeader + "\r\n"
+                    + "Upgrade: websocket\r\n"
+                    + "Connection: Upgrade\r\n"
+                    + "Sec-WebSocket-Key: " + wsKey + "\r\n"
+                    + "Sec-WebSocket-Version: 13\r\n"
+                    + "Origin: " + base + "\r\n"
+                    + "Cookie: " + cookie + "\r\n\r\n";
+                out.write(req.getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+
+                String statusLine = readAsciiLine(in);
+                if (statusLine == null || !statusLine.contains("101")) throw new IOException("Audio WS failed");
+                while (true) {
+                    String hdr = readAsciiLine(in);
+                    if (hdr == null || hdr.isEmpty()) break;
+                }
+
+                // Configure hardware AAC-LC decoder (48 kHz Stereo ADTS) -> Low-Latency Game AudioTrack
+                MediaFormat afmt = MediaFormat.createAudioFormat("audio/mp4a-latm", 48000, 2);
+                afmt.setInteger(MediaFormat.KEY_IS_ADTS, 1);
+                afmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+                afmt.setByteBuffer("csd-0", ByteBuffer.wrap(new byte[]{0x11, (byte) 0x90}));
+                acodec = MediaCodec.createDecoderByType("audio/mp4a-latm");
+                acodec.configure(afmt, null, null, 0);
+                acodec.start();
+
+                int minBuf = AudioTrack.getMinBufferSize(48000, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+                AudioTrack.Builder tb = new AudioTrack.Builder()
+                    .setAudioAttributes(new AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_GAME)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build())
+                    .setAudioFormat(new AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(48000)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build())
+                    .setBufferSizeInBytes(Math.max(minBuf, 4096))
+                    .setTransferMode(AudioTrack.MODE_STREAM);
+                if (Build.VERSION.SDK_INT >= 26) {
+                    tb.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+                }
+                track = tb.build();
+                track.play();
+
+                final MediaCodec dec = acodec;
+                final AudioTrack trk = track;
+                drain = new Thread(() -> {
+                    MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+                    byte[] pcmTmp = new byte[8192];
+                    while (alive.get() && audioRunning && myAGen == audioGen) {
+                        try {
+                            int outIdx = dec.dequeueOutputBuffer(info, 20000);
+                            if (outIdx >= 0) {
+                                ByteBuffer ob = dec.getOutputBuffer(outIdx);
+                                if (ob != null && info.size > 0) {
+                                    if (pcmTmp.length < info.size) pcmTmp = new byte[info.size];
+                                    ob.position(info.offset);
+                                    ob.get(pcmTmp, 0, info.size);
+                                    trk.write(pcmTmp, 0, info.size);
+                                }
+                                dec.releaseOutputBuffer(outIdx, false);
+                            }
+                        } catch (Exception e) {
+                            break;
+                        }
+                    }
+                }, "FarmBot6-AudioOut");
+                drain.start();
+
+                long ptsUs = 0L;
+                while (audioRunning && myAGen == audioGen) {
+                    WsFrame frame = readWsFrame(in);
+                    if (frame == null || frame.opcode == 0x8) break;
+                    if (frame.opcode == 0x2 && frame.data.length > 7) {
+                        int inIdx = acodec.dequeueInputBuffer(30000);
+                        if (inIdx >= 0) {
+                            ByteBuffer ib = acodec.getInputBuffer(inIdx);
+                            if (ib != null) {
+                                ib.clear();
+                                if (frame.data.length <= ib.capacity()) {
+                                    ib.put(frame.data);
+                                    acodec.queueInputBuffer(inIdx, 0, frame.data.length, ptsUs, 0);
+                                    ptsUs += 21333L; // 1024 samples @ 48 kHz
+                                } else {
+                                    acodec.queueInputBuffer(inIdx, 0, 0, ptsUs, 0);
+                                }
+                            }
+                        }
+                    }
+                }
+                alive.set(false);
+            } catch (Exception ignored) {
+                alive.set(false);
+            } finally {
+                if (drain != null) { try { drain.join(300); } catch (Exception ignored) {} }
+                if (track != null) {
+                    try { track.stop(); } catch (Exception ignored) {}
+                    try { track.release(); } catch (Exception ignored) {}
+                }
+                if (acodec != null) {
+                    try { acodec.stop(); } catch (Exception ignored) {}
+                    try { acodec.release(); } catch (Exception ignored) {}
+                }
+                if (sock != null) { try { sock.close(); } catch (Exception ignored) {} }
+                if (audioSocket == sock) audioSocket = null;
+            }
+            if (audioRunning && myAGen == audioGen) {
+                try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+            }
+        }
     }
 
     private void runNativeStreamLoop(int myGen) {
@@ -798,6 +1099,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (frame.opcode == 0x1) {
                         try {
                             JSONObject j = new JSONObject(new String(frame.data, StandardCharsets.UTF_8));
+                            if ("open_keyboard".equals(j.optString("type"))) {
+                                uiHandler.post(() -> showKeyboardBar());
+                                continue;
+                            }
                             if ("stream_info".equals(j.optString("type"))) {
                                 String cName = j.optString("codec", "h264").toLowerCase(Locale.US);
                                 negotiatedCodec = "hevc".equals(cName) ? "hevc" : "h264";
@@ -842,6 +1147,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         if (Build.VERSION.SDK_INT >= 30) {
                             fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
                         }
+                        if (Build.VERSION.SDK_INT >= 23) {
+                            try {
+                                fmt.setFloat(MediaFormat.KEY_OPERATING_RATE, 120f);
+                            } catch (Exception ignored) {}
+                        }
                         fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
                         codec = MediaCodec.createDecoderByType(mime);
                         codec.configure(fmt, activeSurface, null, 0);
@@ -853,11 +1163,41 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                             int frames = 0;
                             long stamp = System.currentTimeMillis();
+                            // Smooth VSync presentation pacer (absorbs TCP/Wi-Fi burst jitter with ~22ms budget)
+                            final long targetJitterNs = 22_000_000L;
+                            final long maxLeadNs = 60_000_000L;
+                            boolean clockAnchored = false;
+                            long clockOffsetNs = 0L;
+                            long lastRenderNs = 0L;
                             while (decoderAlive.get() && running && myGen == sessionGen) {
                                 try {
                                     int outIdx = dec.dequeueOutputBuffer(info, 20000);
                                     if (outIdx >= 0) {
-                                        dec.releaseOutputBuffer(outIdx, true);
+                                        long nowNs = System.nanoTime();
+                                        long ptsNs = info.presentationTimeUs * 1000L;
+                                        long idealOffset = nowNs + targetJitterNs - ptsNs;
+                                        if (!clockAnchored || Math.abs(idealOffset - clockOffsetNs) > 150_000_000L) {
+                                            clockOffsetNs = idealOffset;
+                                            clockAnchored = true;
+                                        } else {
+                                            // Gently track PC/phone clock drift (2% EMA)
+                                            clockOffsetNs += (long) ((idealOffset - clockOffsetNs) * 0.02);
+                                        }
+                                        long renderNs = ptsNs + clockOffsetNs;
+                                        // Never let latency build past maxLeadNs; never stall if packet arrived late
+                                        if (renderNs < nowNs - 4_000_000L) {
+                                            renderNs = nowNs;
+                                            clockOffsetNs = nowNs + targetJitterNs - ptsNs;
+                                        } else if (renderNs > nowNs + maxLeadNs) {
+                                            renderNs = nowNs + targetJitterNs;
+                                            clockOffsetNs = renderNs - ptsNs;
+                                        }
+                                        // Ensure strictly monotonic render timestamps for SurfaceFlinger VSync pacing
+                                        if (lastRenderNs > 0L && renderNs <= lastRenderNs) {
+                                            renderNs = lastRenderNs + 8_000_000L;
+                                        }
+                                        lastRenderNs = renderNs;
+                                        dec.releaseOutputBuffer(outIdx, renderNs);
                                         frames++;
                                         long now = System.currentTimeMillis();
                                         if (now - stamp >= 1000L) {
@@ -1290,14 +1630,23 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 longPressRunnable = () -> {
                     if (!dragging) {
                         longPressTriggered = true;
+                        lastLongPressNx = nx;
+                        lastLongPressNy = ny;
                         v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                         try {
                             JSONObject j = new JSONObject();
-                            j.put("type", "tap");
-                            j.put("x", nx);
-                            j.put("y", ny);
-                            j.put("button", "right");
-                            j.put("clicks", 1);
+                            if (currentTarget.startsWith("monitor:")) {
+                                // Smart cursor-aware long-press: opens compact phone keyboard on text/I-beam cursors, right-click otherwise!
+                                j.put("type", "long_press");
+                                j.put("x", nx);
+                                j.put("y", ny);
+                            } else {
+                                j.put("type", "tap");
+                                j.put("x", nx);
+                                j.put("y", ny);
+                                j.put("button", "right");
+                                j.put("clicks", 1);
+                            }
                             sendJson(j);
                         } catch (Exception ignored) {}
                     }
@@ -1372,10 +1721,126 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         return true;
     }
 
+    // ==================== COSMIC BYTE STELLARIS / XINPUT GAMEPAD PASSTHROUGH ====================
+
+    private static boolean isGamepadSource(int src) {
+        return (src & InputDevice.SOURCE_GAMEPAD) == InputDevice.SOURCE_GAMEPAD
+            || (src & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK
+            || (src & InputDevice.SOURCE_DPAD) == InputDevice.SOURCE_DPAD;
+    }
+
+    private static float deadzone(float v) {
+        return Math.abs(v) < 0.07f ? 0f : Math.max(-1f, Math.min(1f, v));
+    }
+
+    private static int keyCodeToXInputBit(int keyCode) {
+        switch (keyCode) {
+            case KeyEvent.KEYCODE_DPAD_UP: return 1 << 0;
+            case KeyEvent.KEYCODE_DPAD_DOWN: return 1 << 1;
+            case KeyEvent.KEYCODE_DPAD_LEFT: return 1 << 2;
+            case KeyEvent.KEYCODE_DPAD_RIGHT: return 1 << 3;
+            case KeyEvent.KEYCODE_BUTTON_START: return 1 << 4;
+            case KeyEvent.KEYCODE_BUTTON_SELECT: return 1 << 5;
+            case KeyEvent.KEYCODE_BUTTON_THUMBL: return 1 << 6;
+            case KeyEvent.KEYCODE_BUTTON_THUMBR: return 1 << 7;
+            case KeyEvent.KEYCODE_BUTTON_L1: return 1 << 8;
+            case KeyEvent.KEYCODE_BUTTON_R1: return 1 << 9;
+            case KeyEvent.KEYCODE_BUTTON_MODE: return 1 << 10;
+            case KeyEvent.KEYCODE_BUTTON_A: return 1 << 12;
+            case KeyEvent.KEYCODE_BUTTON_B: return 1 << 13;
+            case KeyEvent.KEYCODE_BUTTON_X: return 1 << 14;
+            case KeyEvent.KEYCODE_BUTTON_Y: return 1 << 15;
+            default: return 0;
+        }
+    }
+
+    private void sendGamepadState(boolean immediate) {
+        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return;
+        long now = System.currentTimeMillis();
+        if (!immediate && (now - lastGpSendMs) < 8L) return; // Up to 120 Hz analog polling!
+        lastGpSendMs = now;
+        try {
+            JSONObject j = new JSONObject();
+            j.put("type", "gamepad");
+            j.put("buttons", gpButtons);
+            j.put("lx", gpLx);
+            j.put("ly", gpLy);
+            j.put("rx", gpRx);
+            j.put("ry", gpRy);
+            j.put("lt", gpLt);
+            j.put("rt", gpRt);
+            sendJson(j);
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent event) {
+        if (currentTarget.startsWith("monitor:") && allowPcControl && isGamepadSource(event.getSource())) {
+            int kc = event.getKeyCode();
+            boolean down = (event.getAction() == KeyEvent.ACTION_DOWN);
+            boolean up = (event.getAction() == KeyEvent.ACTION_UP);
+            if (!down && !up) return true;
+            if (kc == KeyEvent.KEYCODE_BUTTON_L2) {
+                gpLt = down ? 1.0f : 0.0f;
+                sendGamepadState(true);
+                return true;
+            }
+            if (kc == KeyEvent.KEYCODE_BUTTON_R2) {
+                gpRt = down ? 1.0f : 0.0f;
+                sendGamepadState(true);
+                return true;
+            }
+            int bit = keyCodeToXInputBit(kc);
+            if (bit != 0) {
+                if (down) gpButtons |= bit;
+                else gpButtons &= ~bit;
+                sendGamepadState(true);
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(MotionEvent ev) {
+        if (currentTarget.startsWith("monitor:") && allowPcControl
+                && ev.getAction() == MotionEvent.ACTION_MOVE
+                && (ev.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
+            gpLx = deadzone(ev.getAxisValue(MotionEvent.AXIS_X));
+            gpLy = deadzone(ev.getAxisValue(MotionEvent.AXIS_Y));
+            float rx = ev.getAxisValue(MotionEvent.AXIS_Z);
+            float ry = ev.getAxisValue(MotionEvent.AXIS_RZ);
+            if (rx == 0f && ry == 0f) {
+                rx = ev.getAxisValue(MotionEvent.AXIS_RX);
+                ry = ev.getAxisValue(MotionEvent.AXIS_RY);
+            }
+            gpRx = deadzone(rx);
+            gpRy = deadzone(ry);
+
+            float lt = Math.max(ev.getAxisValue(MotionEvent.AXIS_LTRIGGER), ev.getAxisValue(MotionEvent.AXIS_BRAKE));
+            float rt = Math.max(ev.getAxisValue(MotionEvent.AXIS_RTRIGGER), ev.getAxisValue(MotionEvent.AXIS_GAS));
+            gpLt = Math.max(0f, Math.min(1f, lt));
+            gpRt = Math.max(0f, Math.min(1f, rt));
+
+            float hx = ev.getAxisValue(MotionEvent.AXIS_HAT_X);
+            float hy = ev.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            gpButtons &= ~0x0F; // Clear DPAD bits 0..3
+            if (hy < -0.5f) gpButtons |= (1 << 0);
+            if (hy > 0.5f) gpButtons |= (1 << 1);
+            if (hx < -0.5f) gpButtons |= (1 << 2);
+            if (hx > 0.5f) gpButtons |= (1 << 3);
+
+            sendGamepadState(false);
+            return true;
+        }
+        return super.dispatchGenericMotionEvent(ev);
+    }
+
     @Override
     protected void onPause() {
         super.onPause();
         stopStream();
+        stopAudio();
     }
 
     @Override
@@ -1391,6 +1856,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     protected void onDestroy() {
         if (altHeld) sendMod("alt", false);
         stopStream();
+        stopAudio();
         sendExecutor.shutdownNow();
         super.onDestroy();
     }

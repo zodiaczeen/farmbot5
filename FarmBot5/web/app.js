@@ -1841,16 +1841,26 @@ async function loadStreamDiagnostics() {
     $('pendingRequests').innerHTML = reqs.length ? reqs.map(r => `
       <div class="panel" style="border-color:var(--accent);padding:10px;">
         <strong>🔔 Access Request: ${esc(r.name)}</strong>
-        <div class="toolbar" style="margin-top:6px;">
+        <div class="toolbar" style="margin-top:6px;flex-wrap:wrap;gap:6px;">
           <select data-req-mins="${esc(r.id)}">
             <option value="1">1 min</option>
+            <option value="3">3 min</option>
             <option value="10">10 min</option>
             <option value="30">30 min</option>
             <option value="60" selected>1 hr</option>
             <option value="360">6 hr</option>
             <option value="1440">24 hr</option>
             <option value="0">Unlimited</option>
+            <option value="custom">Custom...</option>
           </select>
+          <span data-req-custom-wrap="${esc(r.id)}" style="display:none;align-items:center;gap:4px;">
+            <input type="number" min="1" step="1" value="15" style="width:68px;" data-req-custom-val="${esc(r.id)}">
+            <select data-req-custom-unit="${esc(r.id)}" style="width:auto;">
+              <option value="1" selected>min</option>
+              <option value="60">hr</option>
+              <option value="1440">days</option>
+            </select>
+          </span>
           <label class="checkbox-inline"><input type="checkbox" data-req-pc="${esc(r.id)}">PC</label>
           <label class="checkbox-inline"><input type="checkbox" data-req-bot="${esc(r.id)}">CoC</label>
           <label class="checkbox-inline"><input type="checkbox" data-req-files="${esc(r.id)}">Files</label>
@@ -1920,11 +1930,25 @@ if ($('reqAccessBtn')) {
   });
 }
 if ($('pendingRequests')) {
+  $('pendingRequests').addEventListener('change', ev => {
+    const sel = ev.target.closest('[data-req-mins]');
+    if (!sel) return;
+    const wrap = document.querySelector(`[data-req-custom-wrap="${sel.dataset.reqMins}"]`);
+    if (wrap) wrap.style.display = sel.value === 'custom' ? 'inline-flex' : 'none';
+  });
   $('pendingRequests').addEventListener('click', async ev => {
     const appBtn = ev.target.closest('[data-approve-req]');
     if (appBtn) {
       const id = appBtn.dataset.approveReq;
-      const mins = Number(document.querySelector(`[data-req-mins="${id}"]`)?.value ?? 60);
+      const selVal = document.querySelector(`[data-req-mins="${id}"]`)?.value ?? '60';
+      let mins;
+      if (selVal === 'custom') {
+        const qty = Math.max(1, Number(document.querySelector(`[data-req-custom-val="${id}"]`)?.value || 15));
+        const mult = Math.max(1, Number(document.querySelector(`[data-req-custom-unit="${id}"]`)?.value || 1));
+        mins = Math.round(qty * mult);
+      } else {
+        mins = Number(selVal);
+      }
       const perms = {
         pc_control: !!document.querySelector(`[data-req-pc="${id}"]`)?.checked,
         bot_control: !!document.querySelector(`[data-req-bot="${id}"]`)?.checked,
@@ -1941,15 +1965,30 @@ if ($('pendingRequests')) {
     }
   });
 }
+if ($('guestMinutes')) {
+  $('guestMinutes').addEventListener('change', () => {
+    const wrap = $('guestCustomWrap');
+    if (wrap) wrap.style.display = $('guestMinutes').value === 'custom' ? 'inline-flex' : 'none';
+  });
+}
 $('refreshStreamHealth').addEventListener('click', () => loadStreamDiagnostics().catch(e => msg(e.message)));
 $('retryStreams').addEventListener('click', async () => {
   await post('/api/stream/retry', {}, 'Capture reset; viewers will reconnect');
   loadStreamDiagnostics().catch(e => msg(e.message));
 });
 $('createViewInvite').addEventListener('click', async () => {
+  const gSel = $('guestMinutes')?.value ?? '60';
+  let gMins;
+  if (gSel === 'custom') {
+    const qty = Math.max(1, Number($('guestCustomVal')?.value || 15));
+    const mult = Math.max(1, Number($('guestCustomUnit')?.value || 1));
+    gMins = Math.round(qty * mult);
+  } else {
+    gMins = Number(gSel);
+  }
   const payload = {
     label: ($('guestLabel')?.value || 'Guest').trim() || 'Guest',
-    session_minutes: Number($('guestMinutes')?.value ?? 60),
+    session_minutes: gMins,
     perms: {
       pc_control: !!$('guestPermPc')?.checked,
       bot_control: !!$('guestPermBot')?.checked,
@@ -3545,21 +3584,58 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-// 1-Tap Magic Link auto-pairing: https://<pc>.ts.net/?pair=<token>
+// 1-Tap Magic Link auto-pairing + Smart Android Handoff (Open in App vs Continue in Chrome)
+async function completeAutoPair(autoToken) {
+  try {
+    await api('/api/pair', { token: autoToken.trim() });
+    if ($('handoff')) $('handoff').hidden = true;
+    if (window.FarmBotNative && typeof window.FarmBotNative.onPaired === 'function') {
+      window.FarmBotNative.onPaired();
+    }
+    msg('Auto-paired with your PC!');
+  } catch (e) {
+    if ($('handoff')) $('handoff').hidden = true;
+    // If already paired with a valid session cookie, silently continue instead of showing an error
+    let alreadyAuthed = false;
+    try {
+      const sess = await fetch('/api/session', { credentials: 'same-origin' });
+      alreadyAuthed = sess.ok;
+    } catch (_) {}
+    if (!alreadyAuthed) {
+      msg('This one-time invite link was already used or expired — tap "Request Access from Admin" below.');
+    }
+  } finally {
+    // Always strip ?pair= from the URL so refreshing never retries a dead 1-use token
+    try { history.replaceState({}, document.title, window.location.pathname); } catch (_) {}
+  }
+  refresh();
+}
+
 async function bootstrap() {
   const params = new URLSearchParams(window.location.search);
   const autoToken = params.get('pair');
+  const isAndroidBrowser = /Android/i.test(navigator.userAgent || '') && !window.FarmBotNative;
+  if (autoToken && isAndroidBrowser && $('handoff')) {
+    $('handoff').hidden = false;
+    $('pair').hidden = true;
+    $('app').hidden = true;
+    setConnection('', 'Choose App or Browser');
+    const cleanOrigin = window.location.origin;
+    const intentUrl = `intent://connect?u=${encodeURIComponent(cleanOrigin)}&k=${encodeURIComponent(autoToken.trim())}#Intent;scheme=farmbot5;package=com.personal.farmbot5;end`;
+    $('handoffOpenAppBtn').onclick = () => {
+      window.location.href = intentUrl;
+    };
+    $('handoffBrowserBtn').onclick = async () => {
+      $('handoffBrowserBtn').disabled = true;
+      $('handoffBrowserBtn').textContent = 'Connecting...';
+      await completeAutoPair(autoToken);
+      setInterval(refresh, 2000);
+      setInterval(desktopFrame, 550);
+    };
+    return;
+  }
   if (autoToken) {
-    try {
-      await api('/api/pair', { token: autoToken.trim() });
-      history.replaceState({}, document.title, window.location.pathname);
-      if (window.FarmBotNative && typeof window.FarmBotNative.onPaired === 'function') {
-        window.FarmBotNative.onPaired();
-      }
-      msg('Auto-paired with your PC!');
-    } catch (e) {
-      msg('Auto-pair failed: ' + e.message);
-    }
+    await completeAutoPair(autoToken);
   }
   setInterval(refresh, 2000);
   setInterval(desktopFrame, 550);

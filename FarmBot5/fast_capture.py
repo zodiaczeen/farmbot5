@@ -153,6 +153,7 @@ def capture_monitor_dxgi_bgra(mon_idx=0):
     Returns cached last GPU frame when screen had zero pixel changes since last 16ms tick.
     Returns None if DXGI is unavailable (caller falls back to GDI BitBlt).
     """
+    ensure_1ms_timer()
     cam = _get_dxcam(int(mon_idx))
     if cam is None:
         return None
@@ -160,6 +161,11 @@ def capture_monitor_dxgi_bgra(mon_idx=0):
         with _DXGI_LOCK:
             frame = cam.grab()
         if frame is not None:
+            # Mark fresh DXGI buffer immutable so CaptureSlot can pass it zero-copy safely.
+            try:
+                frame.setflags(write=False)
+            except Exception:
+                pass
             _DXGI_LAST[int(mon_idx)] = frame
             return frame
         return _DXGI_LAST.get(int(mon_idx))
@@ -617,6 +623,62 @@ def mouse_up_monitor(monitor_index, x_norm, y_norm, button='left'):
         user32.SetCursorPos(px, py)
         user32.mouse_event(up, 0, 0, 0, 0)
     return px, py
+
+
+def probe_text_cursor(monitor_index, x_norm, y_norm):
+    """Move cursor to (x_norm, y_norm) and detect if Windows shows an I-beam text cursor or active caret."""
+    if os.name != 'nt':
+        return False
+    ensure_dpi_v2()
+    px, py, _ = monitor_to_abs(monitor_index, x_norm, y_norm)
+    user32 = ctypes.windll.user32
+    with _WIN32_LOCK:
+        user32.SetCursorPos(px, py)
+    # Give the target app (Chrome, VS Code, Notepad, Explorer) ~28ms to process WM_SETCURSOR
+    time.sleep(0.028)
+    try:
+        class CURSORINFO(ctypes.Structure):
+            _fields_ = [
+                ('cbSize', wt.DWORD),
+                ('flags', wt.DWORD),
+                ('hCursor', wt.HANDLE),
+                ('ptScreenPos', POINT),
+            ]
+        ci = CURSORINFO()
+        ci.cbSize = ctypes.sizeof(CURSORINFO)
+        user32.LoadCursorW.argtypes = [wt.HINSTANCE, ctypes.c_void_p]
+        user32.LoadCursorW.restype = wt.HANDLE
+        user32.GetCursorInfo.argtypes = [ctypes.POINTER(CURSORINFO)]
+        user32.GetCursorInfo.restype = wt.BOOL
+        ibeam = user32.LoadCursorW(None, ctypes.c_void_p(32513))  # IDC_IBEAM
+        if user32.GetCursorInfo(ctypes.byref(ci)) and ci.hCursor and ibeam and ci.hCursor == ibeam:
+            return True
+    except Exception:
+        pass
+    try:
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [
+                ('cbSize', wt.DWORD),
+                ('flags', wt.DWORD),
+                ('hwndActive', wt.HWND),
+                ('hwndFocus', wt.HWND),
+                ('hwndCapture', wt.HWND),
+                ('hwndMenuOwner', wt.HWND),
+                ('hwndMoveSize', wt.HWND),
+                ('hwndCaret', wt.HWND),
+                ('rcCaret', wt.RECT),
+            ]
+        gti = GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(GUITHREADINFO)
+        if user32.GetGUIThreadInfo(0, ctypes.byref(gti)) and gti.hwndCaret:
+            # Verify point is inside the focused window that owns the text caret
+            hit = user32.WindowFromPoint(POINT(px, py))
+            if hit and (hit == gti.hwndCaret or hit == gti.hwndFocus or
+                        user32.GetAncestor(hit, 2) == user32.GetAncestor(gti.hwndCaret, 2)):
+                return True
+    except Exception:
+        pass
+    return False
 
 
 def release_mouse(button='left'):

@@ -22,6 +22,15 @@
   </header>
 
   <main>
+    <section id="handoff" hidden>
+      <div class="panel pair-panel stack">
+        <h1>Connect to PC</h1>
+        <p class="small-note">Choose how you want to open this invite link. The Android App gives you 60 FPS Ultra HEVC, S Pen, Controller &amp; Audio support; Chrome works immediately with no install.</p>
+        <button type="button" id="handoffOpenAppBtn">Open in FarmBot App (Recommended)</button>
+        <button type="button" id="handoffBrowserBtn" class="secondary">Continue in Chrome Browser</button>
+      </div>
+    </section>
+
     <section id="pair" hidden>
       <div class="panel pair-panel">
         <h1>Connect to your PC</h1>
@@ -444,10 +453,11 @@
           <div id="pairedDevices" class="stack"></div>
           <div class="panel stack" style="margin-top:10px;">
             <strong>Create Restricted Guest Invite (1-Use QR &amp; Key)</strong>
-            <div class="toolbar">
+            <div class="toolbar" style="flex-wrap:wrap;gap:6px;">
               <input id="guestLabel" placeholder="Device label (e.g. GF Phone)" value="GF Phone">
               <select id="guestMinutes">
                 <option value="1">1 minute</option>
+                <option value="3">3 minutes</option>
                 <option value="10">10 minutes</option>
                 <option value="30">30 minutes</option>
                 <option value="60" selected>1 hour</option>
@@ -455,7 +465,16 @@
                 <option value="1440">24 hours</option>
                 <option value="10080">7 days</option>
                 <option value="0">Unlimited</option>
+                <option value="custom">Custom...</option>
               </select>
+              <span id="guestCustomWrap" class="toolbar" style="display:none;gap:4px;margin:0;">
+                <input id="guestCustomVal" type="number" min="1" step="1" value="15" style="width:74px;" placeholder="Qty">
+                <select id="guestCustomUnit" style="width:auto;">
+                  <option value="1" selected>min</option>
+                  <option value="60">hr</option>
+                  <option value="1440">days</option>
+                </select>
+              </span>
             </div>
             <div class="actions">
               <label class="checkbox-inline"><input id="guestPermPc" type="checkbox">Control PC Screen</label>

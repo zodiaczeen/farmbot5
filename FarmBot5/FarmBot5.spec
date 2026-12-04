@@ -18,6 +18,8 @@ a = Analysis(
         ('host_service.py', '.'),
         ('stream_runtime.py', '.'),
         ('access_sessions.py', '.'),
+        ('audio_streamer.py', '.'),
+        ('gamepad_bridge.py', '.'),
         ('cloudflare_tunnel.py', '.'),
         ('mini_qr.py', '.'),
         ('fast_capture.py', '.'),

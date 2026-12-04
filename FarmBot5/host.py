@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 609
-APK_VERSION_NAME = '6.0.0-alpha10'
+APK_VERSION_CODE = 610
+APK_VERSION_NAME = '6.0.0-alpha11'
 _WOL_CACHE = None
 
 
@@ -76,6 +76,26 @@ def detect_host_wol_info():
         broadcast = f'{parts[0]}.{parts[1]}.{parts[2]}.255'
     _WOL_CACHE = {'mac': mac, 'ip': ip, 'broadcast': broadcast}
     return dict(_WOL_CACHE)
+
+
+_GAMEPAD_BRIDGE = None
+
+
+def _gp():
+    global _GAMEPAD_BRIDGE
+    if _GAMEPAD_BRIDGE is None:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import gamepad_bridge
+        _GAMEPAD_BRIDGE = gamepad_bridge.VirtualGamepadBridge()
+    return _GAMEPAD_BRIDGE
+
+
+def _audio():
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import audio_streamer
+    return audio_streamer
 
 
 def _fc():
@@ -1958,6 +1978,10 @@ class Controller:
                             drv.up()
                     else:
                         _fc().release_mouse(button)
+                        try:
+                            _gp().reset()
+                        except Exception:
+                            pass
                 except OSError:
                     pass
                 finally:
@@ -2497,16 +2521,37 @@ class Controller:
             return {'ok': True}
         if target.startswith('monitor:'):
             mon_idx = int(target.split(':', 1)[1])
+            if kind == 'gamepad':
+                if not self.remote:
+                    raise ValueError('Desktop control disabled on PC')
+                return _gp().apply_state(
+                    buttons=msg.get('buttons', 0),
+                    lx=msg.get('lx', 0.0),
+                    ly=msg.get('ly', 0.0),
+                    rx=msg.get('rx', 0.0),
+                    ry=msg.get('ry', 0.0),
+                    lt=msg.get('lt', 0.0),
+                    rt=msg.get('rt', 0.0),
+                )
+            if kind == 'long_press':
+                if not self.remote:
+                    raise ValueError('Desktop control disabled on PC')
+                fc = _fc()
+                nx = float(msg.get('x', 0.5))
+                ny = float(msg.get('y', 0.5))
+                if fc.probe_text_cursor(mon_idx, nx, ny):
+                    # Text input / I-beam cursor detected: click to place caret & open compact phone keyboard!
+                    fc.mouse_click_monitor(mon_idx, nx, ny, button='left', clicks=1)
+                    return {'ok': True, 'open_keyboard': True, 'x': nx, 'y': ny}
+                # Normal non-text target: right-click context menu
+                fc.mouse_click_monitor(mon_idx, nx, ny, button='right', clicks=1)
+                return {'ok': True, 'open_keyboard': False}
             if kind == 'pen':
                 if not self.remote:
                     raise ValueError('Desktop control disabled on PC')
                 action = str(msg.get('action', 'hover'))
                 if action not in ('hover', 'hover_exit', 'down', 'move', 'up', 'cancel'):
                     return {'ok': True}
-                if action in ('down', 'move'):
-                    for s in self.serials:
-                        if self.running(s):
-                            self.touch_human_hold(s, seconds=12.0)
                 _fc().inject_pen_monitor(
                     mon_idx,
                     float(msg.get('x', 0.5)),
@@ -2525,9 +2570,6 @@ class Controller:
             if kind in ('pdown', 'pmove', 'pup'):
                 if not self.remote:
                     raise ValueError('Desktop control disabled on PC')
-                for s in self.serials:
-                    if self.running(s):
-                        self.touch_human_hold(s, seconds=12.0)
                 fc = _fc()
                 btn = msg.get('button', 'left')
                 if kind == 'pdown':
@@ -2590,10 +2632,8 @@ class Controller:
     def _desktop_input(self, body):
         if not self.remote:
             raise ValueError('Desktop control disabled on PC')
-        # Auto-hold any running workers for 12s while user controls PC desktop (unless purchase_pending is live)
-        for s in self.serials:
-            if self.running(s):
-                self.touch_human_hold(s, seconds=12.0)
+        # Note: PC monitor input NEVER pauses background LDPlayer workers;
+        # only touching a specific emu:<serial> instance holds that worker.
         with self.screen_lock:
             mon_idx = int(body.get('monitor', 0))
             kind = body.get('kind')
@@ -3342,6 +3382,30 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     closed.set()
                     c.release_stream_input(self.connection)
+                    try:
+                        _gp().reset()
+                    except Exception:
+                        pass
+                    with c.lock:
+                        c.stream_sessions.pop(self.connection, None)
+                return
+            if path == '/ws/audio':
+                self._check_origin()
+                with c.lock:
+                    authenticated = self.auth()
+                    if authenticated:
+                        closed = threading.Event()
+                        c.stream_sessions[self.connection] = closed
+                if not authenticated:
+                    self.send(401, {'error': 'Pair with PC'})
+                    return
+                try:
+                    self._handle_ws_audio(q, closed)
+                except OSError:
+                    if not closed.is_set():
+                        raise
+                finally:
+                    closed.set()
                     with c.lock:
                         c.stream_sessions.pop(self.connection, None)
                 return
@@ -3533,6 +3597,11 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/pc/overview':
                 self.send(200, c.pc_overview())
+                return
+            if path == '/api/gamepad/status':
+                st = _gp().status()
+                st['audio_available'] = _audio().audio_available()
+                self.send(200, st)
                 return
             if path == '/api/pc/files':
                 dir_path = q.get('path', [''])[0]
@@ -3795,9 +3864,19 @@ class Handler(BaseHTTPRequestHandler):
                 )
                 return
             if path == '/api/access-request':
-                if not self._allow_request(ip, 'access_req', 10, 60):
+                client_ip = (self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For')
+                             or (self.client_address[0] if self.client_address else 'local')).split(',')[0].strip()
+                now_ts = time.monotonic()
+                bucket = getattr(c, '_access_req_hits', None)
+                if bucket is None:
+                    bucket = {}
+                    c._access_req_hits = bucket
+                hits = [t for t in bucket.get(client_ip, []) if now_ts - t < 60.0]
+                if len(hits) >= 10:
                     self.send(429, {'error': 'Too many access requests; wait a minute'})
                     return
+                hits.append(now_ts)
+                bucket[client_ip] = hits
                 req_info = c.access.submit_request(
                     name=b.get('name', 'Guest Phone'),
                     ua=self.headers.get('User-Agent', ''),
@@ -4072,6 +4151,71 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self.send(500, {'error': str(e)})
 
+    def _handle_ws_audio(self, q, closed):
+        """Stream live Windows WASAPI Loopback stereo AAC-LC (ADTS) audio over WebSocket."""
+        key = (self.headers.get('Sec-WebSocket-Key') or '').strip()
+        if not key or self.headers.get('Upgrade', '').lower() != 'websocket':
+            self.send(400, {'error': 'WebSocket upgrade required'})
+            return
+        accept = base64.b64encode(hashlib.sha1((key + WS_GUID).encode('ascii')).digest()).decode('ascii')
+        resp = (
+            'HTTP/1.1 101 Switching Protocols\r\n'
+            'Upgrade: websocket\r\n'
+            'Connection: Upgrade\r\n'
+            f'Sec-WebSocket-Accept: {accept}\r\n\r\n'
+        )
+        self.connection.sendall(resp.encode('ascii'))
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self.close_connection = True
+        send_lock = threading.Lock()
+
+        def ws_send(payload, opcode=0x2):
+            frame = _ws_encode_frame(payload, opcode=opcode)
+            with send_lock:
+                self.connection.sendall(frame)
+
+        def reader():
+            try:
+                while not closed.is_set():
+                    op, data = _ws_read_frame(self.connection)
+                    if op is None or op == 0x8:
+                        break
+                    if op == 0x9:
+                        ws_send(data, opcode=0xA)
+            except OSError:
+                pass
+            finally:
+                closed.set()
+
+        threading.Thread(target=reader, daemon=True).start()
+        streamer = None
+        try:
+            bitrate = int(q.get('bitrate', ['128'])[0])
+            streamer = _audio().WasapiAudioStreamer(bitrate_kbps=bitrate)
+            ws_send(json.dumps({
+                'type': 'audio_info',
+                'codec': 'aac',
+                'sample_rate': 48000,
+                'channels': 2,
+                'device': streamer.device_name,
+            }), opcode=0x1)
+            for adts_frame in streamer.iter_adts_frames():
+                if closed.is_set():
+                    break
+                ws_send(adts_frame, opcode=0x2)
+        except Exception as exc:
+            try:
+                ws_send(json.dumps({'type': 'error', 'error': str(exc)}), opcode=0x1)
+            except OSError:
+                pass
+        finally:
+            closed.set()
+            if streamer is not None:
+                streamer.close()
+
     def _handle_ws_stream(self, q, closed):
         """Upgrade HTTP connection to RFC 6455 WebSocket for low-latency OSLink live video + touch control."""
         c = self.server.ctrl
@@ -4134,7 +4278,16 @@ class Handler(BaseHTTPRequestHandler):
                         raise ValueError('Restricted access: PC Control disabled by Admin')
                     if tgt.startswith('emu:') and not self.has_perm('bot_control'):
                         raise ValueError('Restricted access: CoC Control disabled by Admin')
-                    c.session_stream_input(self.connection, tgt, payload)
+                    res = c.session_stream_input(self.connection, tgt, payload)
+                    if isinstance(res, dict) and res.get('open_keyboard'):
+                        try:
+                            ws_send(json.dumps({
+                                'type': 'open_keyboard',
+                                'x': res.get('x', 0.5),
+                                'y': res.get('y', 0.5),
+                            }), opcode=0x1)
+                        except OSError:
+                            pass
                 except Exception as exc:
                     try:
                         ws_send(json.dumps({'type': 'error', 'error': str(exc)}), opcode=0x1)

@@ -59,6 +59,46 @@ class StreamingControllerTests(unittest.TestCase):
         self.assertEqual(dispatch(self.ctrl, 'POST', '/api/action', {'serial': self.s0, 'action': 'start'}, headers=guest)[0], 403)
         self.assertEqual(dispatch(self.ctrl, 'GET', '/api/diagnostics', headers=guest)[0], 403)
 
+    def test_access_request_approve_claim_and_custom_duration(self):
+        # Guest submits access request without being logged in (regression for _allow_request bug)
+        st, raw, _ = dispatch(self.ctrl, 'POST', '/api/access-request', {'name': 'Sakshi'})
+        body = json.loads(raw.decode())
+        self.assertEqual(st, 200, body)
+        req_id, claim_secret = body['req_id'], body['claim_secret']
+        # Admin approves with custom 45-minute limit and PC Control + Files only
+        st2, raw2, _ = dispatch(
+            self.ctrl, 'POST', '/api/access-requests/approve',
+            {'id': req_id, 'session_minutes': 45, 'perms': {'pc_control': True, 'bot_control': False, 'files': True}},
+            headers=self.auth,
+        )
+        body2 = json.loads(raw2.decode())
+        self.assertEqual(st2, 200, body2)
+        # Guest claims approved session cookie
+        st3, raw3, headers3 = dispatch(
+            self.ctrl, 'POST', '/api/access-request/claim',
+            {'req_id': req_id, 'claim_secret': claim_secret},
+        )
+        body3 = json.loads(raw3.decode())
+        self.assertEqual(st3, 200, body3)
+        self.assertEqual(body3.get('status'), 'approved')
+        self.assertIn('fb_session=', headers3.get('Set-Cookie', ''))
+
+    def test_monitor_touch_does_not_pause_ldplayer_workers(self):
+        # Monitor 1 input must NEVER call touch_human_hold on running LDPlayer workers
+        self.ctrl.remote = True
+        fake_fc = Mock()
+        fake_fc.mouse_down_monitor.return_value = (100, 100)
+        fake_fc.mouse_up_monitor.return_value = (100, 100)
+        owner = object()
+        with patch.object(self.ctrl, 'running', return_value=True), \
+                patch.object(self.ctrl, 'touch_human_hold') as hold_mock, \
+                patch('host._fc', return_value=fake_fc):
+            self.ctrl.session_stream_input(owner, 'monitor:0', {'type': 'pdown', 'x': 0.5, 'y': 0.5, 'button': 'left'})
+            self.ctrl.session_stream_input(owner, 'monitor:0', {'type': 'pup', 'x': 0.5, 'y': 0.5, 'button': 'left'})
+        hold_mock.assert_not_called()
+        fake_fc.mouse_down_monitor.assert_called_once()
+        fake_fc.release_mouse.assert_called_once_with('left')
+
     def test_individual_revocation_preserves_other_credentials(self):
         first = self.pair(self.ctrl.token)
         second = self.pair(self.ctrl.token)
