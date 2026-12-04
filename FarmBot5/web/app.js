@@ -1962,15 +1962,17 @@ $('createViewInvite').addEventListener('click', async () => {
   const p = result.perms || {};
   const allowed = ['View', p.pc_control && 'PC Control', p.bot_control && 'CoC Bot', p.files && 'PC Files'].filter(Boolean).join(' + ');
   if ($('guestInviteTitle')) $('guestInviteTitle').textContent = `${result.label} (${allowed})`;
-  $('viewInvite').textContent = '1-use invite key: ' + result.token;
+  $('viewInvite').innerHTML = result.web_link
+    ? `WhatsApp / Browser link:<br><a href="${esc(result.web_link)}" target="_blank" rel="noopener">${esc(result.web_link)}</a>`
+    : ('1-use invite key: ' + esc(result.token));
   if ($('guestInviteQr')) $('guestInviteQr').innerHTML = result.qr_svg || '';
   if ($('guestInviteBox')) $('guestInviteBox').hidden = false;
 });
 if ($('copyGuestLinkBtn')) {
   $('copyGuestLinkBtn').addEventListener('click', () => {
     if (!latestGuestInvite) return;
-    const text = latestGuestInvite.magic_link || latestGuestInvite.token;
-    navigator.clipboard?.writeText(text).then(() => msg('Copied 1-tap guest invite link!'));
+    const text = latestGuestInvite.web_link || latestGuestInvite.magic_link || latestGuestInvite.token;
+    navigator.clipboard?.writeText(text).then(() => msg('Copied clickable WhatsApp / Browser invite link!'));
   });
 }
 if ($('copyGuestKeyBtn')) {
@@ -3551,6 +3553,9 @@ async function bootstrap() {
     try {
       await api('/api/pair', { token: autoToken.trim() });
       history.replaceState({}, document.title, window.location.pathname);
+      if (window.FarmBotNative && typeof window.FarmBotNative.onPaired === 'function') {
+        window.FarmBotNative.onPaired();
+      }
       msg('Auto-paired with your PC!');
     } catch (e) {
       msg('Auto-pair failed: ' + e.message);

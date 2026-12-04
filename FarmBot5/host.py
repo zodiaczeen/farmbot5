@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 607
-APK_VERSION_NAME = '6.0.0-alpha8'
+APK_VERSION_CODE = 608
+APK_VERSION_NAME = '6.0.0-alpha9'
 _WOL_CACHE = None
 
 
@@ -2570,7 +2570,8 @@ class Controller:
         if self.cf_sync_url and self.cf_sync_secret:
             extra_sync = f'&su={quote(self.cf_sync_url, safe="")}&sk={quote(self.cf_sync_secret, safe="")}'
         app_link = f'farmbot5://connect?u={quote(primary_url, safe="")}&k={quote(self.token, safe="")}{extra_sync}' if primary_url else ''
-        qr_svg = mini_qr.to_svg(app_link or magic_url, box_px=6, border=4) if primary_url else ''
+        # Use short clickable https:// magic_url for QR so Google Lens / Camera scans in 0.1s AND WhatsApp links are clickable!
+        qr_svg = mini_qr.to_svg(magic_url, box_px=6, border=4) if magic_url else ''
         return {
             'cloudflare_url': cf_url,
             'tailscale_url': ts_url,
@@ -3854,12 +3855,14 @@ class Handler(BaseHTTPRequestHandler):
                         if c.cf_sync_url and c.cf_sync_secret:
                             extra_sync = f'&su={_q(c.cf_sync_url, safe="")}&sk={_q(c.cf_sync_secret, safe="")}'
                         magic = f'farmbot5://connect?u={_q(base_u, safe="")}&k={_q(inv["token"], safe="")}{extra_sync}'
+                        web_link = f'{base_u}/?pair={_q(inv["token"], safe="")}'
                         inv['url'] = base_u
                         inv['magic_link'] = magic
-                        inv['web_link'] = f'{base_u}/?pair={_q(inv["token"], safe="")}'
+                        inv['web_link'] = web_link
                         try:
                             import mini_qr
-                            inv['qr_svg'] = mini_qr.to_svg(magic, box_px=6, border=4)
+                            # Encode short https:// web_link so Google Camera / Lens scans cleanly AND WhatsApp links are clickable!
+                            inv['qr_svg'] = mini_qr.to_svg(web_link, box_px=6, border=4)
                         except Exception:
                             inv['qr_svg'] = ''
                     self.send(200, inv)

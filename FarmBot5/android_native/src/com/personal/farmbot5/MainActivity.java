@@ -59,8 +59,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 607;
-    private static final String APP_VERSION_NAME = "6.0.0-alpha8";
+    private static final int APP_VERSION_CODE = 608;
+    private static final String APP_VERSION_NAME = "6.0.0-alpha9";
     private static final String KEY_PROFILES_JSON = "pc_profiles_json";
     private static final String KEY_ACTIVE_PROFILE_ID = "active_pc_profile_id";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
@@ -189,6 +189,14 @@ public class MainActivity extends Activity {
 
     private void saveServerUrl(String newBaseUrl) {
         String clean = newBaseUrl == null ? "" : newBaseUrl.trim();
+        if (clean.contains("?pair=")) {
+            try {
+                Uri parsed = Uri.parse(clean);
+                if (parsed.getScheme() != null && parsed.getAuthority() != null) {
+                    clean = parsed.getScheme() + "://" + parsed.getAuthority();
+                }
+            } catch (Exception ignored) {}
+        }
         while (clean.endsWith("/")) clean = clean.substring(0, clean.length() - 1);
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         String prev = prefs.getString(KEY_URL, "");
@@ -418,8 +426,18 @@ public class MainActivity extends Activity {
             .setView(box)
             .setPositiveButton("Connect & Save", (dlg, w) -> {
                 String nm = nameEt.getText().toString().trim();
-                String u = urlEt.getText().toString().trim();
+                String rawU = urlEt.getText().toString().trim();
                 String k = keyEt.getText().toString().trim();
+                String u = rawU;
+                // Auto-parse clickable WhatsApp invite link: https://.../?pair=<token>
+                if (rawU.contains("?pair=")) {
+                    try {
+                        Uri parsed = Uri.parse(rawU);
+                        String qp = parsed.getQueryParameter("pair");
+                        if (qp != null && !qp.trim().isEmpty() && k.isEmpty()) k = qp.trim();
+                        u = parsed.getScheme() + "://" + parsed.getAuthority();
+                    } catch (Exception ignored) {}
+                }
                 while (u.endsWith("/")) u = u.substring(0, u.length() - 1);
                 if (u.isEmpty()) {
                     Toast.makeText(this, "Enter the PC URL", Toast.LENGTH_SHORT).show();
@@ -1427,7 +1445,16 @@ public class MainActivity extends Activity {
     }
 
     private void openDashboard(String url) {
-        currentUrl = url;
+        String baseOnly = url;
+        if (url != null && url.contains("?pair=")) {
+            try {
+                Uri parsed = Uri.parse(url);
+                if (parsed.getScheme() != null && parsed.getAuthority() != null) {
+                    baseOnly = parsed.getScheme() + "://" + parsed.getAuthority();
+                }
+            } catch (Exception ignored) {}
+        }
+        currentUrl = baseOnly;
         pageHadError = false;
         offlineOverlay.setVisibility(View.GONE);
         setupView.setVisibility(View.GONE);
