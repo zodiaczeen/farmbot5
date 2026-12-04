@@ -59,8 +59,8 @@ public class MainActivity extends Activity {
     private static final String PREFS_NAME = "farmbot5_prefs";
     private static final String KEY_URL = "pc_url";
     private static final int FILE_CHOOSER_REQ = 1001;
-    private static final int APP_VERSION_CODE = 611;
-    private static final String APP_VERSION_NAME = "6.0.0-alpha12";
+    private static final int APP_VERSION_CODE = 612;
+    private static final String APP_VERSION_NAME = "6.0.0-alpha13";
     private static final String KEY_PROFILES_JSON = "pc_profiles_json";
     private static final String KEY_ACTIVE_PROFILE_ID = "active_pc_profile_id";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
@@ -90,6 +90,10 @@ public class MainActivity extends Activity {
     private EditText urlInput;
     private TextView setupError;
     private FrameLayout fullscreenContainer;
+    private FrameLayout sidebarOverlay;
+    private LinearLayout sidebarDrawer;
+    private LinearLayout sidebarPcList;
+    private TextView sidebarStatusTv;
     private long lastBackPressMs = 0L;
     private boolean updateChecked = false;
     private boolean wasBackgrounded = false;
@@ -134,6 +138,7 @@ public class MainActivity extends Activity {
         buildOfflineOverlay();
         buildSetupView();
         buildLockOverlay();
+        buildPcSidebar();
 
         FrameLayout contentStack = new FrameLayout(this);
         contentStack.addView(webView, new FrameLayout.LayoutParams(
@@ -158,6 +163,8 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rootContainer.addView(fullscreenContainer, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        rootContainer.addView(sidebarOverlay, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rootContainer.addView(lockOverlay, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(rootContainer);
@@ -176,6 +183,8 @@ public class MainActivity extends Activity {
                 openDashboard(saved);
             } else {
                 showSetup(null);
+                // Immediately open the Global PC Sidebar so any new APK user can pick an available PC and request permission!
+                openPcSidebar();
             }
         }
     }
@@ -694,14 +703,26 @@ public class MainActivity extends Activity {
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(Color.parseColor("#140F21"));
-        topBar.setPadding(dp(12), dp(8), dp(12), dp(8));
+        topBar.setPadding(dp(10), dp(8), dp(10), dp(8));
 
-        // Instagram-style Multi-PC Account Switcher pill (e.g. "Dell G15 ▾" <-> "Sakshi Laptop ▾")
+        // Slide-out Global PC Directory Sidebar button (shows all available PCs in system!)
+        Button sidebarBtn = makeCompactButton("☰", Color.parseColor("#2B1F47"), PANEL_LINE);
+        sidebarBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        sidebarBtn.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            openPcSidebar();
+        });
+        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sbLp.rightMargin = dp(6);
+        topBar.addView(sidebarBtn, sbLp);
+
+        // Multi-PC Switcher pill (opens slidebar with all available PCs)
         pcSwitcherBtn = makeCompactButton(getActivePcName() + " ▾", Color.parseColor("#241B38"), PANEL_LINE);
         pcSwitcherBtn.setTypeface(Typeface.DEFAULT_BOLD);
         pcSwitcherBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            showPcSwitcherDialog();
+            openPcSidebar();
         });
         topBar.addView(pcSwitcherBtn);
 
@@ -751,8 +772,7 @@ public class MainActivity extends Activity {
             pm.getMenu().add(0, 7, 3, "Wake-on-LAN Settings");
             pm.getMenu().add(0, 1, 4, "Check for APK Update (v" + APP_VERSION_NAME + ")");
             pm.getMenu().add(0, 2, 5, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
-            pm.getMenu().add(0, 3, 6, "Change PC URL");
-            pm.getMenu().add(0, 4, 7, "Open Tailscale VPN");
+            pm.getMenu().add(0, 3, 6, "Available PCs / Change URL");
             pm.setOnMenuItemClickListener(item -> {
                 int id = item.getItemId();
                 if (id == 5) {
@@ -769,9 +789,7 @@ public class MainActivity extends Activity {
                 } else if (id == 2) {
                     toggleBiometricLock();
                 } else if (id == 3) {
-                    showSetup(null);
-                } else if (id == 4) {
-                    openTailscaleApp();
+                    openPcSidebar();
                 }
                 return true;
             });
@@ -1001,31 +1019,28 @@ public class MainActivity extends Activity {
         card.setPadding(dp(20), dp(22), dp(20), dp(22));
 
         TextView title = new TextView(this);
-        title.setText("Connect Pixel 7a to PC");
+        title.setText("Connect Phone to PC");
         title.setTextColor(TEXT_WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(title);
 
         TextView desc = new TextView(this);
-        desc.setText("Enter your PC's private Tailscale HTTPS URL (recommended) or LAN address.\n\n"
-            + "On Windows PC run once:\n  tailscale serve --bg 8765\n\n"
-            + "Then enter https://your-pc.tailxxxx.ts.net below. "
-            + "You will enter the pairing key once inside FarmBot 5 and stay logged in automatically.");
+        desc.setText("Tap ☰ above to pick any online PC in the system and request access, OR paste a PC Cloudflare URL / 1-Tap invite link below.");
         desc.setTextColor(TEXT_MUTED);
         desc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         desc.setPadding(0, dp(10), 0, dp(16));
         card.addView(desc);
 
         TextView lbl = new TextView(this);
-        lbl.setText("PC Host URL");
+        lbl.setText("PC Cloudflare URL");
         lbl.setTextColor(PURPLE_LIGHT);
         lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         lbl.setTypeface(Typeface.DEFAULT_BOLD);
         card.addView(lbl);
 
         urlInput = new EditText(this);
-        urlInput.setHint("https://your-pc.tailxxxx.ts.net");
+        urlInput.setHint("https://xxxx.trycloudflare.com");
         urlInput.setHintTextColor(Color.parseColor("#6E6285"));
         urlInput.setTextColor(TEXT_WHITE);
         urlInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -1120,7 +1135,7 @@ public class MainActivity extends Activity {
         card.addView(title);
 
         TextView body = new TextView(this);
-        body.setText("Check that your PC is awake and FarmBot 6 (Cloudflare Tunnel or Tailscale) is running.\n\nTap Wake PC on home Wi-Fi or Retry...");
+        body.setText("Check that your PC is awake and FarmBot 5 Cloudflare Tunnel is running, or pick another PC from the sidebar.");
         body.setTextColor(TEXT_MUTED);
         body.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         body.setPadding(0, dp(10), 0, dp(18));
@@ -1135,11 +1150,11 @@ public class MainActivity extends Activity {
         wLp.setMarginEnd(dp(8));
         btnRow.addView(wakeBtn, wLp);
 
-        Button tsBtn = makeCompactButton("Tailscale", PURPLE_DEEP, 0);
-        tsBtn.setOnClickListener(v -> openTailscaleApp());
+        Button pickBtn = makeCompactButton("Switch PC", PURPLE_DEEP, 0);
+        pickBtn.setOnClickListener(v -> openPcSidebar());
         LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         tsLp.setMarginEnd(dp(8));
-        btnRow.addView(tsBtn, tsLp);
+        btnRow.addView(pickBtn, tsLp);
 
         Button retryBtn = makeCompactButton("Retry", BG_DARK, PANEL_LINE);
         retryBtn.setOnClickListener(v -> {
@@ -1159,17 +1174,197 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
     }
 
-    private void openTailscaleApp() {
-        try {
-            Intent intent = getPackageManager().getLaunchIntentForPackage("com.tailscale.ipn");
-            if (intent != null) {
-                startActivity(intent);
-            } else {
-                Toast.makeText(this, "Tailscale app not installed", Toast.LENGTH_SHORT).show();
+    private void buildPcSidebar() {
+        sidebarOverlay = new FrameLayout(this);
+        sidebarOverlay.setBackgroundColor(Color.parseColor("#A8000000"));
+        sidebarOverlay.setVisibility(View.GONE);
+        sidebarOverlay.setOnClickListener(v -> closePcSidebar());
+
+        sidebarDrawer = new LinearLayout(this);
+        sidebarDrawer.setOrientation(LinearLayout.VERTICAL);
+        sidebarDrawer.setBackgroundColor(Color.parseColor("#140F21"));
+        sidebarDrawer.setPadding(dp(14), dp(36), dp(14), dp(20));
+        sidebarDrawer.setClickable(true);
+
+        LinearLayout head = new LinearLayout(this);
+        head.setOrientation(LinearLayout.HORIZONTAL);
+        head.setGravity(Gravity.CENTER_VERTICAL);
+        TextView hdr = new TextView(this);
+        hdr.setText("Available PCs");
+        hdr.setTextColor(TEXT_WHITE);
+        hdr.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        hdr.setTypeface(Typeface.DEFAULT_BOLD);
+        head.addView(hdr, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button refBtn = makeCompactButton("↻", PANEL_BG, PANEL_LINE);
+        refBtn.setOnClickListener(v -> refreshPcSidebar());
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.rightMargin = dp(6);
+        head.addView(refBtn, rlp);
+
+        Button closeBtn = makeCompactButton("✕", PANEL_BG, PANEL_LINE);
+        closeBtn.setOnClickListener(v -> closePcSidebar());
+        head.addView(closeBtn);
+        sidebarDrawer.addView(head);
+
+        sidebarStatusTv = new TextView(this);
+        sidebarStatusTv.setText("Select any PC to connect or request access");
+        sidebarStatusTv.setTextColor(TEXT_MUTED);
+        sidebarStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        sidebarStatusTv.setPadding(0, dp(6), 0, dp(10));
+        sidebarDrawer.addView(sidebarStatusTv);
+
+        ScrollView scroll = new ScrollView(this);
+        sidebarPcList = new LinearLayout(this);
+        sidebarPcList.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(sidebarPcList);
+        sidebarDrawer.addView(scroll, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        Button addBtn = makeCompactButton("+ Add / Enter Custom PC URL", PURPLE_DEEP, 0);
+        addBtn.setOnClickListener(v -> {
+            closePcSidebar();
+            showSetup(null);
+        });
+        LinearLayout.LayoutParams alp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        alp.topMargin = dp(10);
+        sidebarDrawer.addView(addBtn, alp);
+
+        FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(dp(290), ViewGroup.LayoutParams.MATCH_PARENT, Gravity.START);
+        sidebarOverlay.addView(sidebarDrawer, dlp);
+    }
+
+    private void openPcSidebar() {
+        if (sidebarOverlay == null) return;
+        sidebarOverlay.setVisibility(View.VISIBLE);
+        refreshPcSidebar();
+    }
+
+    private void closePcSidebar() {
+        if (sidebarOverlay != null) sidebarOverlay.setVisibility(View.GONE);
+    }
+
+    private void refreshPcSidebar() {
+        if (sidebarPcList == null) return;
+        sidebarStatusTv.setText("Checking online PCs in system...");
+        renderSidebarRows(new java.util.ArrayList<>());
+        new Thread(() -> {
+            java.util.List<FarmBotApi.SystemPc> pcs = FarmBotApi.fetchSystemPcs(MainActivity.this);
+            runOnUiThread(() -> {
+                sidebarStatusTv.setText(pcs.isEmpty()
+                    ? "No PCs published yet — tap + Add PC URL or open FarmBot on your PC"
+                    : pcs.size() + " PC(s) in system · Tap to connect or request access");
+                renderSidebarRows(pcs);
+            });
+        }, "FarmBot6-PcDirectory").start();
+    }
+
+    private void renderSidebarRows(java.util.List<FarmBotApi.SystemPc> systemPcs) {
+        sidebarPcList.removeAllViews();
+        java.util.Set<String> seenIds = new java.util.HashSet<>();
+
+        if (!systemPcs.isEmpty()) {
+            TextView sec = new TextView(this);
+            sec.setText("SYSTEM PCS (CLOUDFLARE)");
+            sec.setTextColor(PURPLE_LIGHT);
+            sec.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            sec.setTypeface(Typeface.DEFAULT_BOLD);
+            sec.setPadding(dp(2), dp(6), dp(2), dp(6));
+            sidebarPcList.addView(sec);
+
+            for (FarmBotApi.SystemPc pc : systemPcs) {
+                seenIds.add(pc.id);
+                addSidebarPcCard(pc.id, pc.name, pc.url, pc.online, pc.owner);
             }
-        } catch (Exception e) {
-            Toast.makeText(this, "Could not open Tailscale", Toast.LENGTH_SHORT).show();
         }
+
+        org.json.JSONArray local = loadPcProfiles();
+        boolean addedLocalHdr = false;
+        for (int i = 0; i < local.length(); i++) {
+            org.json.JSONObject o = local.optJSONObject(i);
+            if (o == null) continue;
+            String id = o.optString("id", "");
+            String name = o.optString("name", "Saved PC");
+            String url = o.optString("url", "");
+            if (url.isEmpty() || seenIds.contains(id)) continue;
+            if (!addedLocalHdr) {
+                TextView sec = new TextView(this);
+                sec.setText("SAVED PROFILES");
+                sec.setTextColor(TEXT_MUTED);
+                sec.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                sec.setTypeface(Typeface.DEFAULT_BOLD);
+                sec.setPadding(dp(2), dp(12), dp(2), dp(6));
+                sidebarPcList.addView(sec);
+                addedLocalHdr = true;
+            }
+            addSidebarPcCard(id, name, url, false, "");
+        }
+    }
+
+    private void addSidebarPcCard(String pcId, String pcName, String pcUrl, boolean online, String owner) {
+        boolean isCurrent = !currentUrl.isEmpty() && currentUrl.equalsIgnoreCase(pcUrl);
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(roundedBox(
+            isCurrent ? Color.parseColor("#2B1F47") : PANEL_BG,
+            isCurrent ? PURPLE_DEEP : PANEL_LINE, 10));
+        card.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.bottomMargin = dp(8);
+        card.setLayoutParams(clp);
+
+        TextView t = new TextView(this);
+        t.setText((online ? "● " : "○ ") + pcName + (isCurrent ? "  ✓" : ""));
+        t.setTextColor(online ? STATUS_GREEN : TEXT_WHITE);
+        t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        card.addView(t);
+
+        String subTxt = (online ? "Online" : "Saved")
+            + (owner != null && !owner.isEmpty() ? (" · " + owner) : "")
+            + " · Tap to connect / request permission";
+        TextView s = new TextView(this);
+        s.setText(subTxt);
+        s.setTextColor(TEXT_MUTED);
+        s.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        s.setPadding(0, dp(3), 0, 0);
+        card.addView(s);
+
+        card.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+            closePcSidebar();
+            connectToSystemPc(pcId, pcName, pcUrl);
+        });
+        sidebarPcList.addView(card);
+    }
+
+    private void connectToSystemPc(String pcId, String pcName, String pcUrl) {
+        persistCurrentIntoActiveProfile();
+        org.json.JSONArray arr = loadPcProfiles();
+        org.json.JSONObject matched = null;
+        for (int i = 0; i < arr.length(); i++) {
+            org.json.JSONObject o = arr.optJSONObject(i);
+            if (o != null && (pcId.equals(o.optString("id")) || pcName.equalsIgnoreCase(o.optString("name")))) {
+                matched = o;
+                try { o.put("url", pcUrl); } catch (Exception ignored) {}
+                break;
+            }
+        }
+        if (matched == null) {
+            matched = new org.json.JSONObject();
+            try {
+                matched.put("id", pcId);
+                matched.put("name", pcName);
+                matched.put("url", pcUrl);
+                matched.put("cookie", "");
+                arr.put(matched);
+            } catch (Exception ignored) {}
+        }
+        savePcProfiles(arr);
+        switchToPcProfile(matched);
     }
 
     private void requestNotificationPermissionIfNeeded() {

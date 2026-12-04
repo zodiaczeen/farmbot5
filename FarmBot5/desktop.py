@@ -136,38 +136,6 @@ def set_autostart_enabled(enabled, root):
     return shortcut.is_file()
 
 
-def find_tailscale_exe():
-    for cand in (
-        shutil.which('tailscale'),
-        r'C:\Program Files\Tailscale\tailscale.exe',
-        r'C:\Program Files (x86)\Tailscale\tailscale.exe',
-    ):
-        if cand and Path(cand).is_file():
-            return str(Path(cand).resolve())
-    return ''
-
-
-def detect_tailscale_serve_url():
-    ts = find_tailscale_exe()
-    if not ts:
-        return ''
-    try:
-        proc = subprocess.run(
-            [ts, 'serve', 'status'],
-            capture_output=True,
-            text=True,
-            timeout=4,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        for line in (proc.stdout or '').splitlines():
-            s = line.strip()
-            if s.startswith('https://') and '.ts.net' in s:
-                return s.split()[0].rstrip('/')
-    except Exception:
-        pass
-    return ''
-
-
 def make_qr_pixmap(text, target_px=260):
     host_dir = str(locate_host_script().parent)
     if host_dir not in sys.path:
@@ -496,30 +464,39 @@ class Shell(QMainWindow):
 
     def pair(self):
         try:
-            from urllib.parse import quote
             token = self._read_host_settings()['token']
-            ts_url = detect_tailscale_serve_url()
-            magic_url = f'{ts_url}/?pair={token}' if ts_url else ''
-            app_link = f'farmbot5://connect?u={quote(ts_url, safe="")}&k={quote(token, safe="")}' if ts_url else ''
+            cf_url = ''
+            magic_url = ''
+            try:
+                req = urllib.request.Request(
+                    f'http://127.0.0.1:{self.port}/api/pair-info',
+                    headers={'Authorization': f'Bearer {token}'},
+                )
+                with urllib.request.urlopen(req, timeout=4) as r:
+                    pinfo = json.loads(r.read().decode('utf-8'))
+                    cf_url = pinfo.get('active_url', '')
+                    magic_url = pinfo.get('magic_url', '')
+            except Exception:
+                pass
 
             dlg = QDialog(self)
-            dlg.setWindowTitle('Connect Pixel 7a — 1-Scan QR')
+            dlg.setWindowTitle('Connect Phone — 1-Scan QR')
             dlg.setMinimumWidth(440)
             lay = QVBoxLayout(dlg)
 
-            title = QLabel('<b>Scan this QR with your Pixel 7a Camera</b>')
+            title = QLabel('<b>Scan this QR with your Phone Camera</b>')
             title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lay.addWidget(title)
 
-            if ts_url:
+            if magic_url:
                 qr_lbl = QLabel()
                 qr_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                qr_lbl.setPixmap(make_qr_pixmap(app_link, 260))
+                qr_lbl.setPixmap(make_qr_pixmap(magic_url, 260))
                 lay.addWidget(qr_lbl)
                 hint = QLabel(
-                    f'Point your Pixel 7a Camera at the QR and tap <b>Open FarmBot 5</b>.<br>'
-                    f'It saves your PC URL and pairs automatically — zero typing!<br>'
-                    f'PC URL: <code>{ts_url}</code>'
+                    f'Scan with your phone camera or share this link on WhatsApp.<br>'
+                    f'Choose <b>Open in FarmBot App</b> or <b>Continue in Chrome</b>.<br>'
+                    f'Cloudflare URL: <code>{cf_url}</code>'
                 )
                 hint.setWordWrap(True)
                 hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -527,8 +504,8 @@ class Shell(QMainWindow):
                 QApplication.clipboard().setText(magic_url)
             else:
                 hint = QLabel(
-                    'Tailscale Serve is not enabled yet on this PC.<br>'
-                    'Click <b>Auto-Setup Tailscale</b> below (or run <code>tailscale serve --bg 8765</code>).'
+                    'Cloudflare Tunnel is starting up.<br>'
+                    'Wait a few seconds and click <b>Connect Phone</b> again, or use Diagnostics → Cloudflare Tunnel.'
                 )
                 hint.setWordWrap(True)
                 hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -547,16 +524,6 @@ class Shell(QMainWindow):
             copy_key = QPushButton('Copy Key Only')
             copy_key.clicked.connect(lambda: QApplication.clipboard().setText(token))
             btn_row.addWidget(copy_key)
-            if not ts_url and find_tailscale_exe():
-                setup_ts = QPushButton('Auto-Setup Tailscale')
-                def run_ts():
-                    ts = find_tailscale_exe()
-                    proc = subprocess.run([ts, 'serve', '--bg', str(self.port)], capture_output=True, text=True, timeout=15, creationflags=CREATE_NO_WINDOW)
-                    QMessageBox.information(dlg, 'Tailscale Serve', (proc.stdout or proc.stderr or 'Done').strip())
-                    dlg.accept()
-                    self.pair()
-                setup_ts.clicked.connect(run_ts)
-                btn_row.addWidget(setup_ts)
             close_btn = QPushButton('Close')
             close_btn.clicked.connect(dlg.accept)
             btn_row.addWidget(close_btn)

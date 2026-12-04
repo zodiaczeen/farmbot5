@@ -1,4 +1,4 @@
-"""Zero-Tailscale Cloudflare Tunnel manager (free HTTPS + WSS edge routing via cloudflared.exe).
+"""Cloudflare Tunnel manager (free HTTPS + WSS edge routing via cloudflared.exe).
 
 Supports two modes:
   1. Quick Tunnel (zero account, zero card, zero domain): spawns `cloudflared tunnel --url http://127.0.0.1:<port>`
@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import threading
@@ -37,14 +38,21 @@ def find_cloudflared():
     return shutil.which('cloudflared') or ''
 
 
-def publish_sync_url(sync_url, sync_secret, tunnel_url):
-    """Push the active Quick Tunnel URL to the user's permanent free Cloudflare Worker."""
+def publish_sync_url(sync_url, sync_secret, tunnel_url, pc_id='', pc_name='', owner=''):
+    """Push this PC's active Quick Tunnel URL & identity to the multi-PC Cloudflare Worker registry."""
     su = str(sync_url or '').strip().rstrip('/')
     sk = str(sync_secret or '').strip()
     tu = str(tunnel_url or '').strip().rstrip('/')
     if not su or not sk or not tu:
         return False, 'Sync URL or secret not configured'
-    payload_str = json.dumps({'url': tu})
+    host_name = str(pc_name or socket.gethostname() or 'FarmBot PC').strip()
+    pid = str(pc_id or host_name).strip().lower()
+    payload_str = json.dumps({
+        'url': tu,
+        'pc_id': pid,
+        'name': host_name,
+        'owner': str(owner or os.environ.get('USERNAME', '')).strip(),
+    })
     req = urllib.request.Request(
         su + '/update',
         data=payload_str.encode('utf-8'),

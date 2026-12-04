@@ -31,10 +31,14 @@ def perms_for_item(item):
 class AccessSessions:
     def __init__(self, path, read, write):
         self.path, self.write = path, write
+        self.read = read
+        self.blocked_path = path.parent / 'blocked_devices.json'
         self.lock = threading.RLock()
         self.items = read(path, {})
+        raw_blocked = read(self.blocked_path, {})
+        self.blocked = raw_blocked if isinstance(raw_blocked, dict) else {}
         self.invites = {}  # token -> {'expires_at', 'role', 'label', 'perms', 'session_ttl'}
-        self.requests = {}  # req_id -> {'id', 'name', 'ua', 'created', 'status', 'claim_secret', 'credential', 'role', 'perms'}
+        self.requests = {}  # req_id -> {'id', 'name', 'ua', 'device_id', 'ip', 'created', 'status', 'claim_secret', 'credential', 'role', 'perms'}
         self.invite = ''
         self.invite_until = 0
         self._prune()
@@ -92,10 +96,27 @@ class AccessSessions:
                 'session_minutes': 0 if ttl_sec >= 365 * 86400 else round(ttl_sec / 60.0, 2),
             }
 
-    def submit_request(self, name='Guest', ua=''):
-        """Guest device requests access after logout/expiry; notifies Main Admin."""
+    def is_blocked(self, device_id='', ip=''):
+        with self.lock:
+            did = str(device_id or '').strip()
+            cip = str(ip or '').strip()
+            for entry in self.blocked.values():
+                if not isinstance(entry, dict):
+                    continue
+                if did and entry.get('device_id') and entry['device_id'] == did:
+                    return True
+                if cip and entry.get('ip') and entry['ip'] == cip:
+                    return True
+            return False
+
+    def submit_request(self, name='Guest', ua='', device_id='', ip=''):
+        """Guest device requests access after logout/expiry or from sidebar PC list; notifies Main Admin."""
         with self.lock:
             self._prune()
+            did = str(device_id or '').strip()[:80]
+            cip = str(ip or '').strip()[:64]
+            if self.is_blocked(device_id=did, ip=cip):
+                raise ValueError('Access blocked by PC Admin')
             if len(self.requests) >= 20:
                 # Drop oldest completed/pending request
                 oldest = sorted(self.requests.values(), key=lambda r: r['created'])[0]['id']
@@ -107,6 +128,8 @@ class AccessSessions:
                 'id': req_id,
                 'name': clean_name,
                 'ua': str(ua or '')[:120],
+                'device_id': did,
+                'ip': cip,
                 'created': time.time(),
                 'status': 'pending',
                 'claim_secret': claim_secret,
@@ -165,6 +188,40 @@ class AccessSessions:
             req['credential'] = ''
             return {'ok': True}
 
+    def block_request(self, req_id):
+        """Deny and permanently block the requesting device/IP until Main Admin unblocks it."""
+        with self.lock:
+            self._prune()
+            req = self.requests.get(req_id)
+            if not req:
+                raise ValueError('Access request not found')
+            req['status'] = 'blocked'
+            req['credential'] = ''
+            bid = secrets.token_hex(8)
+            self.blocked[bid] = {
+                'id': bid,
+                'name': req.get('name', 'Blocked Device')[:60],
+                'device_id': req.get('device_id', ''),
+                'ip': req.get('ip', ''),
+                'blocked_at': time.time(),
+            }
+            self.write(self.blocked_path, self.blocked)
+            return {'ok': True, 'blocked': self.blocked[bid]}
+
+    def list_blocked(self):
+        with self.lock:
+            return sorted(
+                [dict(v) for v in self.blocked.values() if isinstance(v, dict)],
+                key=lambda x: x.get('blocked_at', 0),
+                reverse=True,
+            )
+
+    def unblock_device(self, block_id):
+        with self.lock:
+            self.blocked.pop(str(block_id or ''), None)
+            self.write(self.blocked_path, self.blocked)
+            return {'ok': True}
+
     def claim_request(self, req_id, claim_secret):
         with self.lock:
             self._prune()
@@ -178,9 +235,9 @@ class AccessSessions:
                 perms = dict(req['perms'])
                 self.requests.pop(req_id, None)  # Claimable strictly once!
                 return {'status': 'approved', 'credential': cred, 'role': role, 'perms': perms}
-            if st == 'denied':
+            if st in ('denied', 'blocked'):
                 self.requests.pop(req_id, None)
-                return {'status': 'denied'}
+                return {'status': st}
             return {'status': 'pending'}
 
     def view_invitation(self):

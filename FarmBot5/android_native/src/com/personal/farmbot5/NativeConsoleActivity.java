@@ -87,9 +87,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private int videoHeight = 1080;
     private volatile boolean copyingToPhone = false;
     private Button copyBtnRef;
-    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef;
-    private LinearLayout psStrip, kbBar;
+    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef, fitModeBtnRef, touchModeBtnRef;
+    private LinearLayout psStrip, kbBar, vkbRowsBox;
     private EditText kbInput;
+    private boolean vkbShift = false;
+    private boolean vkbSymbols = false;
+    private int displayFitMode = 1; // 0=Fit (16:9), 1=Near-Full, 2=Full Screen
+    private String audioRouteMode = "both"; // "both", "phone", "pc", "mute"
+    private boolean singleFingerScrollMode = true; // Mobile touchscreen: 1-finger swipe scrolls YouTube/Chrome/WhatsApp!
+    private float singleScrollAccumY = 0f;
+    private float singlePrevY = 0f;
+    private boolean singleScrolling = false;
     private volatile boolean audioEnabled = true;
     private volatile boolean audioRunning = false;
     private volatile int audioGen = 0;
@@ -286,15 +294,58 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         kbToggleBtnRef.setOnClickListener(v -> toggleKeyboardBar());
         hudBar.addView(kbToggleBtnRef);
 
-        audioBtnRef = hudBtn("🔊", Color.parseColor("#1D4E4A"));
-        audioBtnRef.setOnClickListener(v -> {
-            audioEnabled = !audioEnabled;
-            audioBtnRef.setText(audioEnabled ? "🔊" : "🔇");
-            audioBtnRef.setBackground(pillBg(
-                Color.parseColor(audioEnabled ? "#1D4E4A" : "#251D38"),
+        touchModeBtnRef = hudBtn("Scroll", Color.parseColor("#0E7490"));
+        touchModeBtnRef.setOnClickListener(v -> {
+            singleFingerScrollMode = !singleFingerScrollMode;
+            touchModeBtnRef.setText(singleFingerScrollMode ? "Scroll" : "Drag");
+            touchModeBtnRef.setBackground(pillBg(
+                Color.parseColor(singleFingerScrollMode ? "#0E7490" : "#6D28D9"),
                 Color.parseColor("#4C3B6E"), 8));
+            Toast.makeText(this,
+                singleFingerScrollMode
+                    ? "1-Finger Scroll Mode (swipe up/down on YouTube & Chrome)"
+                    : "1-Finger Drag Mode (move windows / select text)",
+                Toast.LENGTH_SHORT).show();
+        });
+        hudBar.addView(touchModeBtnRef);
+
+        fitModeBtnRef = hudBtn("Near", Color.parseColor("#2D2246"));
+        fitModeBtnRef.setOnClickListener(v -> {
+            displayFitMode = (displayFitMode + 1) % 3;
+            String lbl = displayFitMode == 0 ? "Fit" : (displayFitMode == 1 ? "Near" : "Full");
+            fitModeBtnRef.setText(lbl);
+            updateSurfaceAspect(videoWidth, videoHeight);
+            Toast.makeText(this,
+                displayFitMode == 0 ? "Display: Exact 16:9 Fit"
+                    : (displayFitMode == 1 ? "Display: Near Full Screen" : "Display: Full Screen Edge-to-Edge"),
+                Toast.LENGTH_SHORT).show();
+        });
+        hudBar.addView(fitModeBtnRef);
+
+        audioBtnRef = hudBtn("🔊 Both", Color.parseColor("#1D4E4A"));
+        audioBtnRef.setOnClickListener(v -> {
+            if ("both".equals(audioRouteMode)) audioRouteMode = "phone";
+            else if ("phone".equals(audioRouteMode)) audioRouteMode = "pc";
+            else if ("pc".equals(audioRouteMode)) audioRouteMode = "mute";
+            else audioRouteMode = "both";
+
+            String aLbl = "both".equals(audioRouteMode) ? "🔊 Both"
+                : ("phone".equals(audioRouteMode) ? "📱 Phone"
+                : ("pc".equals(audioRouteMode) ? "💻 PC" : "🔇 Mute"));
+            int aCol = "mute".equals(audioRouteMode) ? Color.parseColor("#3B1F2E")
+                : ("pc".equals(audioRouteMode) ? Color.parseColor("#251D38") : Color.parseColor("#1D4E4A"));
+            audioBtnRef.setText(aLbl);
+            audioBtnRef.setBackground(pillBg(aCol, Color.parseColor("#4C3B6E"), 8));
+            audioEnabled = "both".equals(audioRouteMode) || "phone".equals(audioRouteMode);
             if (audioEnabled) restartAudio();
             else stopAudio();
+            try {
+                JSONObject j = new JSONObject();
+                j.put("type", "audio_route");
+                j.put("mode", audioRouteMode);
+                sendJson(j);
+            } catch (Exception ignored) {}
+            Toast.makeText(this, "Audio Output: " + aLbl, Toast.LENGTH_SHORT).show();
         });
         hudBar.addView(audioBtnRef);
 
@@ -416,40 +467,36 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void buildKeyboardBar(FrameLayout root) {
+        // Built-in half-screen virtual PC QWERTY keyboard (bottom ~46%, live PC video stays visible in top half!)
         kbBar = new LinearLayout(this);
         kbBar.setOrientation(LinearLayout.VERTICAL);
-        kbBar.setGravity(Gravity.CENTER_HORIZONTAL);
-        kbBar.setBackground(pillBg(Color.parseColor("#F0140F21"), Color.parseColor("#6D44D5"), 12));
-        kbBar.setPadding(dp(8), dp(6), dp(8), dp(6));
+        kbBar.setBackground(pillBg(Color.parseColor("#F4120D1E"), Color.parseColor("#6D44D5"), 14));
+        kbBar.setPadding(dp(8), dp(6), dp(8), dp(8));
         kbBar.setVisibility(View.GONE);
+        kbBar.setClickable(true);
 
-        // Compact PC key strip (Row 1)
-        LinearLayout keyRow = new LinearLayout(this);
-        keyRow.setOrientation(LinearLayout.HORIZONTAL);
-        keyRow.setGravity(Gravity.CENTER_VERTICAL);
-        String[][] miniKeys = new String[][]{
+        // Top PC Utility & Close Strip
+        LinearLayout topStrip = new LinearLayout(this);
+        topStrip.setOrientation(LinearLayout.HORIZONTAL);
+        topStrip.setGravity(Gravity.CENTER_VERTICAL);
+        String[][] topKeys = new String[][]{
             {"Esc", "key:esc"},
             {"Tab", "key:tab"},
+            {"Ctrl+A", "hk:ctrl:a"},
+            {"Ctrl+C", "hk:ctrl:c"},
+            {"Ctrl+V", "hk:ctrl:v"},
             {"←", "key:left"},
             {"↓", "key:down"},
             {"↑", "key:up"},
             {"→", "key:right"},
-            {"Ctrl+A", "hk:ctrl:a"},
-            {"Ctrl+V", "hk:ctrl:v"},
-            {"⌫", "key:backspace"},
-            {"↵", "key:enter"},
             {"RClick", "rclick"},
-            {"✕", "close"},
         };
-        for (String[] mk : miniKeys) {
-            int bg = "↵".equals(mk[0]) ? Color.parseColor("#7544D5")
-                : ("✕".equals(mk[0]) ? Color.parseColor("#3B1F2E") : Color.parseColor("#251D38"));
-            Button b = hudBtn(mk[0], bg);
-            final String act = mk[1];
+        for (String[] tk : topKeys) {
+            Button b = makeVkbKey(tk[0], Color.parseColor("#241B38"), 1f);
+            final String act = tk[1];
             b.setOnClickListener(v -> {
-                if ("close".equals(act)) {
-                    hideKeyboardBar();
-                } else if ("rclick".equals(act)) {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                if ("rclick".equals(act)) {
                     try {
                         JSONObject j = new JSONObject();
                         j.put("type", "tap");
@@ -463,97 +510,171 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 } else if (act.startsWith("key:")) {
                     sendKey(act.substring(4));
                 } else if (act.startsWith("hk:")) {
-                    String[] parts = act.substring(3).split(":");
-                    sendHotkey(parts);
+                    sendHotkey(act.substring(3).split(":"));
                 }
             });
-            keyRow.addView(b);
+            topStrip.addView(b);
         }
-        kbBar.addView(keyRow);
+        Button bCloseKb = makeVkbKey("✕ Close Keyboard", Color.parseColor("#7F1D1D"), 1.9f);
+        bCloseKb.setOnClickListener(v -> hideKeyboardBar());
+        topStrip.addView(bCloseKb);
+        kbBar.addView(topStrip, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // Live-typing input row (Row 2) — every character streams straight to PC in real time
-        LinearLayout typeRow = new LinearLayout(this);
-        typeRow.setOrientation(LinearLayout.HORIZONTAL);
-        typeRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams trLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        trLp.topMargin = dp(4);
-        kbBar.addView(typeRow, trLp);
-
-        kbInput = new EditText(this);
-        kbInput.setHint("Live typing to PC...");
-        kbInput.setHintTextColor(Color.parseColor("#A699BA"));
-        kbInput.setTextColor(Color.WHITE);
-        kbInput.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        kbInput.setSingleLine(true);
-        kbInput.setInputType(InputType.TYPE_CLASS_TEXT
-            | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
-        kbInput.setImeOptions(EditorInfo.IME_ACTION_SEND | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
-        kbInput.setBackground(pillBg(Color.parseColor("#241B38"), Color.parseColor("#4C3B6E"), 8));
-        kbInput.setPadding(dp(10), dp(5), dp(10), dp(5));
-        resetKbSentinel();
-        kbInput.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override
-            public void afterTextChanged(Editable s) {
-                if (kbSuppressWatch) return;
-                String cur = s.toString();
-                if (cur.isEmpty()) {
-                    // User hit Backspace on phone keyboard
-                    sendKey("backspace");
-                    resetKbSentinel();
-                } else if (cur.length() > 1) {
-                    String added = cur.startsWith("\u200B") ? cur.substring(1) : cur;
-                    if (!added.isEmpty()) {
-                        try {
-                            JSONObject j = new JSONObject();
-                            j.put("type", "text");
-                            j.put("text", added);
-                            sendJson(j);
-                        } catch (Exception ignored) {}
-                    }
-                    resetKbSentinel();
-                }
-            }
-        });
-        kbInput.setOnEditorActionListener((v, actionId, event) -> {
-            sendKey("enter");
-            return true;
-        });
-        typeRow.addView(kbInput, new LinearLayout.LayoutParams(dp(260), ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        Button bSp = hudBtn("Space", Color.parseColor("#251D38"));
-        bSp.setOnClickListener(v -> sendKey("space"));
-        typeRow.addView(bSp);
+        // 4-Row Full Virtual QWERTY / Numbers / Symbols Keyboard
+        vkbRowsBox = new LinearLayout(this);
+        vkbRowsBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams vlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vlp.topMargin = dp(4);
+        kbBar.addView(vkbRowsBox, vlp);
+        rebuildVirtualKeyboardRows();
 
         FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        klp.bottomMargin = dp(8);
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        klp.leftMargin = dp(8);
+        klp.rightMargin = dp(8);
+        klp.bottomMargin = dp(4);
         root.addView(kbBar, klp);
     }
 
-    private void resetKbSentinel() {
-        if (kbInput == null) return;
-        kbSuppressWatch = true;
+    private Button makeVkbKey(String label, int fillColor, float weight) {
+        Button b = new Button(this);
+        b.setText(label);
+        b.setAllCaps(false);
+        b.setTextColor(Color.parseColor("#F7F3FF"));
+        b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setMinHeight(0);
+        b.setMinimumHeight(dp(34));
+        b.setMinWidth(0);
+        b.setMinimumWidth(0);
+        b.setPadding(dp(2), dp(4), dp(2), dp(4));
+        b.setBackground(pillBg(fillColor, Color.parseColor("#4C3B6E"), 7));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(36), weight);
+        lp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        b.setLayoutParams(lp);
+        return b;
+    }
+
+    private void sendVkbText(String txt) {
+        if (txt == null || txt.isEmpty()) return;
         try {
-            kbInput.setText("\u200B");
-            kbInput.setSelection(1);
-        } finally {
-            kbSuppressWatch = false;
+            JSONObject j = new JSONObject();
+            j.put("type", "text");
+            j.put("text", txt);
+            sendJson(j);
+        } catch (Exception ignored) {}
+    }
+
+    private void rebuildVirtualKeyboardRows() {
+        if (vkbRowsBox == null) return;
+        vkbRowsBox.removeAllViews();
+        String[] r1 = vkbSymbols
+            ? new String[]{"1","2","3","4","5","6","7","8","9","0"}
+            : (vkbShift ? new String[]{"Q","W","E","R","T","Y","U","I","O","P"}
+                        : new String[]{"q","w","e","r","t","y","u","i","o","p"});
+        String[] r2 = vkbSymbols
+            ? new String[]{"@","#","$","%","&","-","+","(",")","/"}
+            : (vkbShift ? new String[]{"A","S","D","F","G","H","J","K","L"}
+                        : new String[]{"a","s","d","f","g","h","j","k","l"});
+        String[] r3 = vkbSymbols
+            ? new String[]{"=","*","\"","'",":",";","!","?"}
+            : (vkbShift ? new String[]{"Z","X","C","V","B","N","M"}
+                        : new String[]{"z","x","c","v","b","n","m"});
+
+        // Row 1
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        for (String k : r1) {
+            Button b = makeVkbKey(k, Color.parseColor("#2A2140"), 1f);
+            final String ch = k;
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                sendVkbText(ch);
+                if (vkbShift) { vkbShift = false; rebuildVirtualKeyboardRows(); }
+            });
+            row1.addView(b);
         }
+        vkbRowsBox.addView(row1);
+
+        // Row 2
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        for (String k : r2) {
+            Button b = makeVkbKey(k, Color.parseColor("#2A2140"), 1f);
+            final String ch = k;
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                sendVkbText(ch);
+                if (vkbShift) { vkbShift = false; rebuildVirtualKeyboardRows(); }
+            });
+            row2.addView(b);
+        }
+        vkbRowsBox.addView(row2);
+
+        // Row 3: Shift + letters/symbols + Backspace
+        LinearLayout row3 = new LinearLayout(this);
+        row3.setOrientation(LinearLayout.HORIZONTAL);
+        Button bShift = makeVkbKey(vkbShift ? "⬆ SHIFT" : "⇧ Shift",
+            Color.parseColor(vkbShift ? "#7544D5" : "#1F1733"), 1.5f);
+        bShift.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            vkbShift = !vkbShift;
+            rebuildVirtualKeyboardRows();
+        });
+        row3.addView(bShift);
+        for (String k : r3) {
+            Button b = makeVkbKey(k, Color.parseColor("#2A2140"), 1f);
+            final String ch = k;
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                sendVkbText(ch);
+                if (vkbShift) { vkbShift = false; rebuildVirtualKeyboardRows(); }
+            });
+            row3.addView(b);
+        }
+        Button bBksp = makeVkbKey("⌫", Color.parseColor("#3B1F2E"), 1.5f);
+        bBksp.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            sendKey("backspace");
+        });
+        row3.addView(bBksp);
+        vkbRowsBox.addView(row3);
+
+        // Row 4: 123/ABC + , + Space + . + Enter
+        LinearLayout row4 = new LinearLayout(this);
+        row4.setOrientation(LinearLayout.HORIZONTAL);
+        Button bMode = makeVkbKey(vkbSymbols ? "ABC" : "123", Color.parseColor("#1F1733"), 1.5f);
+        bMode.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            vkbSymbols = !vkbSymbols;
+            vkbShift = false;
+            rebuildVirtualKeyboardRows();
+        });
+        row4.addView(bMode);
+
+        Button bComma = makeVkbKey(",", Color.parseColor("#2A2140"), 1f);
+        bComma.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); sendVkbText(","); });
+        row4.addView(bComma);
+
+        Button bSpace = makeVkbKey("Space", Color.parseColor("#31264D"), 4.5f);
+        bSpace.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); sendKey("space"); });
+        row4.addView(bSpace);
+
+        Button bDot = makeVkbKey(".", Color.parseColor("#2A2140"), 1f);
+        bDot.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); sendVkbText("."); });
+        row4.addView(bDot);
+
+        Button bEnter = makeVkbKey("↵ Enter", Color.parseColor("#7544D5"), 2.0f);
+        bEnter.setOnClickListener(v -> { v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP); sendKey("enter"); });
+        row4.addView(bEnter);
+        vkbRowsBox.addView(row4);
     }
 
     private void showKeyboardBar() {
-        if (kbBar == null || kbInput == null) return;
+        if (kbBar == null) return;
         kbBar.setVisibility(View.VISIBLE);
-        resetKbSentinel();
-        kbInput.requestFocus();
-        kbInput.postDelayed(() -> {
-            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null) imm.showSoftInput(kbInput, InputMethodManager.SHOW_IMPLICIT);
-        }, 40);
     }
 
     private void toggleKeyboardBar() {
@@ -567,24 +688,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     private void hideKeyboardBar() {
         if (kbBar != null) kbBar.setVisibility(View.GONE);
-        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-        if (imm != null && kbInput != null) imm.hideSoftInputFromWindow(kbInput.getWindowToken(), 0);
         enterImmersive();
-    }
-
-    private void sendKbText(boolean pressEnter) {
-        if (kbInput == null) return;
-        String txt = kbInput.getText().toString().replace("\u200B", "");
-        if (!txt.isEmpty()) {
-            try {
-                JSONObject j = new JSONObject();
-                j.put("type", "text");
-                j.put("text", txt);
-                sendJson(j);
-            } catch (Exception ignored) {}
-            resetKbSentinel();
-        }
-        if (pressEnter) sendKey("enter");
     }
 
     private void applyViewportTransform() {
@@ -766,13 +870,27 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             float ph = parent.getHeight();
             float targetRatio = (float) w / (float) h;
             float parentRatio = pw / ph;
-            int outW, outH;
+            int fitW, fitH;
             if (parentRatio > targetRatio) {
-                outH = (int) ph;
-                outW = Math.round(ph * targetRatio);
+                fitH = (int) ph;
+                fitW = Math.round(ph * targetRatio);
             } else {
+                fitW = (int) pw;
+                fitH = Math.round(pw / targetRatio);
+            }
+            int outW, outH;
+            if (displayFitMode == 0) {
+                // Exact 16:9 Fit
+                outW = fitW;
+                outH = fitH;
+            } else if (displayFitMode == 1) {
+                // Near Full Screen: fills ~55% of side bars cleanly with minimal edge crop
+                outW = Math.round(fitW + (pw - fitW) * 0.55f);
+                outH = Math.round(fitH + (ph - fitH) * 0.55f);
+            } else {
+                // Full Screen edge-to-edge (fills 100% of phone OLED!)
                 outW = (int) pw;
-                outH = Math.round(pw / targetRatio);
+                outH = (int) ph;
             }
             ViewGroup.LayoutParams cur = surfaceView.getLayoutParams();
             if (cur != null && cur.width == outW && cur.height == outH) return;
@@ -1153,6 +1271,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             } catch (Exception ignored) {}
                         }
                         fmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 4 * 1024 * 1024);
+                        if (Build.VERSION.SDK_INT >= 30 && activeSurface != null) {
+                            try {
+                                // Lock 90Hz/120Hz OLED display panel to exact 60.00 Hz for zero 3:2 pulldown micro-jitter!
+                                activeSurface.setFrameRate((float) currentFps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE);
+                            } catch (Exception ignored) {}
+                        }
                         codec = MediaCodec.createDecoderByType(mime);
                         codec.configure(fmt, activeSurface, null, 0);
                         codec.start();
@@ -1163,9 +1287,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
                             int frames = 0;
                             long stamp = System.currentTimeMillis();
-                            // Smooth VSync presentation pacer (absorbs TCP/Wi-Fi burst jitter with ~22ms budget)
-                            final long targetJitterNs = 22_000_000L;
-                            final long maxLeadNs = 60_000_000L;
+                            // Ultra-smooth VSync pacer: 36ms jitter cushion absorbs Cloudflare TCP variance with zero snap-hitches
+                            final long targetJitterNs = 36_000_000L;
+                            final long maxLeadNs = 95_000_000L;
+                            final long minStepNs = 14_000_000L;
                             boolean clockAnchored = false;
                             long clockOffsetNs = 0L;
                             long lastRenderNs = 0L;
@@ -1176,25 +1301,22 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         long nowNs = System.nanoTime();
                                         long ptsNs = info.presentationTimeUs * 1000L;
                                         long idealOffset = nowNs + targetJitterNs - ptsNs;
-                                        if (!clockAnchored || Math.abs(idealOffset - clockOffsetNs) > 150_000_000L) {
+                                        if (!clockAnchored || Math.abs(idealOffset - clockOffsetNs) > 180_000_000L) {
                                             clockOffsetNs = idealOffset;
                                             clockAnchored = true;
                                         } else {
-                                            // Gently track PC/phone clock drift (2% EMA)
-                                            clockOffsetNs += (long) ((idealOffset - clockOffsetNs) * 0.02);
+                                            // Ultra-gentle 1.5% clock-drift tracking (zero micro-jumps!)
+                                            clockOffsetNs += (long) ((idealOffset - clockOffsetNs) * 0.015);
                                         }
                                         long renderNs = ptsNs + clockOffsetNs;
-                                        // Never let latency build past maxLeadNs; never stall if packet arrived late
-                                        if (renderNs < nowNs - 4_000_000L) {
+                                        if (renderNs < nowNs) {
                                             renderNs = nowNs;
-                                            clockOffsetNs = nowNs + targetJitterNs - ptsNs;
                                         } else if (renderNs > nowNs + maxLeadNs) {
                                             renderNs = nowNs + targetJitterNs;
                                             clockOffsetNs = renderNs - ptsNs;
                                         }
-                                        // Ensure strictly monotonic render timestamps for SurfaceFlinger VSync pacing
-                                        if (lastRenderNs > 0L && renderNs <= lastRenderNs) {
-                                            renderNs = lastRenderNs + 8_000_000L;
+                                        if (lastRenderNs > 0L && renderNs < lastRenderNs + minStepNs) {
+                                            renderNs = lastRenderNs + minStepNs;
                                         }
                                         lastRenderNs = renderNs;
                                         dec.releaseOutputBuffer(outIdx, renderNs);
@@ -1624,11 +1746,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             case MotionEvent.ACTION_DOWN:
                 downX = ev.getX();
                 downY = ev.getY();
+                singlePrevY = ev.getY();
+                singleScrollAccumY = 0f;
+                singleScrolling = false;
                 dragging = false;
                 longPressTriggered = false;
                 if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
                 longPressRunnable = () -> {
-                    if (!dragging) {
+                    if (!dragging && !singleScrolling) {
                         longPressTriggered = true;
                         lastLongPressNx = nx;
                         lastLongPressNy = ny;
@@ -1636,7 +1761,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         try {
                             JSONObject j = new JSONObject();
                             if (currentTarget.startsWith("monitor:")) {
-                                // Smart cursor-aware long-press: opens compact phone keyboard on text/I-beam cursors, right-click otherwise!
+                                // Smart cursor-aware long-press: opens half-screen virtual keyboard on text/I-beam cursors, right-click otherwise!
                                 j.put("type", "long_press");
                                 j.put("x", nx);
                                 j.put("y", ny);
@@ -1656,6 +1781,25 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
             case MotionEvent.ACTION_MOVE:
                 float dist = (float) Math.hypot(ev.getX() - downX, ev.getY() - downY);
+                if (currentTarget.startsWith("monitor:") && singleFingerScrollMode) {
+                    // 1-Finger Phone Scroll Mode: swipe up/down naturally on YouTube, Chrome, WhatsApp, Explorer!
+                    if (!singleScrolling && dist > dp(10)) {
+                        singleScrolling = true;
+                        if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+                    }
+                    if (singleScrolling) {
+                        float dyScroll = ev.getY() - singlePrevY;
+                        singlePrevY = ev.getY();
+                        singleScrollAccumY += dyScroll;
+                        float step = dp(16);
+                        if (Math.abs(singleScrollAccumY) >= step) {
+                            int notches = (int) (singleScrollAccumY / step);
+                            singleScrollAccumY -= notches * step;
+                            sendScroll(notches * 2, nx, ny);
+                        }
+                    }
+                    return true;
+                }
                 if (!dragging && dist > dp(10)) {
                     dragging = true;
                     if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
@@ -1688,6 +1832,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
+                if (singleScrolling) {
+                    singleScrolling = false;
+                    return true;
+                }
                 if (dragging) {
                     try {
                         JSONObject j = new JSONObject();

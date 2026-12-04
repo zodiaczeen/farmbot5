@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 611
-APK_VERSION_NAME = '6.0.0-alpha12'
+APK_VERSION_CODE = 612
+APK_VERSION_NAME = '6.0.0-alpha13'
 _WOL_CACHE = None
 
 
@@ -343,39 +343,8 @@ def find_ldconsole():
     return ''
 
 
-def find_tailscale():
-    """Locate Tailscale CLI even when not yet on current process PATH."""
-    candidates = [
-        shutil.which('tailscale'),
-        r'C:\Program Files\Tailscale\tailscale.exe',
-        r'C:\Program Files (x86)\Tailscale\tailscale.exe',
-    ]
-    for cand in candidates:
-        if cand and Path(cand).is_file():
-            return str(Path(cand).resolve())
-    return ''
-
-
-def detect_tailscale_url():
-    """Best-effort detection of active Tailscale Serve HTTPS URL on this PC."""
-    ts = find_tailscale()
-    if not ts:
-        return ''
-    try:
-        proc = subprocess.run(
-            [ts, 'serve', 'status'],
-            capture_output=True,
-            text=True,
-            timeout=4,
-            creationflags=CREATE_NO_WINDOW,
-        )
-        for line in (proc.stdout or '').splitlines():
-            s = line.strip()
-            if s.startswith('https://') and '.ts.net' in s:
-                return s.split()[0].rstrip('/')
-    except Exception:
-        pass
-    return ''
+DEFAULT_SYSTEM_SYNC_URL = 'https://farmbot6-sync.zodiaczeen.workers.dev'
+DEFAULT_SYSTEM_SYNC_SECRET = 'ipzzwmB5gvfbi3nWeF7A5fLK4Cokfvsu'
 
 
 class Controller:
@@ -471,8 +440,8 @@ class Controller:
         self.cloudflare_enabled = bool(settings.get('cloudflare_enabled', True))
         self.cloudflare_token = str(settings.get('cloudflare_token', '') or '').strip()
         self.cloudflare_hostname = str(settings.get('cloudflare_hostname', '') or '').strip()
-        self.cf_sync_url = str(settings.get('cf_sync_url', '') or '').strip().rstrip('/')
-        self.cf_sync_secret = str(settings.get('cf_sync_secret', '') or '').strip() or secrets.token_urlsafe(24)
+        self.cf_sync_url = str(settings.get('cf_sync_url', '') or DEFAULT_SYSTEM_SYNC_URL).strip().rstrip('/')
+        self.cf_sync_secret = str(settings.get('cf_sync_secret', '') or DEFAULT_SYSTEM_SYNC_SECRET).strip()
         self._cf_sync_status = ''
         self._cf_tunnel = None
         self._port = 8765
@@ -1114,7 +1083,6 @@ class Controller:
                     profiles.append({'serial': s, 'valid': True, 'error': ''})
                 except Exception as exc:
                     profiles.append({'serial': s, 'valid': False, 'error': str(exc)})
-            tailscale_bin = find_tailscale()
             return {
                 'root': str(self.root),
                 'python': py_info,
@@ -1123,8 +1091,6 @@ class Controller:
                 'ldconsole': {'path': self.ldconsole, 'found': bool(self.ldconsole)},
                 'assets': assets,
                 'profiles': profiles,
-                'tailscale_installed': bool(tailscale_bin),
-                'tailscale_url': detect_tailscale_url() if tailscale_bin else '',
                 'remote_desktop': self.remote,
                 'webhook_url': self.webhook_url,
                 'webhook_configured': bool(self.webhook_url),
@@ -2533,6 +2499,17 @@ class Controller:
                     lt=msg.get('lt', 0.0),
                     rt=msg.get('rt', 0.0),
                 )
+            if kind == 'audio_route':
+                if not self.remote:
+                    raise ValueError('Desktop control disabled on PC')
+                mode = str(msg.get('mode', 'both')).lower()
+                # Note: Windows WASAPI loopback captures post-mix audio; keep PC speakers unmuted
+                # when streaming to Phone/Both, and mute PC only when user chooses 'mute'.
+                try:
+                    _aud().set_pc_speaker_mute(mode == 'mute')
+                except Exception:
+                    pass
+                return {'ok': True, 'audio_route': mode}
             if kind == 'long_press':
                 if not self.remote:
                     raise ValueError('Desktop control disabled on PC')
@@ -2600,13 +2577,12 @@ class Controller:
         raise ValueError('Unknown input target')
 
     def pair_info(self):
-        """Return 1-tap phone pairing URLs + scannable QR SVG (prefers active Cloudflare Tunnel over Tailscale)."""
+        """Return 1-tap phone pairing URLs + scannable QR SVG over active Cloudflare Tunnel."""
         from urllib.parse import quote
         import mini_qr
         cf = self.tunnel_status()
         cf_url = cf.get('url', '') if cf.get('running') else ''
-        ts_url = detect_tailscale_url()
-        primary_url = cf_url or ts_url
+        primary_url = cf_url
         magic_url = f'{primary_url}/?pair={self.token}' if primary_url else ''
         extra_sync = ''
         if self.cf_sync_url and self.cf_sync_secret:
@@ -2616,9 +2592,8 @@ class Controller:
         qr_svg = mini_qr.to_svg(magic_url, box_px=6, border=4) if magic_url else ''
         return {
             'cloudflare_url': cf_url,
-            'tailscale_url': ts_url,
             'active_url': primary_url,
-            'transport': 'cloudflare' if cf_url else ('tailscale' if ts_url else ''),
+            'transport': 'cloudflare' if cf_url else '',
             'token': self.token,
             'magic_url': magic_url,
             'app_link': app_link,
@@ -3497,7 +3472,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, c.export_diagnostics(), headers={'Content-Disposition': 'attachment; filename="farmbot-diagnostics.json"'})
                 return
             if path == '/api/devices':
-                self.send(200, {'devices': c.access.list_devices(), 'requests': c.access.list_requests()})
+                self.send(200, {
+                    'devices': c.access.list_devices(),
+                    'requests': c.access.list_requests(),
+                    'blocked': c.access.list_blocked(),
+                })
                 return
             if path == '/api/discovery':
                 self.send(200, c.discover_devices())
@@ -3936,10 +3915,16 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 hits.append(now_ts)
                 bucket[client_ip] = hits
-                req_info = c.access.submit_request(
-                    name=b.get('name', 'Guest Phone'),
-                    ua=self.headers.get('User-Agent', ''),
-                )
+                try:
+                    req_info = c.access.submit_request(
+                        name=b.get('name', 'Guest Phone'),
+                        ua=self.headers.get('User-Agent', ''),
+                        device_id=b.get('device_id', ''),
+                        ip=client_ip,
+                    )
+                except ValueError as exc:
+                    self.send(403, {'error': str(exc)})
+                    return
                 try:
                     c.notify(
                         'access_request',
@@ -3984,8 +3969,8 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send(403, {'error': 'Restricted access: Main Admin permission required'})
                     return
-            if path in ('/api/devices/invite', '/api/devices/revoke', '/api/devices/permissions',
-                        '/api/access-requests/approve', '/api/access-requests/deny'):
+            if path in ('/api/devices/invite', '/api/devices/revoke', '/api/devices/permissions', '/api/devices/unblock',
+                        '/api/access-requests/approve', '/api/access-requests/deny', '/api/access-requests/block'):
                 if not self.has_perm('admin'):
                     self.send(403, {'error': 'Only Main Admin can manage paired devices'})
                     return
@@ -4027,6 +4012,10 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(200, approved)
                 elif path.endswith('/deny'):
                     self.send(200, c.access.deny_request(str(b.get('id', ''))))
+                elif path.endswith('/block'):
+                    self.send(200, c.access.block_request(str(b.get('id', ''))))
+                elif path.endswith('/unblock'):
+                    self.send(200, c.access.unblock_device(str(b.get('id', ''))))
                 else:
                     c.access.revoke(str(b.get('id', '')))
                     c.close_media_sessions()

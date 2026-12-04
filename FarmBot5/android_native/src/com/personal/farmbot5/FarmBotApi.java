@@ -144,11 +144,71 @@ public class FarmBotApi {
         return "muted";
     }
 
+    public static final String DEFAULT_SYSTEM_SYNC_URL = "https://farmbot6-sync.zodiaczeen.workers.dev";
+    public static final String DEFAULT_SYSTEM_SYNC_SECRET = "ipzzwmB5gvfbi3nWeF7A5fLK4Cokfvsu";
+
+    public static class SystemPc {
+        public String id;
+        public String name;
+        public String owner;
+        public String url;
+        public long updatedAt;
+        public boolean online;
+    }
+
+    public static java.util.List<SystemPc> fetchSystemPcs(Context ctx) {
+        java.util.List<SystemPc> out = new java.util.ArrayList<>();
+        SharedPreferences p = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String su = p.getString(KEY_SYNC_URL, "").trim();
+        String sk = p.getString(KEY_SYNC_SECRET, "").trim();
+        if (su.isEmpty()) su = DEFAULT_SYSTEM_SYNC_URL;
+        if (sk.isEmpty()) sk = DEFAULT_SYSTEM_SYNC_SECRET;
+        while (su.endsWith("/")) su = su.substring(0, su.length() - 1);
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(su + "/pcs").openConnection();
+            conn.setConnectTimeout(6000);
+            conn.setReadTimeout(8000);
+            conn.setRequestProperty("Authorization", "Bearer " + sk);
+            conn.setRequestProperty("Accept", "application/json");
+            if (conn.getResponseCode() == 200) {
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"))) {
+                    String ln;
+                    while ((ln = br.readLine()) != null) sb.append(ln);
+                }
+                String body = sb.toString();
+                JSONObject j = new JSONObject(body);
+                JSONArray arr = j.optJSONArray("pcs");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.optJSONObject(i);
+                        if (o == null) continue;
+                        String u = o.optString("url", "").trim();
+                        if (!u.startsWith("https://")) continue;
+                        SystemPc pc = new SystemPc();
+                        pc.id = o.optString("id", "pc-" + i);
+                        pc.name = o.optString("name", "FarmBot PC");
+                        pc.owner = o.optString("owner", "");
+                        pc.url = u;
+                        pc.updatedAt = o.optLong("updated_at", 0L);
+                        pc.online = o.optBoolean("online", false);
+                        out.add(pc);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+        return out;
+    }
+
     public static StatusSnapshot fetchStatus(Context ctx) {
         StatusSnapshot snap = new StatusSnapshot();
         snap.online = false;
         snap.badge = "Offline";
-        snap.line1 = "PC unreachable · Check Tailscale VPN";
+        snap.line1 = "PC unreachable · Check Cloudflare Tunnel";
         snap.line2 = "";
         snap.updatedTime = new SimpleDateFormat("HH:mm", Locale.US).format(new Date());
         snap.widgetAccountsJson = "[]";

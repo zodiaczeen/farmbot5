@@ -452,9 +452,10 @@
           <p class="small-note">Stop workers before changing assignments. Each account must have its own online LDPlayer device.</p>
           <div id="deviceDiscovery" class="stack"></div>
           <h2>Paired devices &amp; restricted guest access (Main Admin)</h2>
-          <p class="small-note">You are the Main Admin. Generate a one-time invite with exact permissions &amp; session timer, approve incoming access requests, toggle permissions live, or log out any device instantly.</p>
+          <p class="small-note">You are the Main Admin. Generate a one-time invite with exact permissions &amp; custom timer, approve/deny/block incoming access requests, toggle permissions live, or log out any device instantly.</p>
           <div id="pendingRequests" class="stack"></div>
           <div id="pairedDevices" class="stack"></div>
+          <div id="blockedDevices" class="stack" style="margin-top:8px;"></div>
           <div class="panel stack" style="margin-top:10px;">
             <strong>Create Restricted Guest Invite (1-Use QR &amp; Key)</strong>
             <div class="toolbar" style="flex-wrap:wrap;gap:6px;">
@@ -525,9 +526,9 @@
 
           <div class="panel">
             <h2>Remote access &amp; pairing (PC only)</h2>
-            <p class="small-note">Host binds to <code>127.0.0.1:8765</code>. Use Tailscale private HTTPS (<code>tailscale serve --bg 8765</code>) for remote Android access.</p>
+            <p class="small-note">Host binds locally on <code>127.0.0.1:8765</code> and connects cleanly via Cloudflare Tunnel for worldwide remote access.</p>
             <div class="actions">
-              <button id="toggleCfTunnelBtn" type="button">Start Cloudflare Tunnel (Free, No Tailscale)</button>
+              <button id="toggleCfTunnelBtn" type="button">Start Cloudflare Tunnel</button>
               <button id="toggleRemoteBtn" class="secondary" type="button">Toggle remote desktop</button>
               <button id="rotateTokenBtn" class="danger-outline" type="button">Rotate pairing key</button>
               <button id="openRootFolder" class="secondary" type="button">Open engine folder</button>

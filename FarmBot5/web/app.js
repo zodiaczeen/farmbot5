@@ -1867,9 +1867,22 @@ async function loadStreamDiagnostics() {
         </div>
         <div class="actions" style="margin-top:6px;">
           <button type="button" class="small-btn" data-approve-req="${esc(r.id)}">Approve</button>
-          <button type="button" class="danger-outline small-btn" data-deny-req="${esc(r.id)}">Deny</button>
+          <button type="button" class="secondary small-btn" data-deny-req="${esc(r.id)}">Deny</button>
+          <button type="button" class="danger-outline small-btn" data-block-req="${esc(r.id)}">Block</button>
         </div>
       </div>`).join('') : '';
+  }
+  if ($('blockedDevices')) {
+    const bl = paired.blocked || [];
+    $('blockedDevices').innerHTML = bl.length
+      ? `<strong style="font-size:12px;color:var(--muted);">BLOCKED DEVICES</strong>` + bl.map(b => `
+        <div class="panel" style="padding:8px 10px;border-color:#7f1d1d;">
+          <div class="toolbar">
+            <span><strong>${esc(b.name || 'Blocked Device')}</strong> · Blocked</span>
+            <button type="button" class="secondary small-btn" data-unblock-dev="${esc(b.id)}">Unblock</button>
+          </div>
+        </div>`).join('')
+      : '';
   }
   $('pairedDevices').innerHTML = paired.devices.map(device => {
     const p = device.perms || {};
@@ -1889,20 +1902,28 @@ async function loadStreamDiagnostics() {
 }
 let latestGuestInvite = null;
 let accessReqTimer = null;
+function getClientDeviceId() {
+  let id = localStorage.getItem('fb_device_id');
+  if (!id) {
+    id = 'dev-' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+    localStorage.setItem('fb_device_id', id);
+  }
+  return id;
+}
 if ($('reqAccessBtn')) {
   $('reqAccessBtn').addEventListener('click', async () => {
     const name = ($('reqAccessName')?.value || 'Guest Phone').trim() || 'Guest Phone';
     const stEl = $('reqAccessStatus');
-    if (stEl) stEl.textContent = 'Sending request to Main Admin...';
+    if (stEl) stEl.textContent = 'Sending request to PC Admin...';
     try {
       const r = await fetch('/api/access-request', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ name, device_id: getClientDeviceId() }),
       });
       const data = await r.json();
       if (!r.ok) throw new Error(data.error || 'Request failed');
-      if (stEl) stEl.textContent = 'Notification sent to Main Admin! Waiting for approval...';
+      if (stEl) stEl.textContent = 'Notification sent to PC Admin! Waiting for approval...';
       clearInterval(accessReqTimer);
       accessReqTimer = setInterval(async () => {
         try {
@@ -1918,14 +1939,18 @@ if ($('reqAccessBtn')) {
             if (stEl) stEl.textContent = 'Approved! Logging in...';
             if (window.FarmBotNative && typeof window.FarmBotNative.onPaired === 'function') window.FarmBotNative.onPaired();
             window.location.reload();
-          } else if (cd.status === 'denied' || cd.status === 'expired') {
+          } else if (cd.status === 'denied' || cd.status === 'blocked' || cd.status === 'expired') {
             clearInterval(accessReqTimer);
-            if (stEl) stEl.textContent = cd.status === 'denied' ? 'Request denied by Main Admin.' : 'Request expired.';
+            if (stEl) {
+              stEl.textContent = cd.status === 'blocked'
+                ? 'Blocked by PC Admin.'
+                : (cd.status === 'denied' ? 'Request denied by PC Admin.' : 'Request expired.');
+            }
           }
         } catch (_) {}
       }, 2000);
     } catch (e) {
-      if (stEl) stEl.textContent = 'Error: ' + e.message;
+      if (stEl) stEl.textContent = e.message;
     }
   });
 }
@@ -1962,7 +1987,21 @@ if ($('pendingRequests')) {
     if (denyBtn) {
       await post('/api/access-requests/deny', { id: denyBtn.dataset.denyReq }, 'Access request denied');
       loadStreamDiagnostics().catch(e => msg(e.message));
+      return;
     }
+    const blkBtn = ev.target.closest('[data-block-req]');
+    if (blkBtn) {
+      await post('/api/access-requests/block', { id: blkBtn.dataset.blockReq }, 'Device blocked by Admin');
+      loadStreamDiagnostics().catch(e => msg(e.message));
+    }
+  });
+}
+if ($('blockedDevices')) {
+  $('blockedDevices').addEventListener('click', async ev => {
+    const ub = ev.target.closest('[data-unblock-dev]');
+    if (!ub) return;
+    await post('/api/devices/unblock', { id: ub.dataset.unblockDev }, 'Device unblocked');
+    loadStreamDiagnostics().catch(e => msg(e.message));
   });
 }
 if ($('guestMinutes')) {
@@ -2071,14 +2110,14 @@ async function loadDiagnostics(forceProbe = false) {
     if ($('toggleCfTunnelBtn')) {
       $('toggleCfTunnelBtn').textContent = cf.running
         ? 'Stop Cloudflare Tunnel'
-        : 'Start Cloudflare Tunnel (Free, No Tailscale)';
+        : 'Start Cloudflare Tunnel';
       $('toggleCfTunnelBtn').dataset.running = cf.running ? '1' : '0';
       $('toggleCfTunnelBtn').className = cf.running ? 'danger-outline' : '';
     }
     if ($('cfStatusLine')) {
       $('cfStatusLine').textContent = cf.running
-        ? `Cloudflare Tunnel ACTIVE (${cf.mode}): ${cf.url || 'connected'} · Scan QR below with Pixel 7a (no Tailscale needed!)`
-        : (cf.available ? 'Cloudflare Tunnel ready (₹0 free, zero Tailscale app required).' : 'cloudflared.exe not found in FarmBot5/bin/');
+        ? `Cloudflare Tunnel ACTIVE (${cf.mode}): ${cf.url || 'connected'} · Live in Global PC Sidebar & QR`
+        : (cf.available ? 'Cloudflare Tunnel ready.' : 'cloudflared.exe not found in FarmBot5/bin/');
     }
     if ($('cfHostname') && cf.hostname && !$('cfHostname').value) {
       $('cfHostname').value = cf.hostname;
@@ -2090,7 +2129,7 @@ async function loadDiagnostics(forceProbe = false) {
       $('cfSyncSecret').value = cf.sync_secret;
     }
     $('remoteStatusLine').textContent =
-      `Remote desktop: ${d.remote_desktop ? 'ENABLED' : 'Disabled'} · Tailscale CLI: ${d.tailscale_installed ? 'Installed' : 'Not detected in PATH'} · Engine root: ${d.root}`;
+      `Remote desktop: ${d.remote_desktop ? 'ENABLED' : 'Disabled'} · Engine root: ${d.root}`;
     if ($('webhookUrl')) $('webhookUrl').value = d.webhook_url || '';
 
     const sh = d.system_health || {};
@@ -2102,7 +2141,6 @@ async function loadDiagnostics(forceProbe = false) {
       ['Tesseract OCR', d.tesseract.found ? d.tesseract.path : 'Missing', d.tesseract.found],
       ['LDPlayer CLI', d.ldconsole?.found ? d.ldconsole.path : 'Not detected', !!d.ldconsole?.found],
       ['Cloudflare Tunnel', cf.running ? (cf.url || 'Running') : (cf.available ? 'Ready (Click Start above)' : 'Missing'), cf.running || cf.available],
-      ['Tailscale Serve', d.tailscale_url || (d.tailscale_installed ? 'Installed (run tailscale serve --bg 8765)' : 'Not detected'), !!d.tailscale_url],
       ...d.profiles.map((p) => [`Profile (${p.serial})`, p.valid ? 'Valid' : p.error, p.valid]),
       ...d.assets.map((a) => [`Asset: ${a.name}`, a.found ? 'Found' : 'Missing', a.found]),
     ];

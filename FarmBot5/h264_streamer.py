@@ -140,9 +140,9 @@ class H264Encoder:
         self.height = int(height) & ~1
         self.fps = max(5, min(60, int(fps)))
         self.bitrate = max(350, min(25000, int(bitrate_kbps)))
-        # Tight VBV ceiling prevents multi-frame TCP burst stalls on Wi-Fi / Cloudflare Tunnel
-        self.maxrate = int(self.bitrate * 1.15)
-        self.bufsize = max(400, int(self.bitrate * 0.40))
+        # Smooth VBV keeps sharp details without QP pumping or multi-frame TCP stalls
+        self.maxrate = int(self.bitrate * 1.25)
+        self.bufsize = max(500, int(self.bitrate * 0.65))
         self.gop = max(self.fps, min(120, self.fps * 2))
         self.closed = False
         self.start_ts = time.monotonic()

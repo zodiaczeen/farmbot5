@@ -22,6 +22,26 @@ def _find_ffmpeg():
     return shutil.which('ffmpeg') or ''
 
 
+def set_pc_speaker_mute(muted):
+    """Best-effort Windows default speaker mute/unmute via Win32 APPCOMMAND (zero extra deps)."""
+    if os.name != 'nt':
+        return False
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        # Track our mute toggle safely using a process-level state flag
+        want = bool(muted)
+        cur = getattr(set_pc_speaker_mute, '_muted', False)
+        if want != cur:
+            # VK_VOLUME_MUTE = 0xAD
+            u32.keybd_event(0xAD, 0, 0, 0)
+            u32.keybd_event(0xAD, 0, 2, 0)
+            set_pc_speaker_mute._muted = want
+        return True
+    except Exception:
+        return False
+
+
 def audio_available():
     if os.name != 'nt':
         return False

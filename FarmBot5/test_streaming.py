@@ -83,6 +83,23 @@ class StreamingControllerTests(unittest.TestCase):
         self.assertEqual(body3.get('status'), 'approved')
         self.assertIn('fb_session=', headers3.get('Set-Cookie', ''))
 
+    def test_block_and_unblock_access_requester(self):
+        st, raw, _ = dispatch(self.ctrl, 'POST', '/api/access-request', {'name': 'Stranger', 'device_id': 'dev-bad-1'})
+        self.assertEqual(st, 200)
+        req = json.loads(raw.decode())
+        # Admin blocks the requester
+        stb, rawb, _ = dispatch(self.ctrl, 'POST', '/api/access-requests/block', {'id': req['req_id']}, headers=self.auth)
+        self.assertEqual(stb, 200)
+        bid = json.loads(rawb.decode())['blocked']['id']
+        # Subsequent request from same device_id is rejected with 403 Blocked
+        st2, _, _ = dispatch(self.ctrl, 'POST', '/api/access-request', {'name': 'Stranger', 'device_id': 'dev-bad-1'})
+        self.assertEqual(st2, 403)
+        # Admin unblocks -> can request again
+        stu, _, _ = dispatch(self.ctrl, 'POST', '/api/devices/unblock', {'id': bid}, headers=self.auth)
+        self.assertEqual(stu, 200)
+        st3, _, _ = dispatch(self.ctrl, 'POST', '/api/access-request', {'name': 'Stranger', 'device_id': 'dev-bad-1'})
+        self.assertEqual(st3, 200)
+
     def test_monitor_touch_does_not_pause_ldplayer_workers(self):
         # Monitor 1 input must NEVER call touch_human_hold on running LDPlayer workers
         self.ctrl.remote = True

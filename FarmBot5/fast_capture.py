@@ -634,8 +634,8 @@ def probe_text_cursor(monitor_index, x_norm, y_norm):
     user32 = ctypes.windll.user32
     with _WIN32_LOCK:
         user32.SetCursorPos(px, py)
-    # Give the target app (Chrome, VS Code, Notepad, Explorer) ~28ms to process WM_SETCURSOR
-    time.sleep(0.028)
+    # Give Electron / Chrome / WhatsApp Web / VS Code ~45ms to update WM_SETCURSOR to IDC_IBEAM
+    time.sleep(0.045)
     try:
         class CURSORINFO(ctypes.Structure):
             _fields_ = [
