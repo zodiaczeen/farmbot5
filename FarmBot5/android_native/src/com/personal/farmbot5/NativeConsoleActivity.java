@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.media.AudioAttributes;
@@ -38,8 +39,8 @@ import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.view.inputmethod.EditorInfo;
@@ -77,13 +78,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile Surface activeSurface;
     private TextView hudBadge;
     private LinearLayout hudBar;
-    private HorizontalScrollView hudScrollWrap;
+    private ScrollView hudScrollWrap;
     private Button hudToggleBtn, hudPinBtnRef;
     private boolean hudHidden = false;
-    private boolean hudPinned = false; // false = Auto-Hide (swipe down from top edge to reveal for 4s), true = Permanent
+    private boolean hudPinned = false; // false = Auto-Hide (swipe Left->Right from left edge to reveal for 4s), true = Permanent
     private Runnable hudAutoHideRunnable;
-    private boolean topEdgePullActive = false;
-    private float topEdgeStartY = 0f;
+    private boolean leftEdgePullActive = false;
+    private float leftEdgeStartX = 0f;
+    private float sidebarSwipeStartX = 0f;
 
     private String currentTarget = "emu:emulator-5554";
     private String currentQuality = "1080u";
@@ -225,47 +227,62 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setMinHeight(0);
-        b.setMinimumHeight(0);
+        b.setMinimumHeight(dp(32));
         b.setMinWidth(0);
         b.setMinimumWidth(0);
-        b.setPadding(dp(9), dp(5), dp(9), dp(5));
+        b.setPadding(dp(8), dp(6), dp(8), dp(6));
         b.setBackground(pillBg(fill, Color.parseColor("#4C3B6E"), 8));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(5);
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(5);
         b.setLayoutParams(lp);
         return b;
     }
 
+    private LinearLayout hudPairRow(Button leftBtn, Button rightBtn) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(5);
+        row.setLayoutParams(rlp);
+        LinearLayout.LayoutParams l1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        l1.rightMargin = dp(3);
+        leftBtn.setLayoutParams(l1);
+        LinearLayout.LayoutParams l2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        l2.leftMargin = dp(3);
+        rightBtn.setLayoutParams(l2);
+        row.addView(leftBtn);
+        row.addView(rightBtn);
+        return row;
+    }
+
     private void buildHudOverlay(FrameLayout root) {
         hudBar = new LinearLayout(this);
-        hudBar.setOrientation(LinearLayout.HORIZONTAL);
-        hudBar.setGravity(Gravity.CENTER_VERTICAL);
-        hudBar.setBackground(pillBg(Color.parseColor("#CC140F21"), Color.parseColor("#4C3B6E"), 12));
-        hudBar.setPadding(dp(10), dp(5), dp(8), dp(5));
+        hudBar.setOrientation(LinearLayout.VERTICAL);
+        hudBar.setBackground(pillBg(Color.parseColor("#EC140F21"), Color.parseColor("#5B3F8A"), 14));
+        hudBar.setPadding(dp(8), dp(10), dp(8), dp(12));
 
         hudBadge = new TextView(this);
-        hudBadge.setText("Connecting Native GPU...");
+        hudBadge.setText("Connecting...");
         hudBadge.setTextColor(Color.parseColor("#6EE7B7"));
-        hudBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        hudBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         hudBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        hudBadge.setGravity(Gravity.CENTER);
+        hudBadge.setPadding(dp(2), dp(2), dp(2), dp(4));
         hudBar.addView(hudBadge);
 
         ld1BtnRef = hudBtn("LD1", Color.parseColor("#251D38"));
         ld1BtnRef.setOnClickListener(v -> switchStream("emu:emulator-5554", currentQuality));
-        hudBar.addView(ld1BtnRef);
-
         ld2BtnRef = hudBtn("LD2", Color.parseColor("#251D38"));
         ld2BtnRef.setOnClickListener(v -> switchStream("emu:emulator-5556", currentQuality));
-        hudBar.addView(ld2BtnRef);
+        hudBar.addView(hudPairRow(ld1BtnRef, ld2BtnRef));
 
         Button bM1 = hudBtn("PC1", Color.parseColor("#251D38"));
         bM1.setOnClickListener(v -> switchStream("monitor:0", currentQuality));
-        hudBar.addView(bM1);
-
         Button bM2 = hudBtn("PC2", Color.parseColor("#251D38"));
         bM2.setOnClickListener(v -> switchStream("monitor:1", currentQuality));
-        hudBar.addView(bM2);
+        hudBar.addView(hudPairRow(bM1, bM2));
 
         Button bQual = hudBtn(qualityLabel(currentQuality), Color.parseColor("#2D2246"));
         bQual.setOnClickListener(v -> {
@@ -273,58 +290,6 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             bQual.setText(qualityLabel(nextQ));
             switchStream(currentTarget, nextQ);
         });
-        hudBar.addView(bQual);
-
-        penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#251D38"));
-        penModeBtnRef.setOnClickListener(v -> {
-            penOnlyMode = !penOnlyMode;
-            penModeBtnRef.setText(penOnlyMode ? "Pen:ONLY" : "Pen:Auto");
-            penModeBtnRef.setBackground(pillBg(
-                Color.parseColor(penOnlyMode ? "#6D28D9" : "#251D38"),
-                Color.parseColor("#4C3B6E"), 8));
-            Toast.makeText(this,
-                penOnlyMode ? "Palm Rejection: Pen Only (2-finger Undo, 3-finger Redo)" : "Touch + S Pen Auto Mode",
-                Toast.LENGTH_SHORT).show();
-        });
-        hudBar.addView(penModeBtnRef);
-
-        psToggleBtnRef = hudBtn("PS", Color.parseColor("#251D38"));
-        psToggleBtnRef.setOnClickListener(v -> {
-            psStripVisible = !psStripVisible;
-            if (psStrip != null) psStrip.setVisibility(psStripVisible ? View.VISIBLE : View.GONE);
-            psToggleBtnRef.setBackground(pillBg(
-                Color.parseColor(psStripVisible ? "#0E7490" : "#251D38"),
-                Color.parseColor("#4C3B6E"), 8));
-        });
-        hudBar.addView(psToggleBtnRef);
-
-        copyBtnRef = hudBtn("Copy→Phone", Color.parseColor("#1D4E4A"));
-        copyBtnRef.setOnClickListener(v -> triggerCopyFromPc());
-        hudBar.addView(copyBtnRef);
-
-        vaultBtnRef = hudBtn("Vault", Color.parseColor("#251D38"));
-        vaultBtnRef.setOnClickListener(v -> openPhoneVault("vault"));
-        hudBar.addView(vaultBtnRef);
-
-        kbToggleBtnRef = hudBtn("KB", Color.parseColor("#251D38"));
-        kbToggleBtnRef.setOnClickListener(v -> toggleKeyboardBar());
-        hudBar.addView(kbToggleBtnRef);
-
-        touchModeBtnRef = hudBtn("Scroll", Color.parseColor("#0E7490"));
-        touchModeBtnRef.setOnClickListener(v -> {
-            singleFingerScrollMode = !singleFingerScrollMode;
-            touchModeBtnRef.setText(singleFingerScrollMode ? "Scroll" : "Drag");
-            touchModeBtnRef.setBackground(pillBg(
-                Color.parseColor(singleFingerScrollMode ? "#0E7490" : "#6D28D9"),
-                Color.parseColor("#4C3B6E"), 8));
-            Toast.makeText(this,
-                singleFingerScrollMode
-                    ? "1-Finger Scroll Mode (swipe up/down on YouTube & Chrome)"
-                    : "1-Finger Drag Mode (move windows / select text)",
-                Toast.LENGTH_SHORT).show();
-        });
-        hudBar.addView(touchModeBtnRef);
-
         fitModeBtnRef = hudBtn("Near", Color.parseColor("#2D2246"));
         fitModeBtnRef.setOnClickListener(v -> {
             displayFitMode = (displayFitMode + 1) % 3;
@@ -336,7 +301,24 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     : (displayFitMode == 1 ? "Display: Near Full Screen" : "Display: Full Screen Edge-to-Edge"),
                 Toast.LENGTH_SHORT).show();
         });
-        hudBar.addView(fitModeBtnRef);
+        hudBar.addView(hudPairRow(bQual, fitModeBtnRef));
+
+        touchModeBtnRef = hudBtn("Scroll", Color.parseColor("#0E7490"));
+        touchModeBtnRef.setOnClickListener(v -> {
+            singleFingerScrollMode = !singleFingerScrollMode;
+            touchModeBtnRef.setText(singleFingerScrollMode ? "Scroll" : "Drag");
+            touchModeBtnRef.setBackground(pillBg(
+                Color.parseColor(singleFingerScrollMode ? "#0E7490" : "#6D28D9"),
+                Color.parseColor("#4C3B6E"), 8));
+            Toast.makeText(this,
+                singleFingerScrollMode
+                    ? "1-Finger Scroll Mode (YouTube / Chrome)"
+                    : "1-Finger Drag Mode (move windows / select text)",
+                Toast.LENGTH_SHORT).show();
+        });
+        kbToggleBtnRef = hudBtn("KB", Color.parseColor("#251D38"));
+        kbToggleBtnRef.setOnClickListener(v -> toggleKeyboardBar());
+        hudBar.addView(hudPairRow(touchModeBtnRef, kbToggleBtnRef));
 
         audioBtnRef = hudBtn("🔊 Both", Color.parseColor("#1D4E4A"));
         audioBtnRef.setOnClickListener(v -> {
@@ -365,6 +347,35 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         });
         hudBar.addView(audioBtnRef);
 
+        copyBtnRef = hudBtn("Copy→Phone", Color.parseColor("#1D4E4A"));
+        copyBtnRef.setOnClickListener(v -> triggerCopyFromPc());
+        hudBar.addView(copyBtnRef);
+
+        vaultBtnRef = hudBtn("Vault", Color.parseColor("#251D38"));
+        vaultBtnRef.setOnClickListener(v -> openPhoneVault("vault"));
+        hudBar.addView(vaultBtnRef);
+
+        penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#251D38"));
+        penModeBtnRef.setOnClickListener(v -> {
+            penOnlyMode = !penOnlyMode;
+            penModeBtnRef.setText(penOnlyMode ? "Pen:ONLY" : "Pen:Auto");
+            penModeBtnRef.setBackground(pillBg(
+                Color.parseColor(penOnlyMode ? "#6D28D9" : "#251D38"),
+                Color.parseColor("#4C3B6E"), 8));
+            Toast.makeText(this,
+                penOnlyMode ? "Palm Rejection: Pen Only" : "Touch + S Pen Auto Mode",
+                Toast.LENGTH_SHORT).show();
+        });
+        psToggleBtnRef = hudBtn("PS", Color.parseColor("#251D38"));
+        psToggleBtnRef.setOnClickListener(v -> {
+            psStripVisible = !psStripVisible;
+            if (psStrip != null) psStrip.setVisibility(psStripVisible ? View.VISIBLE : View.GONE);
+            psToggleBtnRef.setBackground(pillBg(
+                Color.parseColor(psStripVisible ? "#0E7490" : "#251D38"),
+                Color.parseColor("#4C3B6E"), 8));
+        });
+        hudBar.addView(hudPairRow(penModeBtnRef, psToggleBtnRef));
+
         zoomResetBtn = hudBtn("1.0×", Color.parseColor("#0E7490"));
         zoomResetBtn.setVisibility(View.GONE);
         zoomResetBtn.setOnClickListener(v -> resetViewportZoom());
@@ -372,16 +383,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
         bBack.setOnClickListener(v -> sendKey("back"));
-        hudBar.addView(bBack);
-
         Button bHome = hudBtn("Home", Color.parseColor("#251D38"));
         bHome.setOnClickListener(v -> sendKey("home"));
-        hudBar.addView(bHome);
+        hudBar.addView(hudPairRow(bBack, bHome));
 
         appsBtnRef = hudBtn("Apps", Color.parseColor("#251D38"));
         appsBtnRef.setOnClickListener(v -> sendKey("recents"));
-        hudBar.addView(appsBtnRef);
-
         hudPinBtnRef = hudBtn("Auto", Color.parseColor("#251D38"));
         hudPinBtnRef.setOnClickListener(v -> {
             hudPinned = !hudPinned;
@@ -392,45 +399,73 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             if (hudPinned) {
                 cancelHudAutoHide();
                 showHudBar(false);
-                Toast.makeText(this, "Top bar: Permanent (Pinned)", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Left Sidebar: Permanent (Pinned)", Toast.LENGTH_SHORT).show();
             } else {
                 scheduleHudAutoHide(3000L);
-                Toast.makeText(this, "Top bar: Auto-Hide (swipe down from top edge to reveal)", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "Left Sidebar: Auto-Hide (swipe Left→Right from edge)", Toast.LENGTH_SHORT).show();
             }
         });
-        hudBar.addView(hudPinBtnRef);
+        hudBar.addView(hudPairRow(appsBtnRef, hudPinBtnRef));
 
-        Button bExit = hudBtn("Exit", Color.parseColor("#7544D5"));
+        Button bExit = hudBtn("Exit Console", Color.parseColor("#7544D5"));
         bExit.setOnClickListener(v -> finish());
         hudBar.addView(bExit);
 
-        hudScrollWrap = new HorizontalScrollView(this);
-        hudScrollWrap.setHorizontalScrollBarEnabled(false);
+        hudScrollWrap = new ScrollView(this);
+        hudScrollWrap.setVerticalScrollBarEnabled(false);
         hudScrollWrap.addView(hudBar);
-        // Any touch on the top bar refreshes the auto-hide countdown so it never vanishes mid-tap
+        // Touch refreshes auto-hide timer; swipe Right->Left closes sidebar immediately
         hudScrollWrap.setOnTouchListener((v, ev) -> {
             if (!hudPinned) scheduleHudAutoHide(4200L);
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN) {
+                sidebarSwipeStartX = ev.getRawX();
+            } else if (act == MotionEvent.ACTION_MOVE && !hudPinned && (sidebarSwipeStartX - ev.getRawX()) > dp(36)) {
+                hideHudBarNow();
+                return true;
+            }
             return false;
         });
 
         FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        barLp.topMargin = dp(6);
-        barLp.leftMargin = dp(8);
-        barLp.rightMargin = dp(8);
+            dp(146), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL);
+        barLp.leftMargin = dp(6);
+        barLp.topMargin = dp(8);
+        barLp.bottomMargin = dp(8);
         root.addView(hudScrollWrap, barLp);
+
+        // Exclude left-edge swipe band from Android 10+ system Back gesture so Left->Right opens our sidebar cleanly!
+        if (Build.VERSION.SDK_INT >= 29) {
+            root.post(() -> {
+                try {
+                    int h = root.getHeight();
+                    if (h > 0) {
+                        java.util.List<Rect> rects = new java.util.ArrayList<>();
+                        rects.add(new Rect(0, Math.round(h * 0.12f), dp(48), Math.round(h * 0.88f)));
+                        root.setSystemGestureExclusionRects(rects);
+                    }
+                } catch (Exception ignored) {}
+            });
+        }
 
         hudAutoHideRunnable = () -> {
             if (!hudPinned && hudScrollWrap != null) {
-                hudHidden = true;
-                hudScrollWrap.animate().alpha(0f).translationY(-dp(56)).setDuration(180)
-                    .withEndAction(() -> {
-                        if (hudHidden && hudScrollWrap != null) hudScrollWrap.setVisibility(View.GONE);
-                    }).start();
+                hideHudBarNow();
             }
         };
-        // Show briefly on entry, then auto-disappear for clean fullscreen video
+        // Show briefly on entry, then auto-disappear to the left for clean fullscreen video
         scheduleHudAutoHide(3500L);
+    }
+
+    private void hideHudBarNow() {
+        if (hudScrollWrap == null) return;
+        cancelHudAutoHide();
+        hudHidden = true;
+        hudScrollWrap.animate().cancel();
+        hudScrollWrap.animate().alpha(0f).translationX(-dp(160)).setDuration(170)
+            .withEndAction(() -> {
+                if (hudHidden && hudScrollWrap != null) hudScrollWrap.setVisibility(View.GONE);
+            }).start();
     }
 
     private void cancelHudAutoHide() {
@@ -450,8 +485,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         hudScrollWrap.animate().cancel();
         hudScrollWrap.setVisibility(View.VISIBLE);
         hudScrollWrap.setAlpha(0f);
-        hudScrollWrap.setTranslationY(-dp(36));
-        hudScrollWrap.animate().alpha(1f).translationY(0f).setDuration(160).start();
+        hudScrollWrap.setTranslationX(-dp(140));
+        hudScrollWrap.animate().alpha(1f).translationX(0f).setDuration(160).start();
         if (autoHideAfter && !hudPinned) {
             scheduleHudAutoHide(4200L);
         } else {
@@ -522,8 +557,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         psStrip.addView(altModBtn);
 
         FrameLayout.LayoutParams slp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.CENTER_VERTICAL);
-        slp.leftMargin = dp(8);
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.CENTER_VERTICAL);
+        slp.rightMargin = dp(8);
         root.addView(psStrip, slp);
     }
 
@@ -817,9 +852,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         stopScrollFling();
         // Convert px/sec into smooth Windows precision wheel units per 16ms frame
         float scale = 1.0f / Math.max(1f, getResources().getDisplayMetrics().density);
-        flingVelY = velYPerSec * scale * 0.032f;
-        flingVelX = velXPerSec * scale * 0.028f;
-        if (Math.abs(flingVelY) < 8f && Math.abs(flingVelX) < 8f) return;
+        flingVelY = velYPerSec * scale * 0.052f;
+        flingVelX = velXPerSec * scale * 0.036f;
+        if (Math.abs(flingVelY) < 16f && Math.abs(flingVelX) < 16f) return;
         flingNx = nx;
         flingNy = ny;
         flingActive = true;
@@ -829,13 +864,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (!flingActive || !running) return;
                 int dy = Math.round(flingVelY);
                 int dx = Math.round(-flingVelX); // Natural horizontal swipe direction
-                if (Math.abs(dy) >= 4 || Math.abs(dx) >= 4) {
+                if (Math.abs(dy) >= 12 || Math.abs(dx) >= 12) {
                     sendSmoothScroll(dy, dx, flingNx, flingNy);
                 }
                 // Realistic Android OverScroller friction decay (~60 Hz)
                 flingVelY *= 0.91f;
                 flingVelX *= 0.90f;
-                if (Math.abs(flingVelY) < 5f && Math.abs(flingVelX) < 5f) {
+                if (Math.abs(flingVelY) < 12f && Math.abs(flingVelX) < 12f) {
                     flingActive = false;
                     return;
                 }
@@ -1843,12 +1878,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         switch (act) {
             case MotionEvent.ACTION_DOWN:
-                // Swipe-down from top edge reveals the auto-hidden fullscreen top bar!
-                if (ev.getRawY() < dp(44)) {
-                    topEdgePullActive = true;
-                    topEdgeStartY = ev.getRawY();
+                // Swipe Left->Right from the left edge reveals the auto-hidden Left Sidebar (zero Android notification conflict!)
+                if (ev.getRawX() < dp(52)) {
+                    leftEdgePullActive = true;
+                    leftEdgeStartX = ev.getRawX();
                 } else {
-                    topEdgePullActive = false;
+                    leftEdgePullActive = false;
                 }
                 boolean caughtFling = flingActive;
                 stopScrollFling();
@@ -1870,7 +1905,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
                 if (!caughtFling) {
                     longPressRunnable = () -> {
-                        if (!dragging && !singleScrolling && !topEdgePullActive) {
+                        if (!dragging && !singleScrolling && !leftEdgePullActive) {
                             longPressTriggered = true;
                             lastLongPressNx = nx;
                             lastLongPressNy = ny;
@@ -1898,8 +1933,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 return true;
 
             case MotionEvent.ACTION_MOVE:
-                if (topEdgePullActive && (ev.getRawY() - topEdgeStartY) > dp(22)) {
-                    topEdgePullActive = false;
+                if (leftEdgePullActive && (ev.getRawX() - leftEdgeStartX) > dp(22)) {
+                    leftEdgePullActive = false;
                     singleScrolling = true; // consume gesture so it doesn't scroll page
                     if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
                     showHudBar(true);
@@ -1911,7 +1946,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     // Seamless Phone-YouTube Precision Scroll (sub-notch pixel-smooth + natural direction + kinetic fling!)
                     if (!singleScrolling && dist > dp(8)) {
                         singleScrolling = true;
-                        topEdgePullActive = false;
+                        leftEdgePullActive = false;
                         if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
                     }
                     if (singleScrolling) {
@@ -1920,17 +1955,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         singlePrevY = ev.getY();
                         singlePrevX = ev.getX();
                         float density = Math.max(1f, getResources().getDisplayMetrics().density);
-                        // Scale dp movement directly into sub-notch Windows Precision Wheel units
-                        singleScrollAccumY += (dyPx / density) * 2.1f;
-                        singleScrollAccumX += (dxPx / density) * 1.8f;
+                        // Scale dp movement directly into crisp sub-notch Windows Precision Wheel units (smooth on Chrome/YouTube!)
+                        singleScrollAccumY += (dyPx / density) * 3.6f;
+                        singleScrollAccumX += (dxPx / density) * 2.4f;
                         long nowS = System.currentTimeMillis();
-                        if (nowS - lastSmoothScrollMs >= 14L) {
+                        if (nowS - lastSmoothScrollMs >= 16L) {
                             int sendDy = Math.round(singleScrollAccumY);
                             int sendDx = Math.round(-singleScrollAccumX);
-                            if (Math.abs(sendDy) >= 4 || Math.abs(sendDx) >= 12) {
+                            if (Math.abs(sendDy) >= 18 || Math.abs(sendDx) >= 24) {
                                 lastSmoothScrollMs = nowS;
                                 singleScrollAccumY -= sendDy;
-                                // Lock axis slightly so vertical YouTube scrolling doesn't trigger accidental horizontal wobble
+                                // Lock axis so vertical YouTube scrolling doesn't trigger accidental horizontal wobble
                                 int finalDx = Math.abs(sendDx) > Math.abs(sendDy) * 1.6f ? sendDx : 0;
                                 if (finalDx != 0) singleScrollAccumX = 0f;
                                 sendSmoothScroll(sendDy, finalDx, nx, ny);
@@ -1971,7 +2006,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             case MotionEvent.ACTION_UP:
             case MotionEvent.ACTION_CANCEL:
                 if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
-                topEdgePullActive = false;
+                leftEdgePullActive = false;
                 if (singleScrolling) {
                     if (act == MotionEvent.ACTION_UP && scrollVelocity != null && currentTarget.startsWith("monitor:") && singleFingerScrollMode) {
                         scrollVelocity.computeCurrentVelocity(1000, 6000f);

@@ -914,4 +914,25 @@ def mouse_scroll_monitor(monitor_index, amount, x_norm=None, y_norm=None):
         if x_norm is not None and y_norm is not None:
             px, py, _ = monitor_to_abs(monitor_index, x_norm, y_norm)
             user32.SetCursorPos(px, py)
-        user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, delta, 0)
+        user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, ctypes.c_int32(delta), 0)
+
+
+MOUSEEVENTF_HWHEEL = 0x01000
+
+
+def mouse_scroll_smooth_monitor(monitor_index, dy_units, dx_units=0, x_norm=None, y_norm=None):
+    """High-resolution sub-notch Precision Wheel scroll (pixel-smooth like phone YouTube / touchpad!)."""
+    if os.name != 'nt':
+        raise ValueError('Windows mouse control unavailable')
+    ensure_dpi_v2()
+    user32 = ctypes.windll.user32
+    dy = int(max(-960, min(960, int(dy_units))))
+    dx = int(max(-960, min(960, int(dx_units))))
+    with _WIN32_LOCK:
+        if x_norm is not None and y_norm is not None:
+            px, py, _ = monitor_to_abs(monitor_index, x_norm, y_norm)
+            user32.SetCursorPos(px, py)
+        if dy != 0:
+            user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, ctypes.c_int32(dy), 0)
+        if dx != 0:
+            user32.mouse_event(MOUSEEVENTF_HWHEEL, 0, 0, ctypes.c_int32(dx), 0)
