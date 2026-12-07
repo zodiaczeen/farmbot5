@@ -172,12 +172,16 @@ class CloudflareTunnelManager:
         self._proc = None
         self._stop_ev = threading.Event()
         self._thread = None
+        self._watchdog_thread = None
+        self._exe = ''
         self._mode = 'quick'
         self._token = ''
         self._hostname = ''
         self._url = ''
         self._error = ''
         self._started_at = 0.0
+        self._health_fail_streak = 0
+        self._last_probe_at = 0.0
         atexit.register(self.stop)
 
     def available(self):
@@ -211,13 +215,19 @@ class CloudflareTunnelManager:
             # Clean only leftover FarmBot-owned orphan cloudflared.exe instances before spawning a fresh tunnel
             cleanup_orphan_cloudflared(keep_pid=None, port=self.port)
             self._stop_ev.clear()
+            self._exe = exe
             self._token = token
             self._hostname = hostname
             self._mode = 'named' if token else 'quick'
             self._url = hostname if token else ''
             self._error = ''
             self._started_at = time.time()
+            self._health_fail_streak = 0
+            self._last_probe_at = time.monotonic()
             self._spawn_unlocked(exe)
+            if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
+                self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True, name='CF-TunnelWatchdog')
+                self._watchdog_thread.start()
 
         deadline = time.monotonic() + float(wait_seconds)
         while time.monotonic() < deadline:
@@ -277,6 +287,86 @@ class CloudflareTunnelManager:
 
         self._thread = threading.Thread(target=_reader, daemon=True)
         self._thread.start()
+
+    def _probe_url_health(self, url, timeout=8.0):
+        """Return True if <url>/api/health answers HTTP 200; False on 530/502/DNS/timeout."""
+        target = str(url or '').strip().rstrip('/') + '/api/health'
+        if not target.startswith('http'):
+            return False
+        req = urllib.request.Request(target, headers={'User-Agent': 'FarmBot6-Watchdog/1.0'})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=_tls_context()) as r:
+                return 200 <= r.status < 300
+        except Exception:
+            curl = shutil.which('curl.exe') or shutil.which('curl')
+            if curl:
+                try:
+                    res = subprocess.run(
+                        [curl, '-fsS', '--max-time', str(int(timeout)), target],
+                        capture_output=True,
+                        timeout=timeout + 2,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                    return res.returncode == 0
+                except Exception:
+                    return False
+            return False
+
+    def _check_watchdog_once(self):
+        """Inspect tunnel process + quick-tunnel edge health; auto-respawn on death or stale 530 DNS."""
+        if self._stop_ev.is_set():
+            return False
+        with self._lock:
+            exe = self._exe
+            proc = self._proc
+            mode = self._mode
+            url = self._url
+            started_at = self._started_at
+        if not exe:
+            return False
+        # 1. Process crashed/exited unexpectedly -> respawn immediately!
+        if proc is None or proc.poll() is not None:
+            with self._lock:
+                if self._stop_ev.is_set():
+                    return False
+                self._error = 'Tunnel exited; restarting...'
+                self._url = self._hostname if self._mode == 'named' else ''
+                self._health_fail_streak = 0
+                self._started_at = time.time()
+                self._spawn_unlocked(exe)
+            return True
+        # 2. Quick tunnel edge route check (every ~60s after initial 30s grace) to recover from Cloudflare 530 Origin DNS error!
+        now_m = time.monotonic()
+        if mode == 'quick' and url and (time.time() - started_at) >= 30.0 and (now_m - self._last_probe_at) >= 60.0:
+            self._last_probe_at = now_m
+            if self._probe_url_health(url, timeout=8.0):
+                self._health_fail_streak = 0
+                return False
+            # Only blame the tunnel if local host itself is healthy
+            if not self._probe_url_health(f'http://127.0.0.1:{self.port}', timeout=3.0):
+                return False
+            self._health_fail_streak += 1
+            if self._health_fail_streak >= 2:
+                with self._lock:
+                    if self._stop_ev.is_set():
+                        return False
+                    self._stop_unlocked()
+                    self._stop_ev.clear()
+                    self._error = 'Cloudflare quick tunnel stalled (530/DNS); rotating URL...'
+                    self._url = ''
+                    self._health_fail_streak = 0
+                    self._started_at = time.time()
+                    self._last_probe_at = time.monotonic()
+                    self._spawn_unlocked(exe)
+                return True
+        return False
+
+    def _watchdog_loop(self):
+        while not self._stop_ev.wait(30.0):
+            try:
+                self._check_watchdog_once()
+            except Exception:
+                pass
 
     def _stop_unlocked(self):
         self._stop_ev.set()

@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 636
-APK_VERSION_NAME = '6.0.0-alpha37'
+APK_VERSION_CODE = 637
+APK_VERSION_NAME = '6.0.0-alpha38'
 _WOL_CACHE = None
 
 

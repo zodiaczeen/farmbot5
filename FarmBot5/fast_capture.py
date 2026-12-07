@@ -74,9 +74,20 @@ def _log_dxgi(msg):
 def _import_dxcam():
     import dxcam
     cam_cls = getattr(dxcam, 'DXCamera', None)
-    if cam_cls is not None and not hasattr(cam_cls, 'is_capturing'):
+    if cam_cls is not None and not getattr(cam_cls, '_fb_safe_del', False):
         try:
-            cam_cls.is_capturing = False
+            if not hasattr(cam_cls, 'is_capturing'):
+                cam_cls.is_capturing = False
+            orig_del = getattr(cam_cls, '__del__', None)
+            if callable(orig_del):
+                def _safe_del(self):
+                    try:
+                        if hasattr(self, '_DXCamera__frame_available'):
+                            orig_del(self)
+                    except Exception:
+                        pass
+                cam_cls.__del__ = _safe_del
+            cam_cls._fb_safe_del = True
         except Exception:
             pass
     return dxcam

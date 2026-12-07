@@ -1183,6 +1183,49 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertLess(elapsed, 0.6)
         fc._DXGI_LAST_ERROR.pop(idx, None)
 
+    def test_cloudflare_watchdog_restarts_stalled_530_quick_tunnel(self):
+        import cloudflare_tunnel as ct
+        mgr = ct.CloudflareTunnelManager(port=8765)
+        mgr._exe = 'cloudflared.exe'
+        mgr._mode = 'quick'
+        mgr._url = 'https://stale-origin.trycloudflare.com'
+        mgr._started_at = time.time() - 120.0
+        mgr._last_probe_at = time.monotonic() - 120.0
+        fake_proc = Mock()
+        fake_proc.poll.return_value = None
+        mgr._proc = fake_proc
+        spawned = []
+        with patch.object(mgr, '_probe_url_health', side_effect=lambda u, timeout=8.0: '127.0.0.1' in u), \
+             patch.object(mgr, '_stop_unlocked'), \
+             patch.object(mgr, '_spawn_unlocked', side_effect=lambda exe: spawned.append(exe)):
+            # First failure increments streak to 1 (no restart yet)
+            self.assertFalse(mgr._check_watchdog_once())
+            self.assertEqual(mgr._health_fail_streak, 1)
+            self.assertEqual(len(spawned), 0)
+            # Second consecutive failure triggers automatic quick-tunnel rotation
+            mgr._last_probe_at = time.monotonic() - 120.0
+            self.assertTrue(mgr._check_watchdog_once())
+            self.assertEqual(len(spawned), 1)
+
+    def test_gaming_room_defaults_to_keep_monitor1_primary(self):
+        import tempfile
+        import gaming_room as gr
+        class _FakePool:
+            def set_rumble_callback(self, cb): pass
+            def prepare_slots(self, n): return {'xinput_ready': True, 'plugged_slots': [1]}
+            def unplug_all(self): pass
+            def status(self): return {'xinput_ready': True, 'plugged_slots': [1]}
+        with tempfile.TemporaryDirectory() as td:
+            rm = gr.GamingRoomManager(td, lambda p, d: d, lambda p, v: None, _FakePool(), lambda: [
+                {'index': 0, 'name': 'M1', 'primary': True, 'x': 0, 'y': 0, 'width': 1920, 'height': 1080},
+                {'index': 1, 'name': 'M2', 'primary': False, 'x': 1920, 'y': 0, 'width': 1920, 'height': 1080},
+            ])
+            self.assertFalse(rm.swap_primary_display)
+            rm.open_room('admin1', monitor='monitor:1')
+            with patch('fast_capture.set_primary_monitor') as mock_swap:
+                rm.launch_and_start()
+                mock_swap.assert_not_called()
+
 
 if __name__ == '__main__':
     unittest.main()

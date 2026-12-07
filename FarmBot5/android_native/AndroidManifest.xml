@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.personal.farmbot5"
-    android:versionCode="636"
-    android:versionName="6.0.0-alpha37">
+    android:versionCode="637"
+    android:versionName="6.0.0-alpha38">
 
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35" />
     <uses-permission android:name="android.permission.INTERNET" />

@@ -384,6 +384,7 @@ class GamingRoomManager:
         self.created_at = 0.0
         self.controllers_ready = False
         self.remote_gpu_boost = True
+        self.swap_primary_display = False  # Keep M1 Primary by default so M2 stays on DXGI 60 FPS (Optimus)!
         self._gpu_prof = None
         self._watch_gen = 0
         self._tracked_pids = set()
@@ -737,7 +738,7 @@ class GamingRoomManager:
         return evicted_slots
 
     def set_room_config(self, monitor=None, max_slots=None, mode=None, locked_no_touch=None,
-                        game_path=None, game_name=None, remote_gpu_boost=None):
+                        game_path=None, game_name=None, remote_gpu_boost=None, swap_primary_display=None):
         evicted_slots = []
         with self.lock:
             if not self.active:
@@ -755,6 +756,8 @@ class GamingRoomManager:
                 self.locked_no_touch = bool(locked_no_touch)
             if remote_gpu_boost is not None:
                 self.remote_gpu_boost = bool(remote_gpu_boost)
+            if swap_primary_display is not None:
+                self.swap_primary_display = bool(swap_primary_display)
             if game_path is not None:
                 self.game_path = str(game_path).strip()
                 if not game_name and self.game_path:
@@ -809,9 +812,10 @@ class GamingRoomManager:
             except Exception:
                 pass
 
-        # 3. If targeting a secondary monitor (e.g. Monitor 2), temporarily promote it to Windows Primary
-        #    BEFORE launching so DX11/DX12 games (Elden Ring, Wukong, etc.) natively bind to Monitor 2!
-        if os.name == 'nt' and target_mon_idx > 0:
+        # 3. Only swap Windows Primary to Monitor 2 when explicitly opted in (`swap_primary_display=True`).
+        #    Keeping Monitor 1 Primary on Optimus laptops keeps Monitor 2 on Intel UHD DXGI (~2ms = 60 FPS)
+        #    while `_relocate()` moves Borderless Windowed games onto Monitor 2 cleanly without 0x887A0004!
+        if os.name == 'nt' and target_mon_idx > 0 and self.swap_primary_display:
             try:
                 import fast_capture as _fc
                 mons_pre = self._list_monitors() or []
@@ -1002,14 +1006,15 @@ class GamingRoomManager:
         self._broadcast_event({'type': 'gaming_room_start', 'room': snap})
         return {'ok': True, 'launched': launched, 'controllers': prep, 'room': snap}
 
-    def move_active_game_to_monitor(self, monitor=''):
-        """1-tap manual move: promote target monitor to Primary if needed, then snap active game window onto it!"""
+    def move_active_game_to_monitor(self, monitor='', swap_primary=None):
+        """1-tap manual move: snap active game window onto target monitor (keeps M1 Primary unless swap_primary enabled)."""
         with self.lock:
             mon_str = str(monitor or self.monitor or 'monitor:1')
             gn = self.game_name or ''
             gpid = self.game_pid or 0
+            do_swap = self.swap_primary_display if swap_primary is None else bool(swap_primary)
         target_mon_idx = int(mon_str.split(':', 1)[1]) if ':' in mon_str else 1
-        if os.name == 'nt' and target_mon_idx > 0:
+        if os.name == 'nt' and target_mon_idx > 0 and do_swap:
             try:
                 import fast_capture as _fc
                 mons_pre = self._list_monitors() or []

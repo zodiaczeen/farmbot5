@@ -581,8 +581,13 @@ public class MainActivity extends Activity {
         startActivity(i);
     }
 
+    private volatile boolean resolvingUrl = false;
+
     private void tryResolveAndReconnect(WebView view) {
+        if (resolvingUrl) return;
+        resolvingUrl = true;
         new Thread(() -> {
+            try {
             // resolveLatestUrl matches ONLY the active paired PC and verifies /api/health host_id/pc_id with ZERO cookies
             String fresh = FarmBotApi.resolveLatestUrl(MainActivity.this);
             boolean verified = (fresh != null && !fresh.isEmpty() && !fresh.equalsIgnoreCase(currentUrl))
@@ -616,6 +621,9 @@ public class MainActivity extends Activity {
                     }
                 }, 5000);
             });
+            } finally {
+                resolvingUrl = false;
+            }
         }, "FarmBot6-ResolveUrl").start();
     }
 
@@ -980,8 +988,10 @@ public class MainActivity extends Activity {
             public void onReceivedHttpError(WebView view, WebResourceRequest request, android.webkit.WebResourceResponse errorResponse) {
                 if (request != null && request.isForMainFrame() && errorResponse != null) {
                     int code = errorResponse.getStatusCode();
-                    if (code == 530 || code == 502 || code == 503 || code == 404) {
+                    if (code == 530 || code == 502 || code == 503 || code == 404
+                            || (code >= 520 && code <= 526)) {
                         pageHadError = true;
+                        offlineOverlay.setVisibility(View.VISIBLE);
                         statusLabel.setText("  •  Refreshing tunnel URL...");
                         statusLabel.setTextColor(PURPLE_LIGHT);
                         tryResolveAndReconnect(view);

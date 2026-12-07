@@ -77,10 +77,24 @@ def read_title(crop, reader, batch_prefix=False):
 
 
 def selected_level(vision,image):
-    # Separate the builder-list and closed-list UI layouts. The original title
-    # boxes remain authoritative; extra margins accommodate wider level glyphs.
-    box=(480,585,935,655) if vision.builder_list(image) else (740,680,1180,755)
-    return read_title(vision.crop(image,box),vision.digits)
+    # Separate the builder-list and closed-list UI layouts. Supercell shifted the
+    # builder-open Wall (Level N) title down to y=680..755 while keeping legacy y=585..655.
+    if vision.builder_list(image):
+        boxes=((480,680,935,755),(480,585,935,655))
+        found=[]
+        last_err=None
+        for box in boxes:
+            try:
+                found.append(read_title(vision.crop(image,box),vision.digits))
+            except BatchTitleFailure as exc:
+                last_err=exc
+        unique=set(found)
+        if len(unique)==1:
+            return next(iter(unique))
+        if len(unique)>1:
+            raise BatchTitleFailure('Selected wall title glyphs ambiguous across builder-open layouts')
+        raise last_err or BatchTitleFailure('Selected wall title glyphs missing or ambiguous')
+    return read_title(vision.crop(image,(740,680,1180,755)),vision.digits)
 
 
 def read_selected(bot,frame,attempts=3):

@@ -728,11 +728,36 @@ class ProfileBot(engine.Bot):
                             win_out = self.device.command('shell', 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true')
                             if isinstance(win_out, bytes):
                                 win_out = win_out.decode('utf-8', errors='ignore')
-                            if win_out.strip() and 'com.supercell.clashofclans' not in win_out:
+                            win_low = win_out.lower()
+                            if any(tok in win_low for tok in ('application not responding', 'not responding', 'apperrordialog', 'systemui')):
+                                self.log.warning('Android System UI / ANR dialog detected (%s); dismissing safely before relaunch', win_out.strip()[:140])
+                                super().status('game_reconnecting',attempt=attempt,kind='anr_dismiss',reason='Android System UI ANR popup detected; dismissing safely')
+                                try:
+                                    self.device.command('shell','am','broadcast','-a','android.intent.action.CLOSE_SYSTEM_DIALOGS')
+                                    self.device.command('shell','input','keyevent','KEYCODE_DPAD_DOWN')
+                                    self.device.command('shell','input','keyevent','KEYCODE_ENTER')
+                                    self._interruptible_sleep(2)
+                                except Exception:
+                                    pass
+                                need_launch = True
+                            elif win_out.strip() and 'com.supercell.clashofclans' not in win_out:
                                 need_launch = True
                         except Exception:
                             pass
                     if need_launch:
+                        try:
+                            # Also check if a System UI ANR dialog is sitting over the launcher when CoC exited
+                            anr_out = self.device.command('shell', 'dumpsys window | grep -E "mCurrentFocus" || true')
+                            if isinstance(anr_out, bytes):
+                                anr_out = anr_out.decode('utf-8', errors='ignore')
+                            if any(tok in anr_out.lower() for tok in ('application not responding', 'not responding', 'apperrordialog')):
+                                self.log.warning('Dismissing Android ANR popup before launching Clash of Clans')
+                                self.device.command('shell','am','broadcast','-a','android.intent.action.CLOSE_SYSTEM_DIALOGS')
+                                self.device.command('shell','input','keyevent','KEYCODE_DPAD_DOWN')
+                                self.device.command('shell','input','keyevent','KEYCODE_ENTER')
+                                self._interruptible_sleep(2)
+                        except Exception:
+                            pass
                         self.log.warning('Clash of Clans not in foreground; launching/refocusing automatically')
                         super().status('game_reconnecting',attempt=attempt,kind='app_relaunch',reason='Clash of Clans closed or covered; relaunching')
                         self.device.command('shell','monkey','-p','com.supercell.clashofclans','-c','android.intent.category.LAUNCHER','1')
