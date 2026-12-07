@@ -102,7 +102,7 @@ class CaptureSlot:
                 self._repeat_count += 1
             if mode == 'gdi':
                 self._gdi_count += 1
-            elif mode == 'dxgi':
+            elif mode in ('dxgi', 'wgc'):
                 self._dxgi_count += 1
             if mode:
                 self._last_mode = mode
@@ -319,10 +319,10 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                     for packet in encoder.iter_packets():
                         if stop.is_set() or closed.is_set():
                             break
-                        t_s = time.monotonic()
-                        activity['sending'] = t_s
+                        t_s = time.perf_counter()
+                        activity['sending'] = time.monotonic()
                         send(packet, opcode=2)
-                        dt_ms = (time.monotonic() - t_s) * 1000.0
+                        dt_ms = (time.perf_counter() - t_s) * 1000.0
                         activity['sending'] = None
                         activity['output'] = time.monotonic()
                         activity['pkts'] += 1
@@ -769,7 +769,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
             bool(state.get('is_lan', False)),
             bool(state.get('gaming', False)),
         )
-        sub, ch = _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status)
+        sub, ch = _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=None)
         state['on_req_kf'] = ch.request_keyframe
         sent_info = ''
         last_st = 0.0
@@ -823,9 +823,9 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
                     send(_with_sid(sub.info_payload), opcode=1)
                     sent_info = sub.info_payload
                 if not state.get('p2p_video_paused'):
-                    t_ws = time.monotonic()
+                    t_ws = time.perf_counter()
                     send(pkt, opcode=2)
-                    dt_ws = (time.monotonic() - t_ws) * 1000.0
+                    dt_ws = (time.perf_counter() - t_ws) * 1000.0
                     ws_send_sum_ms += dt_ws
                     ws_send_cnt += 1
                     if dt_ws > ws_send_max_ms:

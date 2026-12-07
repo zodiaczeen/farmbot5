@@ -291,6 +291,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile int sessionGen = 0;
     private volatile Socket activeSocket;
     private volatile OutputStream activeOut;
+    private android.net.wifi.WifiManager.WifiLock lowLatencyWifiLock;
     private final Object sendLock = new Object();
     private final SecureRandom rng = new SecureRandom();
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -1694,7 +1695,35 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
+    private void acquireLowLatencyWifiLock() {
+        try {
+            if (lowLatencyWifiLock == null) {
+                android.net.wifi.WifiManager wm =
+                    (android.net.wifi.WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                if (wm != null) {
+                    int mode = (Build.VERSION.SDK_INT >= 29)
+                        ? android.net.wifi.WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    lowLatencyWifiLock = wm.createWifiLock(mode, "FarmBot6:LowLatencyStream");
+                    lowLatencyWifiLock.setReferenceCounted(false);
+                }
+            }
+            if (lowLatencyWifiLock != null && !lowLatencyWifiLock.isHeld()) {
+                lowLatencyWifiLock.acquire();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseLowLatencyWifiLock() {
+        try {
+            if (lowLatencyWifiLock != null && lowLatencyWifiLock.isHeld()) {
+                lowLatencyWifiLock.release();
+            }
+        } catch (Exception ignored) {}
+    }
+
     private void stopStream() {
+        releaseLowLatencyWifiLock();
         cancelDirectTouch();
         if (altHeld) {
             altHeld = false;
@@ -1872,6 +1901,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private void restartStream() {
         stopStream();
         if (activeSurface == null) return;
+        acquireLowLatencyWifiLock();
         resetSessionDiag();
         startVsyncTracker();
         uiHandler.postDelayed(diagPingTask, 1500L);

@@ -1226,6 +1226,31 @@ class CaptureLifecycleTests(unittest.TestCase):
                 rm.launch_and_start()
                 mock_swap.assert_not_called()
 
+    def test_wgc_fallback_captures_monitor_bgra_and_releases_cleanly(self):
+        import os
+        import wgc_capture as wgc
+        import fast_capture as fc
+        if os.name != 'nt' or not wgc.is_supported():
+            self.skipTest('Windows Graphics Capture not supported on this OS')
+        mons = fc.list_monitors()
+        if not mons:
+            self.skipTest('No monitors available')
+        frame = None
+        for _ in range(10):
+            frame, is_fresh, ts = fc.capture_monitor_wgc_meta(0)
+            if frame is not None:
+                break
+            time.sleep(0.03)
+        try:
+            self.assertIsNotNone(frame)
+            self.assertEqual(frame.ndim, 3)
+            self.assertEqual(frame.shape[2], 4)
+            self.assertFalse(frame.flags.writeable)
+            self.assertEqual(fc.get_capture_mode(0), 'wgc')
+        finally:
+            fc.reset_capture()
+            self.assertEqual(len(fc._WGC_CAPS), 0)
+
 
 if __name__ == '__main__':
     unittest.main()

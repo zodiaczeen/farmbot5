@@ -125,7 +125,16 @@ def reset_capture():
     # 2. Refresh dxcam's singleton DXFactory under _DXGI_FACTORY_LOCK ONLY.
     with _DXGI_FACTORY_LOCK:
         _refresh_dxcam_factory_unlocked()
-    # 3. Close pooled GDI resources under _GDI_POOLS_LOCK ONLY.
+    # 3. Close WGC sessions under _WGC_LOCK ONLY.
+    with _WGC_LOCK:
+        for cap in _WGC_CAPS.values():
+            try:
+                cap.close()
+            except Exception:
+                pass
+        _WGC_CAPS.clear()
+        _WGC_RETRY_AT.clear()
+    # 4. Close pooled GDI resources under _GDI_POOLS_LOCK ONLY.
     with _GDI_POOLS_LOCK:
         for pool in _GDI_POOLS.values():
             try:
@@ -133,7 +142,7 @@ def reset_capture():
             except Exception:
                 pass
         _GDI_POOLS.clear()
-    # 4. Wake any background recovery workers so they re-bind to the new topology.
+    # 5. Wake any background recovery workers so they re-bind to the new topology.
     notify_display_change()
 
 
@@ -174,6 +183,9 @@ _DXGI_WORKERS_GUARD = threading.Lock()
 _DXGI_WORKERS = {}
 _DXGI_WAKES = {}
 _DXGI_DISPLAY_GEN = 0
+_WGC_LOCK = threading.Lock()
+_WGC_CAPS = {}
+_WGC_RETRY_AT = {}
 _GDI_POOLS_LOCK = threading.Lock()
 _GDI_POOLS = {}
 
@@ -383,6 +395,15 @@ def _attempt_dxgi_create(mon_idx, allow_factory_refresh=False):
                     old.release()
                 except Exception:
                     pass
+            # Release any WGC fallback session for this monitor now that DXGI is live!
+            wgc_old = None
+            with _WGC_LOCK:
+                wgc_old = _WGC_CAPS.pop(idx, None)
+            if wgc_old is not None:
+                try:
+                    wgc_old.close()
+                except Exception:
+                    pass
             _log_dxgi(f'DXGI attached mon={idx} key={cam_key}')
             return True
 
@@ -507,6 +528,55 @@ def capture_monitor_dxgi_meta(mon_idx=0):
             _release_monitor_dxgi_unlocked(idx)
             _DXGI_RETRY_AT[idx] = time.monotonic() + 0.5
         _trigger_dxgi_recovery(idx, reset_backoff=False)
+        return None, False, 0.0
+
+
+def capture_monitor_wgc_meta(mon_idx=0):
+    """60 FPS Windows Graphics Capture (WGC) GPU fallback (~2-3ms) when DXGI returns 0x887A0004 on Optimus.
+
+    Returns (frame, is_fresh, captured_at) or (None, False, 0.0) if WGC is unavailable/warming up.
+    """
+    if os.name != 'nt':
+        return None, False, 0.0
+    idx = int(mon_idx)
+    now = time.monotonic()
+    with _WGC_LOCK:
+        cap = _WGC_CAPS.get(idx)
+        if cap is None:
+            if now < _WGC_RETRY_AT.get(idx, 0.0):
+                return None, False, 0.0
+            try:
+                import wgc_capture as _wgc
+                if not _wgc.is_supported():
+                    _WGC_RETRY_AT[idx] = now + 300.0
+                    return None, False, 0.0
+                mons = list_monitors()
+                if not (0 <= idx < len(mons)):
+                    return None, False, 0.0
+                m = mons[idx]
+                cap = _wgc.WgcMonitorCapturer(m['x'], m['y'], m['width'], m['height'])
+                _WGC_CAPS[idx] = cap
+                _log_dxgi(f'WGC fallback attached mon={idx} ({cap.width}x{cap.height})')
+            except Exception as exc:
+                _log_dxgi(f'WGC init failed mon={idx}: {_format_dxgi_exc(exc)}')
+                _WGC_RETRY_AT[idx] = time.monotonic() + 3.0
+                return None, False, 0.0
+    try:
+        frame, is_fresh, cap_ts = cap.grab_meta()
+        if frame is not None:
+            _DXGI_LAST_MODE[idx] = 'wgc'
+            return frame, is_fresh, cap_ts
+        return None, False, 0.0
+    except Exception as exc:
+        _log_dxgi(f'WGC grab failed mon={idx}: {_format_dxgi_exc(exc)}')
+        with _WGC_LOCK:
+            old = _WGC_CAPS.pop(idx, None)
+            _WGC_RETRY_AT[idx] = time.monotonic() + 3.0
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
         return None, False, 0.0
 
 

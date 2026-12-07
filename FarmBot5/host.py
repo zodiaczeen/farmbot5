@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 637
-APK_VERSION_NAME = '6.0.0-alpha38'
+APK_VERSION_CODE = 638
+APK_VERSION_NAME = '6.0.0-alpha39'
 _WOL_CACHE = None
 
 
@@ -1044,6 +1044,7 @@ class Controller:
             raise ValueError(f'ADB executable not found: {adb}')
         data = subprocess.check_output(
             [adb, '-s', self.device_serial(s), 'exec-out', 'screencap', '-p'],
+            stderr=subprocess.DEVNULL,
             timeout=25,
             creationflags=CREATE_NO_WINDOW,
         )
@@ -2443,6 +2444,16 @@ class Controller:
                         'captured_at': time.monotonic(),
                         'release': None,
                     }
+            if hasattr(fc, 'capture_monitor_wgc_meta'):
+                wgc_f, is_fresh, cap_ts = fc.capture_monitor_wgc_meta(mon_idx)
+                if wgc_f is not None:
+                    self.last_bounds = (wgc_f.shape[1], wgc_f.shape[0])
+                    return wgc_f, {
+                        'mode': 'wgc',
+                        'fresh': bool(is_fresh),
+                        'captured_at': float(cap_ts),
+                        'release': None,
+                    }
             if hasattr(fc, 'capture_monitor_gdi_owned'):
                 bgra, mon, rel_fn = fc.capture_monitor_gdi_owned(mon_idx)
                 self.last_bounds = (mon['width'], mon['height'])
@@ -2680,6 +2691,7 @@ class Controller:
                 raise ValueError(f'ADB executable not found: {adb}')
             raw = subprocess.check_output(
                 [adb, '-s', self.device_serial(s), 'exec-out', 'screencap', '-p'],
+                stderr=subprocess.DEVNULL,
                 timeout=8,
                 creationflags=CREATE_NO_WINDOW,
             )
@@ -2737,6 +2749,8 @@ class Controller:
                 self._adb_shells.pop(s, None)
                 subprocess.run(
                     [adb, '-s', self.device_serial(s), 'shell', *shell_cmd.split()],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                     timeout=8,
                     check=True,
                     creationflags=CREATE_NO_WINDOW,
@@ -5254,6 +5268,9 @@ class Handler(BaseHTTPRequestHandler):
             c.record_stream_status(status)
             if isinstance(status, dict):
                 host_last_st.update(status)
+                ws_smax_live = float(status.get('ws_send_ms_max') or 0.0)
+                if ws_smax_live > host_agg['ws_ms_max']:
+                    host_agg['ws_ms_max'] = ws_smax_live
                 elapsed_s = round(time.monotonic() - ws_started_at, 1)
                 sec_bucket = int(elapsed_s)
                 if sec_bucket != host_agg['last_tl_sec']:
