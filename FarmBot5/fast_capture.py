@@ -133,8 +133,10 @@ def reset_capture():
     # 2. Refresh dxcam's singleton DXFactory under _DXGI_FACTORY_LOCK ONLY.
     with _DXGI_FACTORY_LOCK:
         _refresh_dxcam_factory_unlocked()
-    # 3. Close WGC sessions under _WGC_LOCK ONLY.
+    # 3. Close WGC sessions under _WGC_LOCK ONLY and bump generation to discard in-flight warmups.
+    global _WGC_GEN
     with _WGC_LOCK:
+        _WGC_GEN += 1
         for cap in _WGC_CAPS.values():
             try:
                 cap.close()
@@ -194,6 +196,8 @@ _DXGI_DISPLAY_GEN = 0
 _WGC_LOCK = threading.Lock()
 _WGC_CAPS = {}
 _WGC_RETRY_AT = {}
+_WGC_WORKERS = {}
+_WGC_GEN = 0
 _GDI_POOLS_LOCK = threading.Lock()
 _GDI_POOLS = {}
 
@@ -320,6 +324,9 @@ def _attempt_dxgi_create(mon_idx, allow_factory_refresh=False):
         dxcam = _import_dxcam()
         monitors = list_monitors()
         if not (0 <= idx < len(monitors)):
+            # Park worker cleanly until a display-change event wakes it (15s bounded fallback).
+            _DXGI_LAST_ERROR[idx] = f'monitor {idx} not present'
+            _DXGI_RETRY_AT[idx] = time.monotonic() + 15.0
             return False
         topo_sig = _monitor_topo_sig(monitors)
         prev_sig = _DXGI_LAST_TOPO_SIG.get(idx)
@@ -467,6 +474,9 @@ def _dxgi_recovery_loop(mon_idx):
             continue
         first_try = (_DXGI_UNSUPPORTED_STREAK.get(idx, 0) == 0 and _DXGI_TRANSIENT_STREAK.get(idx, 0) == 0)
         _attempt_dxgi_create(idx, allow_factory_refresh=first_try)
+        # Safety net: guarantee a bounded retry deadline so no failure mode can ever hot-spin.
+        if _DXGI_CAMS.get(idx) is None and _DXGI_RETRY_AT.get(idx, 0.0) <= time.monotonic():
+            _DXGI_RETRY_AT[idx] = time.monotonic() + 1.0
         last_gen = _DXGI_DISPLAY_GEN
 
 
@@ -539,36 +549,97 @@ def capture_monitor_dxgi_meta(mon_idx=0):
         return None, False, 0.0
 
 
+def _wgc_init_worker(mon_idx, expected_gen):
+    """Initialize WGC off the frame-delivery thread and attach only after the first usable frame arrives."""
+    idx = int(mon_idx)
+    cap = None
+    try:
+        import wgc_capture as _wgc
+        if not _wgc.is_supported():
+            with _WGC_LOCK:
+                _WGC_RETRY_AT[idx] = time.monotonic() + 300.0
+            return
+        mons = list_monitors()
+        if not (0 <= idx < len(mons)):
+            with _WGC_LOCK:
+                _WGC_RETRY_AT[idx] = time.monotonic() + 15.0
+            return
+        m = mons[idx]
+        cap = _wgc.WgcMonitorCapturer(m['x'], m['y'], m['width'], m['height'])
+        # Wait up to 1.0s off-thread for the first usable GPU frame before switching over from GDI!
+        deadline = time.monotonic() + 1.0
+        ready = False
+        while time.monotonic() < deadline:
+            if _WGC_GEN != expected_gen or _DXGI_CAMS.get(idx) is not None:
+                cap.close()
+                return
+            f, _, _ = cap.grab_meta()
+            if f is not None:
+                ready = True
+                break
+            time.sleep(0.02)
+        if not ready:
+            cap.close()
+            with _WGC_LOCK:
+                _WGC_RETRY_AT[idx] = time.monotonic() + 3.0
+            return
+        old = None
+        with _WGC_LOCK:
+            if _WGC_GEN != expected_gen or _DXGI_CAMS.get(idx) is not None:
+                cap.close()
+                return
+            old = _WGC_CAPS.get(idx)
+            _WGC_CAPS[idx] = cap
+            _WGC_RETRY_AT.pop(idx, None)
+        if old is not None and old is not cap:
+            try:
+                old.close()
+            except Exception:
+                pass
+        _log_dxgi(f'WGC fallback ready mon={idx} ({cap.width}x{cap.height})')
+    except Exception as exc:
+        _log_dxgi(f'WGC init failed mon={idx}: {_format_dxgi_exc(exc)}')
+        if cap is not None:
+            try:
+                cap.close()
+            except Exception:
+                pass
+        with _WGC_LOCK:
+            _WGC_RETRY_AT[idx] = time.monotonic() + 3.0
+
+
+def _trigger_wgc_init(mon_idx):
+    """Non-blocking nudge to start WGC warmup on a background thread (never blocks capture!)."""
+    idx = int(mon_idx)
+    now = time.monotonic()
+    with _WGC_LOCK:
+        if _WGC_CAPS.get(idx) is not None:
+            return
+        if now < _WGC_RETRY_AT.get(idx, 0.0):
+            return
+        t = _WGC_WORKERS.get(idx)
+        if t is not None and t.is_alive():
+            return
+        gen = _WGC_GEN
+        t = threading.Thread(target=_wgc_init_worker, args=(idx, gen), daemon=True, name=f'WGCInit-M{idx}')
+        _WGC_WORKERS[idx] = t
+        t.start()
+
+
 def capture_monitor_wgc_meta(mon_idx=0):
     """60 FPS Windows Graphics Capture (WGC) GPU fallback (~2-3ms) when DXGI returns 0x887A0004 on Optimus.
 
-    Returns (frame, is_fresh, captured_at) or (None, False, 0.0) if WGC is unavailable/warming up.
+    NEVER initializes WGC inline on the frame-delivery thread! Launches off-thread warmup and
+    returns (None, False, 0.0) immediately until the first usable WGC frame is ready.
     """
     if os.name != 'nt':
         return None, False, 0.0
     idx = int(mon_idx)
-    now = time.monotonic()
     with _WGC_LOCK:
         cap = _WGC_CAPS.get(idx)
-        if cap is None:
-            if now < _WGC_RETRY_AT.get(idx, 0.0):
-                return None, False, 0.0
-            try:
-                import wgc_capture as _wgc
-                if not _wgc.is_supported():
-                    _WGC_RETRY_AT[idx] = now + 300.0
-                    return None, False, 0.0
-                mons = list_monitors()
-                if not (0 <= idx < len(mons)):
-                    return None, False, 0.0
-                m = mons[idx]
-                cap = _wgc.WgcMonitorCapturer(m['x'], m['y'], m['width'], m['height'])
-                _WGC_CAPS[idx] = cap
-                _log_dxgi(f'WGC fallback attached mon={idx} ({cap.width}x{cap.height})')
-            except Exception as exc:
-                _log_dxgi(f'WGC init failed mon={idx}: {_format_dxgi_exc(exc)}')
-                _WGC_RETRY_AT[idx] = time.monotonic() + 3.0
-                return None, False, 0.0
+    if cap is None:
+        _trigger_wgc_init(idx)
+        return None, False, 0.0
     try:
         frame, is_fresh, cap_ts = cap.grab_meta()
         if frame is not None:

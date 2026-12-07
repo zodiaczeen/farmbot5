@@ -1235,8 +1235,15 @@ class CaptureLifecycleTests(unittest.TestCase):
         mons = fc.list_monitors()
         if not mons:
             self.skipTest('No monitors available')
+        fc.reset_capture()
+        # First call must return immediately (off-thread WGC init, never blocking capture!)
+        t0 = time.perf_counter()
+        f0, _, _ = fc.capture_monitor_wgc_meta(0)
+        first_ms = (time.perf_counter() - t0) * 1000.0
+        self.assertIsNone(f0)
+        self.assertLess(first_ms, 50.0)
         frame = None
-        for _ in range(10):
+        for _ in range(40):
             frame, is_fresh, ts = fc.capture_monitor_wgc_meta(0)
             if frame is not None:
                 break
@@ -1252,6 +1259,41 @@ class CaptureLifecycleTests(unittest.TestCase):
         finally:
             fc.reset_capture()
             self.assertEqual(len(fc._WGC_CAPS), 0)
+
+    def test_wgc_failed_hresult_invalidates_cached_frame_and_raises(self):
+        import numpy as np
+        import wgc_capture as wgc
+        cap = object.__new__(wgc.WgcMonitorCapturer)
+        cap._lock = threading.Lock()
+        cap._closed = False
+        cap._pool = 12345
+        cap._last_frame = np.zeros((4, 4, 4), dtype=np.uint8)
+        cap._last_ts = time.monotonic()
+        with patch.object(wgc, '_vcall', return_value=lambda pool, out_p: -2005270524):
+            with self.assertRaises(OSError):
+                cap.grab_meta()
+        self.assertIsNone(cap._last_frame)
+        self.assertEqual(cap._last_ts, 0.0)
+
+    def test_removed_monitor_parks_dxgi_worker_without_hot_spin(self):
+        import fast_capture as fc
+        idx = 95
+        fc._DXGI_RETRY_AT.pop(idx, None)
+        with patch.object(fc, '_import_dxcam', return_value=Mock()), \
+             patch.object(fc, 'list_monitors', return_value=[{'index': 0, 'device': '\\\\.\\DISPLAY1', 'x': 0, 'y': 0, 'width': 1920, 'height': 1080, 'primary': True}]):
+            t0 = time.monotonic()
+            ok = fc._attempt_dxgi_create(idx)
+        self.assertFalse(ok)
+        retry_at = fc._DXGI_RETRY_AT.get(idx, 0.0)
+        self.assertGreaterEqual(retry_at - t0, 10.0)
+        fc._DXGI_RETRY_AT.pop(idx, None)
+        fc._DXGI_LAST_ERROR.pop(idx, None)
+
+    def test_wgc_included_in_updater_spec_and_build_scripts(self):
+        src = Path(__file__).resolve().parent
+        for fname in ('host.py', 'build_windows.bat', 'FarmBot5.spec', 'release.bat'):
+            txt = (src / fname).read_text(encoding='utf-8')
+            self.assertIn('wgc_capture.py', txt, f'wgc_capture.py missing from {fname}')
 
     def test_dxcam_output_change_raises_immediately_instead_of_looping(self):
         import sys, types

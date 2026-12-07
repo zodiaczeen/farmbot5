@@ -345,7 +345,13 @@ class WgcMonitorCapturer:
                 hr = _vcall(self._pool, 7, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
                     self._pool, ctypes.byref(fp)
                 )
-                if hr < 0 or not fp.value:
+                if hr < 0:
+                    if latest_frame_ptr:
+                        _com_close_and_release(latest_frame_ptr)
+                    self._last_frame = None
+                    self._last_ts = 0.0
+                    raise OSError(f'TryGetNextFrame failed: 0x{hr & 0xFFFFFFFF:08X}')
+                if not fp.value:
                     break
                 if latest_frame_ptr:
                     _com_close_and_release(latest_frame_ptr)

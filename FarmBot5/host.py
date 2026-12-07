@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 639
-APK_VERSION_NAME = '6.0.0-alpha40'
+APK_VERSION_CODE = 640
+APK_VERSION_NAME = '6.0.0-alpha41'
 _WOL_CACHE = None
 
 
@@ -1949,13 +1949,14 @@ class Controller:
         src_fb = repo / 'FarmBot5'
         synced = []
         sync_files = (
-            'host.py', 'desktop.py', 'fast_capture.py', 'fast_touch.py',
+            'host.py', 'desktop.py', 'fast_capture.py', 'wgc_capture.py', 'fast_touch.py',
             'stream_runtime.py', 'h264_streamer.py', 'audio_streamer.py',
             'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
             'gaming_room.py', 'game_catalog.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py',
+            'udp_p2p.py', 'remote_gpu_profile.py', 'benchmark_gaming.py',
             'webrtc_media.py', 'webrtc_source.py',
             'FarmBot5.apk', 'FarmBot5.apk.json',
-            'web/index.html', 'web/app.js', 'web/style.css',
+            'web/index.html', 'web/app.js', 'web/stream_client.js', 'web/style.css',
         )
         if src_fb.is_dir() and src_fb.resolve() != HERE.resolve():
             dest_roots = [HERE]
