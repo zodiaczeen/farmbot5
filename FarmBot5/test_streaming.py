@@ -1246,10 +1246,62 @@ class CaptureLifecycleTests(unittest.TestCase):
             self.assertEqual(frame.ndim, 3)
             self.assertEqual(frame.shape[2], 4)
             self.assertFalse(frame.flags.writeable)
+            # Owned buffer guarantee: must NOT be a view into unmapped D3D11 staging memory!
+            self.assertIsNone(frame.base)
             self.assertEqual(fc.get_capture_mode(0), 'wgc')
         finally:
             fc.reset_capture()
             self.assertEqual(len(fc._WGC_CAPS), 0)
+
+    def test_dxcam_output_change_raises_immediately_instead_of_looping(self):
+        import sys, types
+        import fast_capture as fc
+
+        class _FakeDXCamera:
+            def _on_output_change(self):
+                raise AssertionError('stock infinite loop should be replaced')
+            def __del__(self):
+                pass
+
+        fake_mod = types.SimpleNamespace(DXCamera=_FakeDXCamera)
+        with patch.dict(sys.modules, {'dxcam': fake_mod}):
+            mod = fc._import_dxcam()
+            cam = mod.DXCamera()
+            with self.assertRaises(RuntimeError):
+                cam._on_output_change()
+
+    def test_session_report_zero_fps_min_and_rejects_distant_host_correlation(self):
+        import session_report as sr
+        rec = {
+            'source': 'android',
+            'device_name': 'Pixel 7a',
+            'duration_sec': 30.0,
+            'intended': {'target': 'monitor:1', 'width': 1920, 'height': 1080, 'fps': 60, 'codec': 'hevc'},
+            'actual': {
+                'width': 1920, 'height': 1080, 'fps_avg': 50.0, 'fps_last': 60,
+                'frames': 1500, 'frame_interval_avg_ms': 20.0, 'frame_interval_max_ms': 400.0,
+                'jitter_avg_ms': 5.0, 'freezes': 2,
+            },
+            'host_metrics': {
+                'enc_fps': 60.0, 'enc_fps_avg': 54.0, 'enc_fps_min': 0.0,
+                'cap_mode': 'dxgi', 'gdi_pct_session': 0.0, 'backend': 'hevc_nvenc',
+            },
+            'client_timeline': [
+                {'t': 12.0, 'fps': 20, 'pkt_max_ms': 380.0, 'dec_max_ms': 400.0, 'ren_max_ms': 390.0, 'skip': 0, 'frz': 1},
+            ],
+            # Host sample is 10 seconds away -> must be rejected, NOT blamed!
+            'host_timeline': [
+                {'t': 22.0, 'cap': 'dxgi', 'gdi_pct': 0.0, 'fresh': 60.0, 'enc': 60.0, 'cap_max': 2.0, 'ws_max': 0.5, 'dxgi_fails': 0},
+            ],
+        }
+        txt = sr.format_report_text(rec)
+        self.assertIn('min 0.0', txt)
+        self.assertIn('host[no sample within 1.5s]', txt)
+        self.assertNotIn('+22.0s', txt)
+
+        rec['host_metrics']['enc_fps_min'] = None
+        txt2 = sr.format_report_text(rec)
+        self.assertIn('min unavailable', txt2)
 
 
 if __name__ == '__main__':

@@ -221,8 +221,10 @@ def format_report_text(record):
         ws_avg = host.get('ws_send_ms_avg', 0)
         ws_max = host.get('ws_send_ms_max_session', host.get('ws_send_ms_max', host.get('max_send_ms', 0)))
         gdi_s = host.get('gdi_pct_session', host.get('gdi_pct', 0))
-        enc_avg = host.get('enc_fps_avg', host.get('enc_fps', 0))
-        enc_min = host.get('enc_fps_min', host.get('enc_fps', 0))
+        enc_avg = host.get('enc_fps_avg') if host.get('enc_fps_avg') is not None else host.get('enc_fps', 'unavailable')
+        enc_min = host.get('enc_fps_min') if 'enc_fps_min' in host else host.get('enc_fps', 'unavailable')
+        if enc_min is None:
+            enc_min = 'unavailable'
         cap_max = host.get('cap_ms_max_session', host.get('cap_ms_max', 0))
         dxgi_f = int(host.get('dxgi_fail_count') or 0)
         dxgi_err_val = host.get('dxgi_last_error') or host.get('dxgi_err') or ''
@@ -251,11 +253,14 @@ def format_report_text(record):
             for w in worst[:8]:
                 wt_s = float(w.get('t') or 0.0)
                 hs = min(h_tl, key=lambda x: abs(float(x.get('t') or 0.0) - wt_s)) if h_tl else None
+                if hs is not None and abs(float(hs.get('t') or 0.0) - wt_s) > 1.5:
+                    hs = None
                 h_str = (
                     f'host[+{hs.get("t")}s {hs.get("cap")} gdi={hs.get("gdi_pct")}% '
-                    f'fresh={hs.get("fresh")} enc={hs.get("enc")} cap_max={hs.get("cap_max")}ms '
-                    f'ws_max={hs.get("ws_max")}ms dxgi_fails={hs.get("dxgi_fails", 0)}]'
-                ) if hs else 'host[unavailable]'
+                    f'fresh={hs.get("fresh")} enc={hs.get("enc") if hs.get("enc") is not None else "unavailable"} '
+                    f'cap_max={hs.get("cap_max")}ms ws_max={hs.get("ws_max")}ms '
+                    f'dxgi_fails={hs.get("dxgi_fails", 0)}]'
+                ) if hs else 'host[no sample within 1.5s]'
                 lines.append(
                     f'  * [+{wt_s:.1f}s] phone[fps={w.get("fps")} pkt_max={w.get("pkt_max_ms")}ms '
                     f'dec_max={w.get("dec_max_ms")}ms ren_max={w.get("ren_max_ms")}ms '

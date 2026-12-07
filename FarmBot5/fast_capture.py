@@ -87,6 +87,14 @@ def _import_dxcam():
                     except Exception:
                         pass
                 cam_cls.__del__ = _safe_del
+
+            # CRITICAL: DXCam's stock _on_output_change() spins in an infinite `while True` retry loop
+            # on DXGI_ERROR_ACCESS_LOST, hanging the capture thread forever when DXGI returns 0x887A0004!
+            # Raise immediately so capture_monitor_dxgi_meta() drops to WGC (2ms) and background recovery handles it.
+            def _fail_fast_output_change(self):
+                raise RuntimeError('DXGI_ERROR_ACCESS_LOST: output changed')
+
+            cam_cls._on_output_change = _fail_fast_output_change
             cam_cls._fb_safe_del = True
         except Exception:
             pass

@@ -406,7 +406,10 @@ class WgcMonitorCapturer:
                         ctypes.cast(mapped.pData, ctypes.POINTER(ctypes.c_uint8)),
                         shape=(th, pitch),
                     )
-                    frame = np.ascontiguousarray(raw_view[:, :row_bytes]).reshape((th, tw, 4))
+                    # Always copy into a newly allocated owned buffer BEFORE Unmap!
+                    # (np.ascontiguousarray would return a view into mapped.pData when pitch == row_bytes!)
+                    frame = np.empty((th, tw, 4), dtype=np.uint8)
+                    np.copyto(frame.reshape((th, row_bytes)), raw_view[:, :row_bytes])
                     frame.setflags(write=False)
                 finally:
                     _vcall(self._d3d_ctx, 15, None, ctypes.c_void_p, ctypes.c_uint)(

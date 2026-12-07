@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 638
-APK_VERSION_NAME = '6.0.0-alpha39'
+APK_VERSION_CODE = 639
+APK_VERSION_NAME = '6.0.0-alpha40'
 _WOL_CACHE = None
 
 
@@ -5236,8 +5236,8 @@ class Handler(BaseHTTPRequestHandler):
         host_last_st = {}
         host_timeline = []
         host_agg = {
-            'samples': 0, 'gdi_pct_sum': 0.0, 'fresh_sum': 0.0, 'rep_sum': 0.0,
-            'enc_in_sum': 0.0, 'enc_sum': 0.0, 'enc_min': 9999.0,
+            'samples': 0, 'enc_samples': 0, 'gdi_pct_sum': 0.0, 'fresh_sum': 0.0, 'rep_sum': 0.0,
+            'enc_in_sum': 0.0, 'enc_sum': 0.0, 'enc_min': None,
             'cap_ms_max': 0.0, 'ws_ms_max': 0.0, 'dxgi_fails': 0,
             'dxgi_last_err': '', 'host_ovf': 0, 'last_tl_sec': -1,
         }
@@ -5252,8 +5252,12 @@ class Handler(BaseHTTPRequestHandler):
                 snap['fresh_cap_fps_avg'] = round(host_agg['fresh_sum'] / n, 1)
                 snap['repeat_fps_avg'] = round(host_agg['rep_sum'] / n, 1)
                 snap['enc_in_fps_avg'] = round(host_agg['enc_in_sum'] / n, 1)
-                snap['enc_fps_avg'] = round(host_agg['enc_sum'] / n, 1)
-                snap['enc_fps_min'] = round(host_agg['enc_min'], 1) if host_agg['enc_min'] < 9999.0 else 0.0
+                if host_agg['enc_samples'] > 0:
+                    snap['enc_fps_avg'] = round(host_agg['enc_sum'] / host_agg['enc_samples'], 1)
+                    snap['enc_fps_min'] = round(host_agg['enc_min'], 1) if host_agg['enc_min'] is not None else None
+                else:
+                    snap['enc_fps_avg'] = None
+                    snap['enc_fps_min'] = None
                 snap['cap_ms_max_session'] = round(host_agg['cap_ms_max'], 2)
                 snap['ws_send_ms_max_session'] = round(host_agg['ws_ms_max'], 2)
                 snap['dxgi_fail_count'] = int(host_agg['dxgi_fails'])
@@ -5280,7 +5284,8 @@ class Handler(BaseHTTPRequestHandler):
                     fr = float(status.get('fresh_cap_fps') or 0.0)
                     rp = float(status.get('repeat_fps') or 0.0)
                     ein = float(status.get('enc_in_fps') or 0.0)
-                    ef = float(status.get('enc_fps') or 0.0)
+                    has_ef = ('enc_fps' in status and status['enc_fps'] is not None)
+                    ef = float(status['enc_fps']) if has_ef else None
                     cm_max = float(status.get('cap_ms_max') or 0.0)
                     ws_wmax = float(status.get('ws_send_ms_win_max') if status.get('ws_send_ms_win_max') is not None else (status.get('ws_send_ms_max') or 0.0))
                     ws_smax = float(status.get('ws_send_ms_max') or ws_wmax)
@@ -5289,9 +5294,11 @@ class Handler(BaseHTTPRequestHandler):
                     host_agg['fresh_sum'] += fr
                     host_agg['rep_sum'] += rp
                     host_agg['enc_in_sum'] += ein
-                    host_agg['enc_sum'] += ef
-                    if ef > 0.0 and ef < host_agg['enc_min']:
-                        host_agg['enc_min'] = ef
+                    if has_ef:
+                        host_agg['enc_samples'] += 1
+                        host_agg['enc_sum'] += ef
+                        if host_agg['enc_min'] is None or ef < host_agg['enc_min']:
+                            host_agg['enc_min'] = ef
                     if cm_max > host_agg['cap_ms_max']:
                         host_agg['cap_ms_max'] = cm_max
                     if ws_smax > host_agg['ws_ms_max']:
@@ -5308,7 +5315,7 @@ class Handler(BaseHTTPRequestHandler):
                             'fresh': round(fr, 1),
                             'rep': round(rp, 1),
                             'enc_in': round(ein, 1),
-                            'enc': round(ef, 1),
+                            'enc': round(ef, 1) if has_ef else None,
                             'cap_ms': round(float(status.get('cap_ms_avg') or 0.0), 2),
                             'cap_max': round(cm_max, 2),
                             'ws_max': round(ws_wmax, 2),
