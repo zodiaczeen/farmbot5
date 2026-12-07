@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 640
-APK_VERSION_NAME = '6.0.0-alpha41'
+APK_VERSION_CODE = 641
+APK_VERSION_NAME = '6.0.0-alpha42'
 _WOL_CACHE = None
 
 
@@ -4960,7 +4960,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             req_target = rm.monitor
             is_gaming_ws = True
-        elif is_gaming_ws and rm.active:
+        elif is_gaming_ws and rm.active and not q.get('target'):
             req_target = rm.monitor
         state = {
             'target': req_target,

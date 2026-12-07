@@ -341,59 +341,76 @@ def _attempt_dxgi_create(mon_idx, allow_factory_refresh=False):
         cam_key = None
         err_msg = ''
 
+        need_global_refresh = topo_changed
         # Acquire ONLY _DXGI_FACTORY_LOCK while probing & creating on dxcam.__factory.
-        with _DXGI_FACTORY_LOCK:
-            def _try_attach():
-                exact_probes = []
-                rect_probes = []
-                factory = getattr(dxcam, '__factory', None)
-                if factory is not None and hasattr(factory, 'outputs'):
-                    devs = getattr(factory, 'devices', []) or []
-                    for di, outs in enumerate(factory.outputs):
-                        luid_hi, luid_lo = 0, 0
-                        if di < len(devs):
-                            try:
-                                luid = devs[di].desc.AdapterLuid
-                                luid_hi, luid_lo = int(luid.HighPart), int(luid.LowPart)
-                            except Exception:
-                                pass
-                        for oi, out in enumerate(outs):
-                            try:
-                                desc = out.desc
-                                dname = str(desc.DeviceName).lower()
-                                r = desc.DesktopCoordinates
-                                rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
-                                if wanted_dev and dname == wanted_dev:
-                                    exact_probes.append((luid_hi, luid_lo, di, oi, dname))
-                                elif not wanted_dev and rect == wanted_rect:
-                                    rect_probes.append((luid_hi, luid_lo, di, oi, dname))
-                            except Exception:
-                                continue
-                probes = exact_probes or rect_probes
-                last_err = ''
-                for luid_hi, luid_lo, dev_idx, out_idx, dname in probes:
-                    try:
-                        c_obj = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
-                        if c_obj is not None:
-                            return c_obj, (luid_hi, luid_lo, dev_idx, out_idx, dname), ''
-                    except Exception as exc:
-                        last_err = (
-                            f'dev={dev_idx} out={out_idx} luid=({luid_hi},{luid_lo}) '
-                            f'({dname}): {_format_dxgi_exc(exc)}'
-                        )
-                        _log_dxgi(f'DXGI create failed mon={idx} {last_err}')
-                        if factory is not None and hasattr(factory, '_camera_instances'):
-                            factory._camera_instances.pop((dev_idx, out_idx), None)
-                return None, None, last_err or f'no DXGI output matched {wanted_dev} {wanted_rect}'
+        def _run_probe():
+            with _DXGI_FACTORY_LOCK:
+                def _try_attach():
+                    exact_probes = []
+                    rect_probes = []
+                    factory = getattr(dxcam, '__factory', None)
+                    if factory is not None and hasattr(factory, 'outputs'):
+                        devs = getattr(factory, 'devices', []) or []
+                        for di, outs in enumerate(factory.outputs):
+                            luid_hi, luid_lo = 0, 0
+                            if di < len(devs):
+                                try:
+                                    luid = devs[di].desc.AdapterLuid
+                                    luid_hi, luid_lo = int(luid.HighPart), int(luid.LowPart)
+                                except Exception:
+                                    pass
+                            for oi, out in enumerate(outs):
+                                try:
+                                    desc = out.desc
+                                    dname = str(desc.DeviceName).lower()
+                                    r = desc.DesktopCoordinates
+                                    rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                                    if wanted_dev and dname == wanted_dev:
+                                        exact_probes.append((luid_hi, luid_lo, di, oi, dname))
+                                    elif not wanted_dev and rect == wanted_rect:
+                                        rect_probes.append((luid_hi, luid_lo, di, oi, dname))
+                                except Exception:
+                                    continue
+                    probes = exact_probes or rect_probes
+                    last_err = ''
+                    for luid_hi, luid_lo, dev_idx, out_idx, dname in probes:
+                        try:
+                            c_obj = dxcam.create(device_idx=dev_idx, output_idx=out_idx, output_color='BGRA')
+                            if c_obj is not None:
+                                return c_obj, (luid_hi, luid_lo, dev_idx, out_idx, dname), ''
+                        except Exception as exc:
+                            last_err = (
+                                f'dev={dev_idx} out={out_idx} luid=({luid_hi},{luid_lo}) '
+                                f'({dname}): {_format_dxgi_exc(exc)}'
+                            )
+                            _log_dxgi(f'DXGI create failed mon={idx} {last_err}')
+                            if factory is not None and hasattr(factory, '_camera_instances'):
+                                factory._camera_instances.pop((dev_idx, out_idx), None)
+                    return None, None, last_err or f'no DXGI output matched {wanted_dev} {wanted_rect}'
+                return _try_attach()
 
-            if topo_changed:
+        def _coordinated_global_factory_refresh():
+            # Coordinate safely: invalidate ALL live monitor camera refs under each _mon_lock(k) FIRST
+            # (never nested with _DXGI_FACTORY_LOCK!) so no other monitor ever retains a camera released by clean_up().
+            affected = list(_DXGI_CAMS.keys())
+            for k in affected:
+                with _mon_lock(k):
+                    _release_monitor_dxgi_unlocked(k)
+            with _DXGI_FACTORY_LOCK:
                 _refresh_dxcam_factory_unlocked()
-            cam, cam_key, err_msg = _try_attach()
-            if cam is None and ('no DXGI output matched' in err_msg or (allow_factory_refresh and not _is_dxgi_unsupported_err(err_msg))):
-                other_live = [k for k in list(_DXGI_CAMS.keys()) if k != idx]
-                if not other_live or 'no DXGI output matched' in err_msg:
-                    _refresh_dxcam_factory_unlocked()
-                    cam, cam_key, err_msg = _try_attach()
+            # Re-trigger background recovery for any previously live other monitors (WGC serves them seamlessly meanwhile).
+            for k in affected:
+                if k != idx:
+                    _trigger_dxgi_recovery(k, reset_backoff=True)
+
+        if need_global_refresh:
+            _coordinated_global_factory_refresh()
+        cam, cam_key, err_msg = _run_probe()
+        if cam is None and ('no DXGI output matched' in err_msg or (allow_factory_refresh and not _is_dxgi_unsupported_err(err_msg))):
+            other_live = [k for k in list(_DXGI_CAMS.keys()) if k != idx]
+            if not other_live or 'no DXGI output matched' in err_msg:
+                _coordinated_global_factory_refresh()
+                cam, cam_key, err_msg = _run_probe()
 
         if cam is not None:
             # Attach under _mon_lock(idx) ONLY (after _DXGI_FACTORY_LOCK is released).

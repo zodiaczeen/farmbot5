@@ -57,6 +57,7 @@ class CaptureSlot:
         self.frame = None
         self._owned = None
         self.at = 0.0
+        self.health_at = 0.0
         self.seq = 0
         self.error = ''
         self._fresh_count = 0
@@ -91,10 +92,11 @@ class CaptureSlot:
             safe = frame if (hasattr(frame, 'flags') and not frame.flags.writeable) else frame.copy()
 
         old_owned = None
+        poll_now = time.monotonic()
         with self.cond:
             old_owned = self._owned
             self._owned = owned
-            self.frame, self.at, self.error = safe, cap_ts, ''
+            self.frame, self.at, self.health_at, self.error = safe, cap_ts, poll_now, ''
             self.seq += 1
             if is_fresh:
                 self._fresh_count += 1
@@ -216,7 +218,9 @@ class CaptureSlot:
         with self.cond:
             if self.seq == last_seq and not self.stop.is_set():
                 self.cond.wait(timeout=timeout)
-            age = time.monotonic() - self.at if self.at else None
+            # Check capture health (last successful poll), NOT last pixel change, so static menus never starve!
+            health_ref = self.health_at or self.at
+            age = time.monotonic() - health_ref if health_ref else None
             frame = self.frame if age is not None and age <= max_age else None
             rel_fn = None
             if frame is not None and self._owned is not None and self._owned.acquire():
@@ -234,7 +238,8 @@ class CaptureSlot:
 
     def snapshot(self, max_age=2.0):
         with self.lock:
-            age = time.monotonic() - self.at if self.at else None
+            health_ref = self.health_at or self.at
+            age = time.monotonic() - health_ref if health_ref else None
             frame = self.frame if age is not None and age <= max_age else None
             return frame, age, self.error or ('' if frame is not None else 'Waiting for a fresh capture')
 

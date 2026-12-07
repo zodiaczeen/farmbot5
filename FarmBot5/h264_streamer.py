@@ -249,13 +249,15 @@ class H264Encoder:
             self.gop = max(self.fps, min(180 if self.is_lan else 120, self.fps * (3 if self.is_lan else 2)))
         self.closed = False
         self.start_ts = time.monotonic()
+        self._last_pts_ms = -1
         self._pts_queue = collections.deque(maxlen=128)
 
         self.backend, self.active_codec = ('libx264', 'h264') if force_software else select_backend(self.ffmpeg, codec)
         self.aud_marker = AUD_HEVC if self.active_codec == 'hevc' else AUD_H264
-        # Desktop mode sends BGRA directly; Gaming mode uses 1.5ms CPU SIMD yuv420p (62.5% smaller pipe!)
-        # + -spatial-aq 0 so NVENC runs 100% on dedicated ASIC silicon with ZERO RTX 3D/CUDA core contention!
-        self._direct_bgra = (self.backend in ('hevc_nvenc', 'h264_nvenc')) and (not self.gaming)
+        # Use 1.5ms CPU SIMD yuv420p (62.5% smaller pipe!) + -preset p1 + -spatial-aq 0 for Gaming Mode AND
+        # all >=60 FPS streams so NVENC runs 100% on dedicated ASIC silicon with ZERO RTX 3D/CUDA core contention!
+        fast_nvenc = self.gaming or self.fps >= 60
+        self._direct_bgra = (self.backend in ('hevc_nvenc', 'h264_nvenc')) and (not fast_nvenc)
 
         base = [
             self.ffmpeg,
@@ -282,8 +284,8 @@ class H264Encoder:
             'pipe:1',
         ]
         nvenc_rc = 'vbr' if self.is_lan else 'cbr'
-        nvenc_preset = 'p1' if self.gaming else 'p4'
-        nvenc_aq = '0' if self.gaming else '1'
+        nvenc_preset = 'p1' if fast_nvenc else 'p4'
+        nvenc_aq = '0' if fast_nvenc else '1'
         # On WAN, rolling intra-refresh + CBR eliminates 150-240 KB keyframe spikes so cellular TCP never stalls!
         nvenc_ir = [] if self.is_lan else ['-intra-refresh', '1']
 
@@ -425,6 +427,10 @@ class H264Encoder:
         sent = 0
         ts_ref = cap_ts if cap_ts is not None else time.monotonic()
         ts_ms = int(max(0.0, ts_ref - self.start_ts) * 1000.0) & 0xFFFFFFFF
+        last_pts = getattr(self, '_last_pts_ms', -1)
+        if last_pts >= 0 and ts_ms <= last_pts:
+            ts_ms = (last_pts + 1) & 0xFFFFFFFF
+        self._last_pts_ms = ts_ms
         try:
             self._pts_queue.append(ts_ms)
             while sent < total:

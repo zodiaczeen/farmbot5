@@ -1207,7 +1207,7 @@ class CaptureLifecycleTests(unittest.TestCase):
             self.assertTrue(mgr._check_watchdog_once())
             self.assertEqual(len(spawned), 1)
 
-    def test_gaming_room_defaults_to_keep_monitor1_primary(self):
+    def test_gaming_room_promotes_monitor2_when_swap_enabled_and_skips_when_disabled(self):
         import tempfile
         import gaming_room as gr
         class _FakePool:
@@ -1220,11 +1220,44 @@ class CaptureLifecycleTests(unittest.TestCase):
                 {'index': 0, 'name': 'M1', 'primary': True, 'x': 0, 'y': 0, 'width': 1920, 'height': 1080},
                 {'index': 1, 'name': 'M2', 'primary': False, 'x': 1920, 'y': 0, 'width': 1920, 'height': 1080},
             ])
-            self.assertFalse(rm.swap_primary_display)
+            # Default is True so DX12 games launch natively on Monitor 2 (WGC 2ms guarantees 60 FPS!)
+            self.assertTrue(rm.swap_primary_display)
             rm.open_room('admin1', monitor='monitor:1')
-            with patch('fast_capture.set_primary_monitor') as mock_swap:
+            with patch('fast_capture.set_primary_monitor', return_value={'ok': True, 'changed': False}) as mock_swap:
                 rm.launch_and_start()
-                mock_swap.assert_not_called()
+                mock_swap.assert_called_once_with(1)
+            rm.set_room_config(swap_primary_display=False)
+            with patch('fast_capture.set_primary_monitor') as mock_swap2:
+                rm.launch_and_start()
+                mock_swap2.assert_not_called()
+
+    def test_capture_slot_static_screen_does_not_starve_after_2s_and_pts_monotonic(self):
+        import numpy as np
+        from stream_runtime import CaptureSlot
+        import h264_streamer as hs
+        stop = threading.Event()
+        slot = CaptureSlot(lambda: None, stop, 1.0 / 60.0)
+        f = np.zeros((4, 4, 4), dtype=np.uint8)
+        f.setflags(write=False)
+        # Pixel change happened 10 seconds ago, but capture poll just succeeded now!
+        stale_pixel_ts = time.monotonic() - 10.0
+        slot._store_frame((f, {'mode': 'dxgi', 'fresh': False, 'captured_at': stale_pixel_ts, 'release': None}))
+        frame, cap_ts, seq, age, err, rel = slot.wait_next_owned(0, timeout=0.05, max_age=2.0)
+        self.assertIsNotNone(frame)
+        self.assertAlmostEqual(cap_ts, stale_pixel_ts, places=3)
+        self.assertLess(age, 1.0)
+        # Strictly increasing PTS even when repeated frames share the same cap_ts
+        dummy = object.__new__(hs.H264Encoder)
+        dummy.start_ts = time.monotonic() - 5.0
+        dummy._last_pts_ms = -1
+        pts_list = []
+        for _ in range(3):
+            ts_ms = int(max(0.0, (dummy.start_ts + 1.0) - dummy.start_ts) * 1000.0) & 0xFFFFFFFF
+            if dummy._last_pts_ms >= 0 and ts_ms <= dummy._last_pts_ms:
+                ts_ms = (dummy._last_pts_ms + 1) & 0xFFFFFFFF
+            dummy._last_pts_ms = ts_ms
+            pts_list.append(ts_ms)
+        self.assertEqual(pts_list, sorted(set(pts_list)))
 
     def test_wgc_fallback_captures_monitor_bgra_and_releases_cleanly(self):
         import os

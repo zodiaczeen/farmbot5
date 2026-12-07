@@ -2853,6 +2853,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             String txt = new String(payload, StandardCharsets.UTF_8);
             boolean isVideoControl = txt.contains("\"type\":\"ack\"")
                 || txt.contains("\"type\":\"p2p_active\"")
+                || txt.contains("\"type\":\"req_kf\"")
                 || txt.contains("\"type\":\"switch\"");
             if (!isVideoControl) {
                 // 1. Fastest: Direct P2P UDP (0-retransmit unordered gamepad/touch!)
@@ -3470,10 +3471,28 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         return v < 0f ? -curved : curved;
     }
 
+    private boolean gpFlushScheduled = false;
+    private final Runnable gpFlushRunnable = () -> {
+        gpFlushScheduled = false;
+        sendGamepadState(true);
+    };
+
     private void sendGamepadState(boolean immediate) {
         if (!currentTarget.startsWith("monitor:") || (!allowPcControl && !allowGamingBuddy)) return;
         long now = System.currentTimeMillis();
-        if (!immediate && (now - lastGpSendMs) < 4L) return; // Up to 250 Hz zero-delay analog polling!
+        long dt = now - lastGpSendMs;
+        if (!immediate && dt < 4L) {
+            // Never drop the final stick/trigger state inside the 4ms window: schedule one trailing flush!
+            if (!gpFlushScheduled) {
+                gpFlushScheduled = true;
+                uiHandler.postDelayed(gpFlushRunnable, Math.max(1L, 4L - dt));
+            }
+            return;
+        }
+        if (gpFlushScheduled) {
+            uiHandler.removeCallbacks(gpFlushRunnable);
+            gpFlushScheduled = false;
+        }
         lastGpSendMs = now;
         try {
             JSONObject j = new JSONObject();
@@ -3529,6 +3548,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             if (gamingMode && virtualPadVisible && !userToggledVpadManually) {
                 setVirtualPadVisible(false);
             }
+            float prevLx = gpLx, prevLy = gpLy, prevRx = gpRx, prevRy = gpRy, prevLt = gpLt, prevRt = gpRt;
             gpLx = deadzone(ev.getAxisValue(MotionEvent.AXIS_X));
             gpLy = deadzone(ev.getAxisValue(MotionEvent.AXIS_Y));
             float rx = ev.getAxisValue(MotionEvent.AXIS_Z);
@@ -3555,8 +3575,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             if (hx > 0.5f) gpButtons |= (1 << 3);
             int nextDpad = gpButtons & 0x0F;
 
-            // D-Pad changes send immediately (0ms delay) for fighting game combos!
-            sendGamepadState(nextDpad != prevDpad);
+            // Send immediately on D-Pad changes OR when any stick/trigger transitions to neutral (prevents drift!).
+            boolean returnedToNeutral =
+                (prevLx != 0f && gpLx == 0f) || (prevLy != 0f && gpLy == 0f)
+                || (prevRx != 0f && gpRx == 0f) || (prevRy != 0f && gpRy == 0f)
+                || (prevLt > 0.02f && gpLt <= 0.02f) || (prevRt > 0.02f && gpRt <= 0.02f);
+            sendGamepadState(nextDpad != prevDpad || returnedToNeutral);
             return true;
         }
         return super.dispatchGenericMotionEvent(ev);

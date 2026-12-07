@@ -384,7 +384,7 @@ class GamingRoomManager:
         self.created_at = 0.0
         self.controllers_ready = False
         self.remote_gpu_boost = True
-        self.swap_primary_display = False  # Keep M1 Primary by default so M2 stays on DXGI 60 FPS (Optimus)!
+        self.swap_primary_display = True   # Promote M2 to Primary so DX12 games launch on M2; WGC (2ms) guarantees 60 FPS!
         self._gpu_prof = None
         self._watch_gen = 0
         self._tracked_pids = set()
