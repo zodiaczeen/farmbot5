@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 641
-APK_VERSION_NAME = '6.0.0-alpha42'
+APK_VERSION_CODE = 642
+APK_VERSION_NAME = '6.0.0-alpha43'
 _WOL_CACHE = None
 
 
@@ -360,7 +360,17 @@ def _enable_dpi_awareness():
         return
     try:
         import ctypes
-        ctypes.windll.user32.SetProcessDPIAware()
+        u32 = ctypes.windll.user32
+        # Prefer Per-Monitor DPI Aware V2 (-4) so mixed-DPI monitors (e.g. 100% M1 + 125% M2)
+        # report true physical pixel coords in GetWindowRect / SetWindowPos!
+        try:
+            u32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            u32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+            if u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                return
+        except Exception:
+            pass
+        u32.SetProcessDPIAware()
     except Exception:
         pass
 

@@ -4845,6 +4845,14 @@ $('grModeSelect')?.addEventListener('change', () => {
   if ($('grModeSelect').value === 'single' && $('grSlotsSelect')) $('grSlotsSelect').value = '1';
   else if ($('grSlotsSelect') && $('grSlotsSelect').value === '1') $('grSlotsSelect').value = '2';
 });
+$('grMonitorSelect')?.addEventListener('change', async () => {
+  const mon = $('grMonitorSelect')?.value || 'monitor:1';
+  if (gamingRoomState && gamingRoomState.active) {
+    await post('/api/gaming/config', { monitor: mon },
+      mon === 'monitor:0' ? 'Switched Gaming Room to Monitor 1!' : 'Switched Gaming Room to Monitor 2!');
+    loadGamingRoom(true);
+  }
+});
 $('grOpenRoomBtn')?.addEventListener('click', async () => {
   const selLine = $('grSelectedGameLine');
   const payload = {

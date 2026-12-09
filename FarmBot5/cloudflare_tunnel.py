@@ -335,9 +335,11 @@ class CloudflareTunnelManager:
                 self._started_at = time.time()
                 self._spawn_unlocked(exe)
             return True
-        # 2. Quick tunnel edge route check (every ~60s after initial 30s grace) to recover from Cloudflare 530 Origin DNS error!
+        # 2. Quick tunnel edge route check (every ~20s when healthy, 5s fast re-check after 1st failure)
+        #    so Cloudflare 530/502 Origin DNS errors rotate in ~25-30s instead of 2+ minutes!
         now_m = time.monotonic()
-        if mode == 'quick' and url and (time.time() - started_at) >= 30.0 and (now_m - self._last_probe_at) >= 60.0:
+        probe_interval = 5.0 if self._health_fail_streak >= 1 else 20.0
+        if mode == 'quick' and url and (time.time() - started_at) >= 20.0 and (now_m - self._last_probe_at) >= probe_interval:
             self._last_probe_at = now_m
             if self._probe_url_health(url, timeout=8.0):
                 self._health_fail_streak = 0
@@ -362,7 +364,7 @@ class CloudflareTunnelManager:
         return False
 
     def _watchdog_loop(self):
-        while not self._stop_ev.wait(30.0):
+        while not self._stop_ev.wait(10.0):
             try:
                 self._check_watchdog_once()
             except Exception:

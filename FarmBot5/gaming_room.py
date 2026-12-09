@@ -196,7 +196,48 @@ def _init_win32_move_sigs():
     u32.GetWindowTextW.restype = ctypes.c_int
     u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
     u32.GetWindowThreadProcessId.restype = wt.DWORD
+    u32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
+    u32.AttachThreadInput.restype = wt.BOOL
+    u32.BringWindowToTop.argtypes = [wt.HWND]
+    u32.BringWindowToTop.restype = wt.BOOL
     _U32_SIGS_READY = True
+
+
+def _force_foreground_window(hwnd):
+    """Reliably bring target window to foreground even when FarmBot5 is a background process."""
+    if os.name != 'nt' or not hwnd:
+        return False
+    _init_win32_move_sigs()
+    u32 = ctypes.windll.user32
+    k32 = ctypes.windll.kernel32
+    h = wt.HWND(int(hwnd))
+    cur_tid = int(k32.GetCurrentThreadId())
+    fg = u32.GetForegroundWindow()
+    fg_tid = int(u32.GetWindowThreadProcessId(fg, None)) if fg else 0
+    tgt_tid = int(u32.GetWindowThreadProcessId(h, None))
+    attached_fg = False
+    attached_tgt = False
+    try:
+        if fg_tid and fg_tid != cur_tid:
+            attached_fg = bool(u32.AttachThreadInput(cur_tid, fg_tid, True))
+        if tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
+            attached_tgt = bool(u32.AttachThreadInput(cur_tid, tgt_tid, True))
+        u32.BringWindowToTop(h)
+        u32.SetForegroundWindow(h)
+        return True
+    except Exception:
+        return False
+    finally:
+        if attached_tgt:
+            try:
+                u32.AttachThreadInput(cur_tid, tgt_tid, False)
+            except Exception:
+                pass
+        if attached_fg:
+            try:
+                u32.AttachThreadInput(cur_tid, fg_tid, False)
+            except Exception:
+                pass
 
 
 def _window_rect(hwnd):
@@ -252,6 +293,7 @@ def _move_window_to_monitor(hwnd, mon):
         SWP_NOZORDER = 0x0004
         SWP_FRAMECHANGED = 0x0020
         SWP_SHOWWINDOW = 0x0040
+        SWP_NOSENDCHANGING = 0x0400
 
         cur = _window_rect(hwnd)
         if _is_on_monitor(cur, mon) and cur[2] >= int(mon['width']) - 32:
@@ -260,7 +302,7 @@ def _move_window_to_monitor(hwnd, mon):
         style = u32.GetWindowLongW(h, GWL_STYLE)
         has_caption = bool(style & WS_CAPTION)
 
-        # Stage 1: Direct Win32 SetWindowPos onto target monitor (works for windowed & borderless DX games)
+        # Stage 1: Direct Win32 SetWindowPos with SWP_NOSENDCHANGING (bypasses WM_WINDOWPOSCHANGING clamping in DX12 borderless games)
         if u32.IsIconic(h) or u32.IsZoomed(h):
             u32.ShowWindow(h, SW_RESTORE)
             time.sleep(0.05)
@@ -268,24 +310,24 @@ def _move_window_to_monitor(hwnd, mon):
             h, wt.HWND(0),
             int(mon['x']), int(mon['y']),
             int(mon['width']), int(mon['height']),
-            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
         )
         if has_caption:
             u32.ShowWindow(h, SW_MAXIMIZE)
-        u32.SetForegroundWindow(h)
-        time.sleep(0.12)
+        _force_foreground_window(h)
+        time.sleep(0.14)
 
         after = _window_rect(hwnd)
         if _is_on_monitor(after, mon):
             return True
 
-        # Stage 2: DirectX/Vulkan fullscreen fallback -> Windows DWM native Win+Shift+Arrow!
-        u32.SetForegroundWindow(h)
-        time.sleep(0.05)
+        # Stage 2: DirectX/Vulkan fullscreen fallback -> AttachThreadInput focus + Windows DWM native Win+Shift+Arrow!
+        _force_foreground_window(h)
+        time.sleep(0.06)
         cur_x = after[0] if after else 0
         direction = 'right' if int(mon['x']) >= cur_x else 'left'
         _send_win_shift_arrow(direction)
-        time.sleep(0.18)
+        time.sleep(0.20)
 
         after2 = _window_rect(hwnd)
         if _is_on_monitor(after2, mon):
@@ -294,15 +336,15 @@ def _move_window_to_monitor(hwnd, mon):
                     h, wt.HWND(0),
                     int(mon['x']), int(mon['y']),
                     int(mon['width']), int(mon['height']),
-                    SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                    SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
                 )
             return True
 
-        # Stage 3: Exclusive DX fullscreen -> toggle Alt+Enter to borderless/windowed, shift, then fill Monitor 2!
+        # Stage 3: Exclusive DX fullscreen -> toggle Alt+Enter to borderless/windowed, shift, then fill target monitor!
         VK_MENU = 0x12
         VK_RETURN = 0x0D
         KEYEVENTF_KEYUP = 0x0002
-        u32.SetForegroundWindow(h)
+        _force_foreground_window(h)
         u32.keybd_event(VK_MENU, 0, 0, 0)
         u32.keybd_event(VK_RETURN, 0, 0, 0)
         time.sleep(0.04)
@@ -313,10 +355,11 @@ def _move_window_to_monitor(hwnd, mon):
             h, wt.HWND(0),
             int(mon['x']), int(mon['y']),
             int(mon['width']), int(mon['height']),
-            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
         )
+        _force_foreground_window(h)
         _send_win_shift_arrow(direction)
-        time.sleep(0.15)
+        time.sleep(0.18)
         return _is_on_monitor(_window_rect(hwnd), mon)
     except Exception:
         return False
@@ -384,7 +427,7 @@ class GamingRoomManager:
         self.created_at = 0.0
         self.controllers_ready = False
         self.remote_gpu_boost = True
-        self.swap_primary_display = True   # Promote M2 to Primary so DX12 games launch on M2; WGC (2ms) guarantees 60 FPS!
+        self.swap_primary_display = False  # Keep M1 (RTX) Primary so Optimus DX12 games (Elden Ring) never crash with 0xc0000005; move borderless window to M2!
         self._gpu_prof = None
         self._watch_gen = 0
         self._tracked_pids = set()
@@ -906,11 +949,17 @@ class GamingRoomManager:
                             candidates.append((priority, area, hwnd, wtitle))
                         if candidates:
                             candidates.sort(reverse=True)
-                            _, _, best_hwnd, _ = candidates[0]
-                            if _move_window_to_monitor(best_hwnd, target_mon):
+                            _, _, best_hwnd, best_title = candidates[0]
+                            ok_mv = _move_window_to_monitor(best_hwnd, target_mon)
+                            ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+                            sys.stderr.write(f'[{ts}] [gaming_room] relocate "{best_title}" -> {target_mon.get("name")} ok={ok_mv} rect={_window_rect(best_hwnd)}\n')
+                            if ok_mv:
                                 moved_hwnds[best_hwnd] = time.monotonic()
                                 last_move_at = time.monotonic()
-                        if last_move_at and (time.monotonic() - last_move_at) >= 10.0:
+                            else:
+                                last_move_at = 0.0
+                        elif last_move_at and (time.monotonic() - last_move_at) >= 12.0:
+                            # Only exit early if no candidate snapped back for 12 continuous seconds!
                             return
 
                 def _pid_alive(pid):

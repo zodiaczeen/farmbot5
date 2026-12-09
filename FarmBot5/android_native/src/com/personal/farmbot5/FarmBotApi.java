@@ -39,6 +39,17 @@ public class FarmBotApi {
     public static final String KEY_SYNC_SECRET = "cf_sync_secret";
     public static final String KEY_PC_ID = "pc_registry_id";
     public static final String KEY_HOST_ID = "pc_host_id";
+    private static volatile String activeLanBase = "";
+
+    public static void setActiveLanBase(String url) {
+        String clean = (url == null) ? "" : url.trim();
+        while (clean.endsWith("/")) clean = clean.substring(0, clean.length() - 1);
+        activeLanBase = clean;
+    }
+
+    public static String getActiveLanBase() {
+        return activeLanBase;
+    }
 
     /**
      * Unauthenticated identity probe against GET <baseUrl>/api/health (sends ZERO cookies).
@@ -621,17 +632,12 @@ public class FarmBotApi {
         return best;
     }
 
-    public static JSONObject getJson(Context ctx, String path) throws Exception {
-        String base = getCleanBaseUrl(ctx);
-        String cookie = getCookie(ctx);
-        if (base.isEmpty() || !cookie.contains("fb_session=")) {
-            throw new IllegalStateException("Not paired with PC");
-        }
+    private static JSONObject getJsonOnBase(String base, String cookie, String path, int connectTimeoutMs) throws Exception {
         HttpURLConnection conn = null;
         try {
             URL url = new URL(base + path);
             conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(8000);
+            conn.setConnectTimeout(connectTimeoutMs);
             conn.setReadTimeout(15000);
             conn.setRequestMethod("GET");
             conn.setRequestProperty("Cookie", cookie);
@@ -653,16 +659,26 @@ public class FarmBotApi {
         }
     }
 
-    public static JSONObject postJson(Context ctx, String pathAndQuery, JSONObject body) throws Exception {
+    public static JSONObject getJson(Context ctx, String path) throws Exception {
         String base = getCleanBaseUrl(ctx);
         String cookie = getCookie(ctx);
         if (base.isEmpty() || !cookie.contains("fb_session=")) {
             throw new IllegalStateException("Not paired with PC");
         }
+        String lan = activeLanBase;
+        if (lan != null && !lan.isEmpty() && !lan.equals(base)) {
+            try {
+                return getJsonOnBase(lan, cookie, path, 2500);
+            } catch (Exception ignored) {}
+        }
+        return getJsonOnBase(base, cookie, path, 8000);
+    }
+
+    private static JSONObject postJsonOnBase(String base, String cookie, String pathAndQuery, JSONObject body, int connectTimeoutMs) throws Exception {
         HttpURLConnection conn = null;
         try {
             conn = (HttpURLConnection) new URL(base + pathAndQuery).openConnection();
-            conn.setConnectTimeout(8000);
+            conn.setConnectTimeout(connectTimeoutMs);
             conn.setReadTimeout(15000);
             conn.setRequestMethod("POST");
             conn.setDoOutput(true);
@@ -687,6 +703,21 @@ public class FarmBotApi {
         } finally {
             if (conn != null) conn.disconnect();
         }
+    }
+
+    public static JSONObject postJson(Context ctx, String pathAndQuery, JSONObject body) throws Exception {
+        String base = getCleanBaseUrl(ctx);
+        String cookie = getCookie(ctx);
+        if (base.isEmpty() || !cookie.contains("fb_session=")) {
+            throw new IllegalStateException("Not paired with PC");
+        }
+        String lan = activeLanBase;
+        if (lan != null && !lan.isEmpty() && !lan.equals(base)) {
+            try {
+                return postJsonOnBase(lan, cookie, pathAndQuery, body, 2500);
+            } catch (Exception ignored) {}
+        }
+        return postJsonOnBase(base, cookie, pathAndQuery, body, 8000);
     }
 
     public static Bitmap fetchCaptureBitmap(Context ctx, String serial, String file) {

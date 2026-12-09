@@ -1220,16 +1220,16 @@ class CaptureLifecycleTests(unittest.TestCase):
                 {'index': 0, 'name': 'M1', 'primary': True, 'x': 0, 'y': 0, 'width': 1920, 'height': 1080},
                 {'index': 1, 'name': 'M2', 'primary': False, 'x': 1920, 'y': 0, 'width': 1920, 'height': 1080},
             ])
-            # Default is True so DX12 games launch natively on Monitor 2 (WGC 2ms guarantees 60 FPS!)
-            self.assertTrue(rm.swap_primary_display)
+            # Default is False so Monitor 1 (RTX) stays Primary on Optimus laptops (prevents Elden Ring 0xc0000005 crash!)
+            self.assertFalse(rm.swap_primary_display)
             rm.open_room('admin1', monitor='monitor:1')
-            with patch('fast_capture.set_primary_monitor', return_value={'ok': True, 'changed': False}) as mock_swap:
+            with patch('fast_capture.set_primary_monitor') as mock_swap:
                 rm.launch_and_start()
-                mock_swap.assert_called_once_with(1)
-            rm.set_room_config(swap_primary_display=False)
-            with patch('fast_capture.set_primary_monitor') as mock_swap2:
+                mock_swap.assert_not_called()
+            rm.set_room_config(swap_primary_display=True)
+            with patch('fast_capture.set_primary_monitor', return_value={'ok': True, 'changed': False}) as mock_swap2:
                 rm.launch_and_start()
-                mock_swap2.assert_not_called()
+                mock_swap2.assert_called_once_with(1)
 
     def test_capture_slot_static_screen_does_not_starve_after_2s_and_pts_monotonic(self):
         import numpy as np

@@ -102,7 +102,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private int videoHeight = 1080;
     private volatile boolean copyingToPhone = false;
     private Button copyBtnRef;
-    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef, fitModeBtnRef, touchModeBtnRef, vpadBtnRef, seatsBtnRef;
+    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, pc1BtnRef, pc2BtnRef, moveM2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef, fitModeBtnRef, touchModeBtnRef, vpadBtnRef, seatsBtnRef;
     private LinearLayout psStrip, kbBar, vkbRowsBox;
     private FrameLayout virtualPadOverlay;
     private boolean gamingMode = false;
@@ -423,11 +423,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         ld2BtnRef.setOnClickListener(v -> switchStream("emu:emulator-5556", currentQuality));
         hudBar.addView(hudPairRow(ld1BtnRef, ld2BtnRef));
 
-        Button bM1 = hudBtn("PC1", Color.parseColor("#251D38"));
-        bM1.setOnClickListener(v -> switchStream("monitor:0", currentQuality));
-        Button bM2 = hudBtn("PC2", Color.parseColor("#251D38"));
-        bM2.setOnClickListener(v -> switchStream("monitor:1", currentQuality));
-        hudBar.addView(hudPairRow(bM1, bM2));
+        pc1BtnRef = hudBtn("PC1", Color.parseColor("#251D38"));
+        pc1BtnRef.setOnClickListener(v -> switchStream("monitor:0", currentQuality));
+        pc2BtnRef = hudBtn("PC2", Color.parseColor("#251D38"));
+        pc2BtnRef.setOnClickListener(v -> switchStream("monitor:1", currentQuality));
+        hudBar.addView(hudPairRow(pc1BtnRef, pc2BtnRef));
 
         Button bQual = hudBtn(qualityLabel(currentQuality), Color.parseColor("#2D2246"));
         bQual.setOnClickListener(v -> {
@@ -557,24 +557,33 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 Color.parseColor("#4C3B6E"), 8));
             updateDiagOverlayUi();
         });
-        Button moveM2Btn = hudBtn("Game→M2", Color.parseColor("#1D4E4A"));
-        moveM2Btn.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
-        moveM2Btn.setOnClickListener(v -> {
+        moveM2BtnRef = hudBtn("monitor:0".equals(currentTarget) ? "Game→M1" : "Game→M2", Color.parseColor("#1D4E4A"));
+        moveM2BtnRef.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
+        moveM2BtnRef.setOnClickListener(v -> {
+            final String destMon = currentTarget.startsWith("monitor:") ? currentTarget : "monitor:1";
+            final String destLbl = "monitor:0".equals(destMon) ? "Monitor 1" : "Monitor 2";
             new Thread(() -> {
                 try {
                     JSONObject body = new JSONObject();
-                    body.put("monitor", currentTarget.startsWith("monitor:") ? currentTarget : "monitor:1");
+                    body.put("monitor", destMon);
                     JSONObject r = FarmBotApi.postJson(NativeConsoleActivity.this, "/api/gaming/move-to-monitor", body);
                     boolean ok = r != null && r.optBoolean("ok", false);
+                    String serverMsg = r != null ? r.optString("message", r.optString("error", "")) : "";
+                    final String toastTxt = !serverMsg.isEmpty()
+                        ? serverMsg
+                        : (ok ? ("Game moved to " + destLbl + "!") : ("Could not move game to " + destLbl + " — check Borderless mode"));
+                    uiHandler.post(() -> Toast.makeText(NativeConsoleActivity.this, toastTxt, Toast.LENGTH_SHORT).show());
+                } catch (Exception ex) {
                     uiHandler.post(() -> Toast.makeText(
                         NativeConsoleActivity.this,
-                        ok ? "Game moved to Monitor 2!" : "Move requested — switch game to Borderless/Windowed if needed",
+                        "Move failed: " + (ex.getMessage() != null ? ex.getMessage() : "connection error"),
                         Toast.LENGTH_SHORT
                     ).show());
-                } catch (Exception ignored) {}
+                }
             }, "FarmBot6-MoveM2").start();
         });
-        hudBar.addView(hudPairRow(statsBtn, moveM2Btn));
+        hudBar.addView(hudPairRow(statsBtn, moveM2BtnRef));
+        updateMonitorButtonsUi();
 
         endGameBtnRef = hudBtn("End Game", Color.parseColor("#991B1B"));
         endGameBtnRef.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
@@ -668,6 +677,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         barLp.leftMargin = dp(6);
         barLp.topMargin = dp(8);
         barLp.bottomMargin = dp(8);
+        if (Build.VERSION.SDK_INT >= 21) hudScrollWrap.setElevation(dp(24));
         root.addView(hudScrollWrap, barLp);
 
         // Sleek translucent left-edge grab tab (TAP or DRAG RIGHT to open Left Sidebar — works in ALL fit modes!)
@@ -757,6 +767,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         if (leftEdgeHandle != null) leftEdgeHandle.setVisibility(View.GONE);
         hudScrollWrap.animate().cancel();
         hudScrollWrap.setVisibility(View.VISIBLE);
+        hudScrollWrap.bringToFront();
         hudScrollWrap.setAlpha(0f);
         hudScrollWrap.setTranslationX(-dp(140));
         hudScrollWrap.animate().alpha(1f).translationX(0f).setDuration(160).start();
@@ -1352,12 +1363,30 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }, "FarmBot6-HudCopy").start();
     }
 
+    private void updateMonitorButtonsUi() {
+        int activeFill = Color.parseColor("#0E7490");
+        int idleFill = Color.parseColor("#251D38");
+        int stroke = Color.parseColor("#4C3B6E");
+        if (pc1BtnRef != null) pc1BtnRef.setBackground(pillBg("monitor:0".equals(currentTarget) ? activeFill : idleFill, stroke, 8));
+        if (pc2BtnRef != null) pc2BtnRef.setBackground(pillBg("monitor:1".equals(currentTarget) ? activeFill : idleFill, stroke, 8));
+        if (ld1BtnRef != null) ld1BtnRef.setBackground(pillBg("emu:emulator-5554".equals(currentTarget) ? activeFill : idleFill, stroke, 8));
+        if (ld2BtnRef != null) ld2BtnRef.setBackground(pillBg("emu:emulator-5556".equals(currentTarget) ? activeFill : idleFill, stroke, 8));
+        if (moveM2BtnRef != null) moveM2BtnRef.setText("monitor:0".equals(currentTarget) ? "Game→M1" : "Game→M2");
+    }
+
     private void switchStream(String target, String quality) {
         cancelDirectTouch();
+        boolean targetChanged = !target.equals(currentTarget);
         currentTarget = target;
         currentQuality = quality;
-        hudBadge.setText("Switching to " + target + "...");
+        updateMonitorButtonsUi();
+        String nice = "monitor:0".equals(target) ? "PC1"
+            : ("monitor:1".equals(target) ? "PC2" : target);
+        hudBadge.setText("Switching to " + nice + "...");
         hudBadge.setTextColor(Color.parseColor("#A78BFA"));
+        if (targetChanged) {
+            Toast.makeText(this, "Switching to " + nice + "...", Toast.LENGTH_SHORT).show();
+        }
         restartStream();
     }
 
@@ -1968,6 +1997,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         probe.connect(new InetSocketAddress(ch, cp), 500);
                         resolvedLanBase = cand;
                         resolvedLanCheckedMs = System.currentTimeMillis();
+                        FarmBotApi.setActiveLanBase(cand);
                         return cand;
                     }
                 } catch (Exception ignored) {}
