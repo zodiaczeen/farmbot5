@@ -575,10 +575,44 @@ class ProfileBot(engine.Bot):
         except Exception as exc:
             self.log.debug('Auto-collect skipped: %s',exc)
 
+    def handle_event_reward(self,frame=None):
+        """Detect seasonal 'Pick a Reward!' popup (30%/75%/100%) and always tap a Thumbs Up card (random tie-break)."""
+        try:
+            from event_reward import detect_event_reward
+        except Exception:
+            return False
+        cur = frame if frame is not None else self.snapshot()
+        info = detect_event_reward(cur)
+        if not info:
+            return False
+        # Wait briefly so any drop-in flash animation on the 3 cards settles before reading thumbs-up badges.
+        time.sleep(0.45)
+        fresh = self.snapshot()
+        info2 = detect_event_reward(fresh)
+        if not info2:
+            return True
+        if not info2.get('has_thumbs_up'):
+            time.sleep(0.45)
+            fresh2 = self.snapshot()
+            info3 = detect_event_reward(fresh2)
+            if not info3:
+                return True
+            info2 = info3
+        idx = info2['chosen_index']
+        tx, ty = info2['chosen_point']
+        thumbs_1b = [i + 1 for i in info2['thumbs_up']]
+        self.log.info('EVENT REWARD popup: thumbs_up=%s scores=%s -> picking card %d at (%d,%d)',
+                      thumbs_1b, info2['scores'], idx + 1, tx, ty)
+        self.status('event_reward', card=idx + 1, thumbs_up=thumbs_1b)
+        self.device.tap(tx, ty, f'pick event reward card {idx + 1} (thumbs_up={thumbs_1b})', 0.65)
+        return True
+
     def observe_game(self,frame):
         """Classify the current frame; an unavailable detector must not mask later states."""
         from battle_dialog import confirmation_point
+        from event_reward import detect_event_reward
         detectors=(
+            ('event_reward',lambda:detect_event_reward(frame)),
             ('result',lambda:self.result(frame)),
             ('welcome_back',lambda:self.vision.welcome_back(frame)),
             ('home',lambda:self.vision.home(frame)),
@@ -616,6 +650,7 @@ class ProfileBot(engine.Bot):
 
     def exit_step(self,frame,state,control):
         """At most one verified exit action, followed by a new state observation."""
+        if state=='event_reward':return self.handle_event_reward(frame)
         if state=='result':return self.leave_result(frame,control)
         if state=='welcome_back':
             super().tap_match(control,'dismiss welcome back defense summary',2.0)
@@ -643,7 +678,7 @@ class ProfileBot(engine.Bot):
                 self._clear_result_receipt()
                 self.snapshot('returned_home')
                 return
-            if state not in ('result','matchmaking_error','confirmation','battle','scout') or not self.exit_step(frame,state,control):self._interruptible_sleep(1)
+            if state not in ('event_reward','result','matchmaking_error','confirmation','battle','scout') or not self.exit_step(frame,state,control):self._interruptible_sleep(1)
         raise GuardFailure('Return-home state scan timed out; re-enter recovery')
 
     def status(self,state,**details):
@@ -697,7 +732,7 @@ class ProfileBot(engine.Bot):
                     self._clear_result_receipt()
                     self.ensure_storage_home(frame)
                     return 'completed' if completed else 'retry'
-                if state in ('result','welcome_back','matchmaking_error','confirmation','battle'):
+                if state in ('event_reward','result','welcome_back','matchmaking_error','confirmation','battle'):
                     self.exit_step(frame,state,control)
                 elif state=='scout':
                     self._clear_result_receipt()
@@ -821,6 +856,8 @@ class ProfileBot(engine.Bot):
             self.tap_match(siege,'select siege',.15)
             self.device.tap(*self.xy(self.profile['siege_point']),'deploy siege',.4)
         image=self.snapshot('before_heroes')
+        if self.handle_event_reward(image):
+            image=self.snapshot('before_heroes')
         hero_order = list(self.profile.get('hero_order') or [])
         order_rank = {h: idx for idx, h in enumerate(hero_order)}
         hero_delay = max(0.05, min(5.0, float(self.profile.get('hero_deploy_delay', 0.65))))
@@ -884,6 +921,8 @@ class ProfileBot(engine.Bot):
         last_rem_at=time.monotonic()
         while time.monotonic()<deadline:
             frame=self.snapshot()
+            if self.handle_event_reward(frame):
+                continue
             if self.result(frame): return
             if early_end and self.combat_start is not None and (time.monotonic()-self.combat_start)>=12.0:
                 rem=self.read_battle_remaining_loot(frame)
@@ -908,7 +947,7 @@ class ProfileBot(engine.Bot):
                         else:
                             last_rem=sig
                             last_rem_at=time.monotonic()
-            self._interruptible_sleep(min(2.5 if early_end else 3,max(0,deadline-time.monotonic())))
+            self._interruptible_sleep(min(1.5,max(0,deadline-time.monotonic())))
 
     def cast_spells(self):
         import cv2, random as _rand
@@ -923,6 +962,8 @@ class ProfileBot(engine.Bot):
                     d=float(rule['delay'])*( _rand.uniform(0.84,1.22) if humanize else 1.0 )
                     time.sleep(max(0.05,d))
                 image=self.snapshot()
+                if self.handle_event_reward(image):
+                    image=self.snapshot()
                 if self.result(image): return True
                 found=match_face(image,template,.93,box=(0,910,1920,1080))
                 if not found:
