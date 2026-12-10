@@ -688,7 +688,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 7px;
-  max-height: 400px;
+  max-height: 680px;
   overflow-y: auto;
   margin-bottom: 12px;
 }

@@ -876,14 +876,28 @@ class ProfileBot(engine.Bot):
                 if not found:
                     self.log.warning('Hero not reverified: %s',hero); continue
                 x,y,_=found
-                self.device.tap(x,y,'select '+hero,.15)
+                tap_y=min(y,978)
+                self.device.tap(x,tap_y,'select '+hero,.15)
                 self.device.tap(*self.xy(self.profile['hero_point']),'deploy '+hero,hero_delay)
                 after=self.snapshot()
                 if self.result(after): return
-                if self.profile['hero_abilities'] and has_health_bar(after,x):
-                    self.device.tap(x,y,'activate '+hero,.25)
-                elif self.profile['hero_abilities']:
-                    self.log.warning('No verified active health bar for %s',hero)
+                if self.profile['hero_abilities']:
+                    active_hb = has_health_bar(after,x)
+                    if not active_hb:
+                        time.sleep(.45)
+                        after=self.snapshot()
+                        if self.result(after): return
+                        active_hb = has_health_bar(after,x)
+                    if active_hb:
+                        self.device.tap(x,tap_y,'activate '+hero,.35)
+                        chk=self.snapshot()
+                        if self.result(chk): return
+                        still_color = match_face(chk,template,max(.84,threshold-.04),box=(max(0,x-65),925,min(1920,x+65),1080))
+                        if still_color and has_health_bar(chk,x):
+                            self.log.info('Retrying activate %s (portrait still colored after first tap)',hero)
+                            self.device.tap(x,tap_y,'retry activate '+hero,.25)
+                    else:
+                        self.log.warning('No verified active health bar for %s',hero)
         else:
             heroes=list(hero_slots(self.vision,image))
             for name in self.config['heroes']:
@@ -907,11 +921,20 @@ class ProfileBot(engine.Bot):
                 if self.result(image): return
                 icon=self.vision.match(image,name,troop_box,.84 if not name.endswith('.png') else .72)
                 if not icon: continue
-                self.device.tap(icon.x,icon.y,'select '+name,.15)
+                tap_y=min(icon.y,978)
+                self.device.tap(icon.x,tap_y,'select '+name,.15)
                 self.device.tap(*self.xy(self.profile['hero_point']),'deploy '+name,hero_delay)
                 after=self.snapshot()
                 if self.result(after): return
-                if self.profile['hero_abilities'] and has_health_bar(after,icon.x): self.device.tap(icon.x,icon.y,'activate '+name,.25)
+                if self.profile['hero_abilities']:
+                    active_hb = has_health_bar(after,icon.x)
+                    if not active_hb:
+                        time.sleep(.45)
+                        after=self.snapshot()
+                        if self.result(after): return
+                        active_hb = has_health_bar(after,icon.x)
+                    if active_hb:
+                        self.device.tap(icon.x,tap_y,'activate '+name,.35)
         self.snapshot('after_heroes')
         if self.cast_spells(): return
         self.status('battle_wait',seconds=self.config['battle_seconds'])

@@ -46,7 +46,12 @@ def hero_slots(vision, image):
     return sorted(found,key=lambda v:v[1].x)
 
 def has_health_bar(image,x):
-    hsv=cv2.cvtColor(image[885:946,max(0,x-55):min(1920,x+55)],cv2.COLOR_BGR2HSV)
-    mask=cv2.inRange(hsv,(35,125,130),(95,255,255))
+    hsv=cv2.cvtColor(image[885:922,max(0,x-54):min(1920,x+54)],cv2.COLOR_BGR2HSV)
+    # Match green (high HP), yellow/orange (mid HP), and red (low HP) health bars (V can be ~124 on active/dimmed bars).
+    green=cv2.inRange(hsv,(35,175,95),(95,255,255))
+    orange=cv2.inRange(hsv,(8,185,95),(30,255,255))
+    red1=cv2.inRange(hsv,(0,185,95),(7,255,255))
+    red2=cv2.inRange(hsv,(170,185,95),(180,255,255))
+    mask=cv2.bitwise_or(cv2.bitwise_or(green,orange),cv2.bitwise_or(red1,red2))
     _,_,stats,_=cv2.connectedComponentsWithStats(mask)
-    return any(w>=24 and 3<=h<=14 and a>=70 for _,_,w,h,a in stats[1:])
+    return any(w>=14 and 4<=h<=15 and a>=48 and w>=h*1.5 for _,_,w,h,a in stats[1:])
