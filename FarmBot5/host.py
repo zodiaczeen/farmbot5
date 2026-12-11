@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 642
-APK_VERSION_NAME = '6.0.0-alpha43'
+APK_VERSION_CODE = 643
+APK_VERSION_NAME = '6.0.0-alpha44'
 _WOL_CACHE = None
 
 
@@ -4940,6 +4940,24 @@ class Handler(BaseHTTPRequestHandler):
             c.stream_meta = {}
         with c.lock:
             c.stream_meta[self.connection] = {'quality': req_q, 'fps': req_fps}
+            has_active_hd = any(
+                (oc is not self.connection) and not ocl.is_set()
+                and ((c.stream_meta.get(oc) or {}).get('quality') in ('720', '900', '1080', '1080u'))
+                and int((c.stream_meta.get(oc) or {}).get('fps', 0)) >= 30
+                for oc, ocl in list(c.stream_sessions.items())
+            )
+            rm_chk = c.gaming()
+            if req_q == '360' and (has_active_hd or (rm_chk.active and rm_chk.state == 'playing')):
+                # Never allow background 360p dashboard thumbnails to spin up while a 60 FPS console or game is active!
+                c.stream_meta.pop(self.connection, None)
+                try:
+                    self.connection.sendall(_ws_encode_frame(
+                        json.dumps({'type': 'paused', 'reason': '360p preview paused during active fullscreen/gaming stream'}),
+                        opcode=1,
+                    ))
+                except OSError:
+                    pass
+                return
             if req_q in ('720', '900', '1080', '1080u') and req_fps >= 30:
                 for other_conn, other_closed in list(c.stream_sessions.items()):
                     if other_conn is self.connection:

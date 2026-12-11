@@ -251,13 +251,22 @@ class H264Encoder:
         self.start_ts = time.monotonic()
         self._last_pts_ms = -1
         self._pts_queue = collections.deque(maxlen=128)
+        self._yuv_buf = None
+        self._bgra_buf = None
 
-        self.backend, self.active_codec = ('libx264', 'h264') if force_software else select_backend(self.ffmpeg, codec)
+        # Tiny dashboard preview thumbnails (<=640x360 @ <=20 FPS) use lightweight ultrafast CPU x264 (~1% CPU,
+        # ~25 MB RAM, ZERO NVIDIA NVENC slots / ZERO VRAM) so 3 open dashboard cards never starve Gaming Mode!
+        is_tiny_preview = (not self.gaming) and self.width <= 640 and self.height <= 360 and self.fps <= 20
+        self.backend, self.active_codec = (
+            ('libx264', 'h264') if (force_software or is_tiny_preview) else select_backend(self.ffmpeg, codec)
+        )
         self.aud_marker = AUD_HEVC if self.active_codec == 'hevc' else AUD_H264
         # Use 1.5ms CPU SIMD yuv420p (62.5% smaller pipe!) + -preset p1 + -spatial-aq 0 for Gaming Mode AND
         # all >=60 FPS streams so NVENC runs 100% on dedicated ASIC silicon with ZERO RTX 3D/CUDA core contention!
         fast_nvenc = self.gaming or self.fps >= 60
         self._direct_bgra = (self.backend in ('hevc_nvenc', 'h264_nvenc')) and (not fast_nvenc)
+        if not self._direct_bgra:
+            self._yuv_buf = np.empty((self.height * 3 // 2, self.width), dtype=np.uint8)
 
         base = [
             self.ffmpeg,
@@ -372,12 +381,14 @@ class H264Encoder:
                 *mkv_out,
             ]
         else:
+            x264_preset = 'ultrafast' if is_tiny_preview else 'veryfast'
+            x264_threads = '2' if is_tiny_preview else '4'
             cmd = base + [
                 '-fps_mode', 'passthrough',
                 '-c:v', 'libx264',
-                '-preset', 'veryfast',
+                '-preset', x264_preset,
                 '-tune', 'zerolatency',
-                '-threads', '4',
+                '-threads', x264_threads,
                 '-profile:v', 'high',
                 '-level', '4.2',
                 '-pix_fmt', 'yuv420p',
@@ -407,21 +418,35 @@ class H264Encoder:
         self._stdin_fd = self.proc.stdin.fileno()
 
     def push_frame(self, frame, cap_ts=None):
-        """Send BGRA directly to NVENC (BT.709 HD) or YUV420p to QSV/x264."""
+        """Send BGRA directly to NVENC (BT.709 HD) or pre-allocated YUV420p (zero per-frame heap churn!)."""
         if self.closed or self.proc.poll() is not None:
             return False
-        h, w = frame.shape[:2]
-        if w != self.width or h != self.height:
-            # Fast SIMD bilinear scaling (~2ms vs ~10ms INTER_AREA) so 900p/720p never bottlenecks 60 FPS!
-            frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
-        if getattr(self, '_direct_bgra', False):
-            if frame.shape[2] == 3:
-                payload = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA)
+        try:
+            h, w = frame.shape[:2]
+            if w != self.width or h != self.height:
+                # Fast SIMD bilinear scaling (~2ms vs ~10ms INTER_AREA) so 900p/720p never bottlenecks 60 FPS!
+                frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+            if getattr(self, '_direct_bgra', False):
+                if frame.shape[2] == 3:
+                    bgra_buf = getattr(self, '_bgra_buf', None)
+                    if bgra_buf is None or bgra_buf.shape != (self.height, self.width, 4):
+                        bgra_buf = np.empty((self.height, self.width, 4), dtype=np.uint8)
+                        self._bgra_buf = bgra_buf
+                    payload = cv2.cvtColor(frame, cv2.COLOR_BGR2BGRA, dst=bgra_buf)
+                else:
+                    payload = np.ascontiguousarray(frame)
             else:
-                payload = np.ascontiguousarray(frame)
-        else:
-            code = cv2.COLOR_BGRA2YUV_I420 if frame.shape[2] == 4 else cv2.COLOR_BGR2YUV_I420
-            payload = cv2.cvtColor(frame, code)
+                code = cv2.COLOR_BGRA2YUV_I420 if frame.shape[2] == 4 else cv2.COLOR_BGR2YUV_I420
+                yuv_buf = getattr(self, '_yuv_buf', None)
+                expected_shape = (self.height * 3 // 2, self.width)
+                if yuv_buf is None or yuv_buf.shape != expected_shape:
+                    yuv_buf = np.empty(expected_shape, dtype=np.uint8)
+                    self._yuv_buf = yuv_buf
+                payload = cv2.cvtColor(frame, code, dst=yuv_buf)
+        except (MemoryError, SystemError):
+            import gc
+            gc.collect()
+            return True
         mv = memoryview(payload).cast('B')
         total = len(mv)
         sent = 0

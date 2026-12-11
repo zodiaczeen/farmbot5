@@ -472,7 +472,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                         raise RuntimeError('Encoder rejected a frame')
                 elif rel_fn is not None:
                     rel_fn()
-        except (OSError, RuntimeError, ValueError) as exc:
+        except (OSError, RuntimeError, ValueError, MemoryError, SystemError) as exc:
             if not closed.is_set():
                 failures += 1
                 try:

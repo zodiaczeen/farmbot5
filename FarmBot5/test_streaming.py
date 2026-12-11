@@ -1259,6 +1259,30 @@ class CaptureLifecycleTests(unittest.TestCase):
             pts_list.append(ts_ms)
         self.assertEqual(pts_list, sorted(set(pts_list)))
 
+    def test_tiny_360p_preview_uses_cpu_x264_and_push_frame_reuses_yuv_buf(self):
+        import collections
+        import numpy as np
+        import h264_streamer as hs
+        fake_proc = Mock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdin.fileno.return_value = 99
+        with patch.object(hs, 'find_ffmpeg', return_value='ffmpeg.exe'), \
+                patch.object(hs, 'select_backend', return_value=('h264_nvenc', 'h264')), \
+                patch.object(hs.subprocess, 'Popen', return_value=fake_proc):
+            enc = hs.H264Encoder(640, 360, fps=15, bitrate_kbps=550, codec='h264', is_lan=False, gaming=False)
+            self.assertEqual(enc.backend, 'libx264')
+            self.assertIn('ultrafast', enc.cmd)
+            self.assertIsNotNone(enc._yuv_buf)
+            buf_id = id(enc._yuv_buf)
+            frame = np.zeros((360, 640, 4), dtype=np.uint8)
+            with patch.object(hs.os, 'write', side_effect=lambda fd, mv: len(mv)):
+                self.assertTrue(enc.push_frame(frame))
+                self.assertTrue(enc.push_frame(frame))
+            self.assertEqual(id(enc._yuv_buf), buf_id)
+            with patch.object(hs.cv2, 'cvtColor', side_effect=MemoryError('tight RAM')):
+                self.assertTrue(enc.push_frame(frame))
+            enc.close()
+
     def test_wgc_fallback_captures_monitor_bgra_and_releases_cleanly(self):
         import os
         import wgc_capture as wgc

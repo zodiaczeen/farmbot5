@@ -1375,7 +1375,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void switchStream(String target, String quality) {
-        cancelDirectTouch();
+        // Export the outgoing session report BEFORE mutating currentTarget/currentQuality so it matches the host timeline!
+        stopStream();
         boolean targetChanged = !target.equals(currentTarget);
         currentTarget = target;
         currentQuality = quality;
