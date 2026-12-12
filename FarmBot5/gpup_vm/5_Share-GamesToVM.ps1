@@ -24,7 +24,7 @@ Write-Host "=== [1/3] Creating dedicated local share user '$ShareUser' (no inter
 $secPass = ConvertTo-SecureString $SharePass -AsPlainText -Force
 $existing = Get-LocalUser -Name $ShareUser -ErrorAction SilentlyContinue
 if (-not $existing) {
-    New-LocalUser -Name $ShareUser -Password $secPass -PasswordNeverExpires -UserMayNotChangePassword -Description "FarmBot5 Hyper-V Gaming VM read-only/game share account" | Out-Null
+    New-LocalUser -Name $ShareUser -Password $secPass -PasswordNeverExpires -UserMayNotChangePassword -Description "FarmBot5 Gaming VM share" | Out-Null
     Write-Host "Created local user '$ShareUser'." -ForegroundColor Green
 } else {
     Set-LocalUser -Name $ShareUser -Password $secPass | Out-Null
@@ -37,11 +37,11 @@ if ($oldShare) {
     Remove-SmbShare -Name $ShareName -Force
 }
 New-SmbShare -Name $ShareName -Path $SharePath -FullAccess $ShareUser, "$env:USERNAME" | Out-Null
-# Grant NTFS ReadAndExecute (and Modify on game folders if needed for shader/config files)
-icacls $SharePath /grant "${ShareUser}:(OI)(CI)(RX)" /T /C /Q 2>$null | Out-Null
-foreach ($gdir in @("D:\Elden Ring", "D:\Black Myth Wukong", "D:\Games", "D:\SteamLibrary")) {
+# Grant fast NTFS permissions: root listing on D:\ + Modify on game folders (instant, skips unrelated folders!)
+icacls $SharePath /grant "${ShareUser}:(OI)(CI)(RX)" /C /Q 2>$null | Out-Null
+foreach ($gdir in @("D:\Elden Ring", "D:\Black Myth Wukong", "D:\Games", "D:\SteamLibrary", "D:\game")) {
     if (Test-Path $gdir) {
-        icacls $gdir /grant "${ShareUser}:(OI)(CI)(M)" /T /C /Q 2>$null | Out-Null
+        icacls $gdir /grant "${ShareUser}:(OI)(CI)(M)" /C /Q 2>$null | Out-Null
     }
 }
 
