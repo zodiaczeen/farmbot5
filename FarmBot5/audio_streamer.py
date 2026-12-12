@@ -23,6 +23,7 @@ def _find_ffmpeg():
 
 
 _SAVED_PC_VOL = None
+_SAVED_PC_MUTE = None
 _PC_SILENCED_BY_US = False
 _PC_MUTED_BY_US = False
 
@@ -81,40 +82,55 @@ def _get_endpoint_volume():
 
 
 def set_pc_audio_route(mode):
-    """Route laptop speakers cleanly without breaking WASAPI loopback to Phone.
+    """Route laptop speakers cleanly without breaking WASAPI loopback or unmuting originally muted speakers (A1).
 
     - 'phone': sets laptop speaker scalar volume to 0.0 (unmuted!) so laptop is silent while WASAPI
                loopback STILL sends 100% full-amplitude digital audio to the phone!
     - 'mute': hardware-mutes laptop speakers via SetMute(1) (phone closes /ws/audio so BOTH are silent).
-    - 'both' / 'pc': unmutes laptop speakers and restores saved volume if we lowered it.
+    - 'both' / 'pc': restores saved mute & volume state if FarmBot changed them.
     """
-    global _SAVED_PC_VOL, _PC_SILENCED_BY_US, _PC_MUTED_BY_US
+    global _SAVED_PC_VOL, _SAVED_PC_MUTE, _PC_SILENCED_BY_US, _PC_MUTED_BY_US
     if os.name != 'nt':
         return False
     mode = str(mode or 'both').lower()
     try:
         ep = _get_endpoint_volume()
         cur_vol = float(ep.GetMasterVolumeLevelScalar())
+        try:
+            cur_mute = int(bool(ep.GetMute()))
+        except Exception:
+            cur_mute = 0
         if mode == 'phone':
-            if not _PC_SILENCED_BY_US and cur_vol > 0.02:
+            if not _PC_SILENCED_BY_US and not _PC_MUTED_BY_US:
                 _SAVED_PC_VOL = cur_vol
+                _SAVED_PC_MUTE = cur_mute
             # Keep unmuted on 'phone' so WASAPI loopback keeps sending full signal even with laptop silent!
-            ep.SetMute(0, None)
             ep.SetMasterVolumeLevelScalar(0.0, None)
+            if cur_mute != 0:
+                ep.SetMute(0, None)
             _PC_SILENCED_BY_US = True
             _PC_MUTED_BY_US = False
         elif mode == 'mute':
-            if not _PC_SILENCED_BY_US and cur_vol > 0.02:
+            if not _PC_SILENCED_BY_US and not _PC_MUTED_BY_US:
                 _SAVED_PC_VOL = cur_vol
+                _SAVED_PC_MUTE = cur_mute
             ep.SetMute(1, None)
             _PC_MUTED_BY_US = True
         else:
-            ep.SetMute(0, None)
-            _PC_MUTED_BY_US = False
-            if _PC_SILENCED_BY_US:
-                if _SAVED_PC_VOL is not None and _SAVED_PC_VOL > 0.02:
+            if _PC_SILENCED_BY_US or _PC_MUTED_BY_US:
+                if _PC_SILENCED_BY_US and _SAVED_PC_VOL is not None:
                     ep.SetMasterVolumeLevelScalar(float(_SAVED_PC_VOL), None)
+                # Restore original mute state — never unmute speakers the user had muted before streaming!
+                if _SAVED_PC_MUTE is not None:
+                    ep.SetMute(int(_SAVED_PC_MUTE), None)
+                else:
+                    ep.SetMute(0, None)
                 _PC_SILENCED_BY_US = False
+                _PC_MUTED_BY_US = False
+                _SAVED_PC_VOL = None
+                _SAVED_PC_MUTE = None
+            elif mode == 'pc':
+                ep.SetMute(0, None)
         return True
     except Exception:
         return False

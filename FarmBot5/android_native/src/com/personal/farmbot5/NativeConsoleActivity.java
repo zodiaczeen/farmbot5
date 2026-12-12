@@ -2485,13 +2485,19 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                             int flags = pKey ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0;
                                             dec.queueInputBuffer(inIdx, 0, auLen, tsMs * 1000L, flags);
                                         } else {
+                                            // P1: Oversize AU -> request fresh IDR immediately instead of stalling silently!
                                             feederSeenKey.set(false);
+                                            requestHostKeyframe();
                                             dec.queueInputBuffer(inIdx, 0, 0, tsMs * 1000L, 0);
                                         }
                                     }
                                 } catch (InterruptedException ie) {
                                     break;
                                 } catch (Exception e) {
+                                    // P1: Decoder fault -> tear down socket so outer loop cleanly restarts MediaCodec!
+                                    decoderAlive.set(false);
+                                    Socket cs = activeSocket;
+                                    if (cs != null) { try { cs.close(); } catch (Exception ignored) {} }
                                     break;
                                 }
                             }
@@ -2511,6 +2517,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                     if (!running || myGen != sessionGen) return;
                                     p2pActive = true;
                                     p2pPeerDesc = peerDesc;
+                                    recordDiagAnomaly("Transport switch -> UDP P2P (" + peerDesc + ")");
                                     try {
                                         byte[] b = "{\"type\":\"p2p_active\",\"active\":true}".getBytes(StandardCharsets.UTF_8);
                                         writeWsFrameTo(mainWsOut, sendLock, 0x1, b);
@@ -2520,9 +2527,22 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 @Override
                                 public void onVideoPacket(byte[] framedAu) {
                                     if (!decoderAlive.get() || framedAu == null || framedAu.length <= 6) return;
+                                    // S3: Mirror WebSocket packet gap + overflow telemetry on UDP path!
+                                    long pktNowNs = System.nanoTime();
+                                    long prevPktNs = diagLastPktArrivalNs;
+                                    diagLastPktArrivalNs = pktNowNs;
+                                    if (prevPktNs > 0L) {
+                                        double pktDtMs = (pktNowNs - prevPktNs) / 1_000_000.0;
+                                        if (pktDtMs > secPktMaxGapMs) secPktMaxGapMs = pktDtMs;
+                                    }
                                     if (!packetQueue.offer(framedAu)) {
+                                        diagQueueOverflows++;
+                                        if (diagRecoveryStartMs == 0L) {
+                                            diagRecoveryStartMs = SystemClock.elapsedRealtime();
+                                        }
                                         packetQueue.clear();
                                         feederSeenKey.set(false);
+                                        requestHostKeyframe();
                                         if (framedAu[0] == 1) packetQueue.offer(framedAu);
                                     }
                                 }
@@ -2532,12 +2552,20 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 }
                                 @Override
                                 public void onFallbackToWs(String reason) {
+                                    // N3 + R9: Reset decoder keyframe gate & log transition event so WS resumes cleanly on IDR!
                                     p2pActive = false;
                                     p2pPeerDesc = "";
+                                    recordDiagAnomaly("Transport fallback -> WebSocket (" + (reason != null ? reason : "udp") + ")");
+                                    packetQueue.clear();
+                                    feederSeenKey.set(false);
+                                    if (diagRecoveryStartMs == 0L) {
+                                        diagRecoveryStartMs = SystemClock.elapsedRealtime();
+                                    }
                                     try {
                                         byte[] b = "{\"type\":\"p2p_active\",\"active\":false}".getBytes(StandardCharsets.UTF_8);
                                         writeWsFrameTo(mainWsOut, sendLock, 0x1, b);
                                     } catch (Exception ignored) {}
+                                    requestHostKeyframe();
                                     uiHandler.post(() -> updateDiagOverlayUi());
                                 }
                             });
@@ -2710,6 +2738,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         updateSurfaceAspect(rw, rh);
                                     }
                                 } catch (Exception e) {
+                                    // P1: Drain thread decoder fault -> trigger clean reconnect instead of hanging socket!
+                                    decoderAlive.set(false);
+                                    Socket cs = activeSocket;
+                                    if (cs != null) { try { cs.close(); } catch (Exception ignored) {} }
                                     break;
                                 }
                             }
@@ -3493,20 +3525,43 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
-    private static float applyStickCurve(float v) {
+    // C1: Radial stick curve preserves true circular direction and full 1.000 diagonal reach (fixes 0.843 penalty!)
+    private static void applyRadialStick(float x, float y, float[] out) {
         final float deadzone = 0.08f;
-        float av = Math.abs(v);
-        if (av <= deadzone) return 0f;
-        float norm = (av - deadzone) / (1f - deadzone);
-        float curved = (float) Math.pow(Math.min(1f, norm), 1.35);
-        return v < 0f ? -curved : curved;
+        double r = Math.hypot(x, y);
+        if (r <= deadzone) {
+            out[0] = 0f;
+            out[1] = 0f;
+            return;
+        }
+        double norm = (Math.min(r, 1.0) - deadzone) / (1.0 - deadzone);
+        double mag = Math.pow(norm, 1.35);
+        out[0] = (float) (x * mag / r);
+        out[1] = (float) (y * mag / r);
     }
 
+    private int gpSeq = 0;
     private boolean gpFlushScheduled = false;
     private final Runnable gpFlushRunnable = () -> {
         gpFlushScheduled = false;
         sendGamepadState(true);
     };
+
+    // C5: Neutralize all sticks, triggers, and buttons cleanly on hotplug removal, overlay hide, or pause!
+    private void resetGamepadNeutral() {
+        if (gpFlushScheduled) {
+            uiHandler.removeCallbacks(gpFlushRunnable);
+            gpFlushScheduled = false;
+        }
+        boolean wasActive = (gpButtons != 0 || gpLx != 0f || gpLy != 0f || gpRx != 0f || gpRy != 0f || gpLt != 0f || gpRt != 0f);
+        gpButtons = 0;
+        gpLx = 0f; gpLy = 0f;
+        gpRx = 0f; gpRy = 0f;
+        gpLt = 0f; gpRt = 0f;
+        if (wasActive) {
+            sendGamepadState(true);
+        }
+    }
 
     private void sendGamepadState(boolean immediate) {
         if (!currentTarget.startsWith("monitor:") || (!allowPcControl && !allowGamingBuddy)) return;
@@ -3526,13 +3581,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
         lastGpSendMs = now;
         try {
+            float[] lOut = new float[2];
+            float[] rOut = new float[2];
+            applyRadialStick(gpLx, gpLy, lOut);
+            applyRadialStick(gpRx, gpRy, rOut);
             JSONObject j = new JSONObject();
             j.put("type", "gamepad");
+            j.put("seq", ++gpSeq);
             j.put("buttons", gpButtons);
-            j.put("lx", applyStickCurve(gpLx));
-            j.put("ly", applyStickCurve(gpLy));
-            j.put("rx", applyStickCurve(gpRx));
-            j.put("ry", applyStickCurve(gpRy));
+            j.put("lx", lOut[0]);
+            j.put("ly", lOut[1]);
+            j.put("rx", rOut[0]);
+            j.put("ry", rOut[1]);
             j.put("lt", gpLt);
             j.put("rt", gpRt);
             // Coalesce analog-only moves ("gp") so sticks never build lag; button/D-Pad presses always send strictly in order!
@@ -3635,6 +3695,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void setVirtualPadVisible(boolean show) {
+        if (!show && virtualPadVisible) {
+            resetGamepadNeutral();
+        }
         virtualPadVisible = show;
         uiHandler.post(() -> {
             if (virtualPadOverlay != null) {
@@ -3669,7 +3732,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     }
                 }
                 @Override public void onInputDeviceAdded(int deviceId) { syncPadVisibility(); }
-                @Override public void onInputDeviceRemoved(int deviceId) { syncPadVisibility(); }
+                @Override public void onInputDeviceRemoved(int deviceId) {
+                    resetGamepadNeutral();
+                    syncPadVisibility();
+                }
                 @Override public void onInputDeviceChanged(int deviceId) { syncPadVisibility(); }
             };
             im.registerInputDeviceListener(inputDeviceListener, uiHandler);
@@ -3827,26 +3893,41 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         final View nub = new View(this);
         nub.setBackground(pillBg(nubColor, Color.parseColor("#FFFFFFFF"), 22));
         stickBase.addView(nub, new FrameLayout.LayoutParams(nubSizePx, nubSizePx, Gravity.CENTER));
+        final int[] activePid = new int[]{-1};
         stickBase.setOnTouchListener((v, ev) -> {
             int act = ev.getActionMasked();
             float cx = v.getWidth() * 0.5f;
             float cy = v.getHeight() * 0.5f;
             float maxR = Math.max(1f, (v.getWidth() - nubSizePx) * 0.5f);
-            if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+            // C7: Bind strictly to one owning pointer ID so a second finger never hijacks or drops the stick!
+            if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
+                if (activePid[0] == -1) {
+                    activePid[0] = ev.getPointerId(ev.getActionIndex());
+                } else {
+                    return true;
+                }
+            } else if (act == MotionEvent.ACTION_CANCEL) {
+                activePid[0] = -1;
                 nub.setTranslationX(0f);
                 nub.setTranslationY(0f);
-                if (isRightStick) {
-                    gpRx = 0f;
-                    gpRy = 0f;
-                } else {
-                    gpLx = 0f;
-                    gpLy = 0f;
-                }
+                if (isRightStick) { gpRx = 0f; gpRy = 0f; } else { gpLx = 0f; gpLy = 0f; }
                 sendGamepadState(true);
                 return true;
+            } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP) {
+                int upPid = ev.getPointerId(ev.getActionIndex());
+                if (upPid == activePid[0] || act == MotionEvent.ACTION_UP) {
+                    activePid[0] = -1;
+                    nub.setTranslationX(0f);
+                    nub.setTranslationY(0f);
+                    if (isRightStick) { gpRx = 0f; gpRy = 0f; } else { gpLx = 0f; gpLy = 0f; }
+                    sendGamepadState(true);
+                }
+                return true;
             }
-            float dx = ev.getX() - cx;
-            float dy = ev.getY() - cy;
+            int pIdx = activePid[0] != -1 ? ev.findPointerIndex(activePid[0]) : -1;
+            if (pIdx < 0) return true;
+            float dx = ev.getX(pIdx) - cx;
+            float dy = ev.getY(pIdx) - cy;
             float dist = (float) Math.hypot(dx, dy);
             if (dist > maxR) {
                 dx = dx * maxR / dist;
@@ -3988,6 +4069,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     @Override
     protected void onPause() {
         super.onPause();
+        resetGamepadNeutral();
         stopStream();
         stopAudio();
     }

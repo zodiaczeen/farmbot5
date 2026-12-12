@@ -710,7 +710,8 @@ class ProfileBot(engine.Bot):
             raise GuardFailure('Battle recovery disabled in this profile; inspect current screen')
         if self.transaction_pending:raise GuardFailure('Unverified purchase; manual inspection required')
         attempt=0
-        completed=phase!='search'
+        # F3: Require battle/result evidence (or confirmed deployment) before crediting a raid as completed.
+        completed=(phase=='return') or (getattr(self,'combat_start',None) is not None) or bool(getattr(self,'stats_result_seen',False))
         while True:
             controls = getattr(self, 'controls', None)
             if controls is not None and (controls / 'pause').exists():
@@ -733,12 +734,15 @@ class ProfileBot(engine.Bot):
                     self.ensure_storage_home(frame)
                     return 'completed' if completed else 'retry'
                 if state in ('event_reward','result','welcome_back','matchmaking_error','confirmation','battle'):
+                    if state in ('event_reward','result','confirmation','battle'):
+                        completed=True
                     self.exit_step(frame,state,control)
                 elif state=='scout':
                     self._clear_result_receipt()
                     if not self.find_opponent(resource,resume=True):return 'retry'
-                    phase='deploy';completed=True
+                    phase='deploy'
                     self.deploy()
+                    completed=True
                     phase='return'
                 elif state=='menu':
                     super().tap_match(control,'recover matchmaking menu',2)

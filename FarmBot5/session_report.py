@@ -5,6 +5,7 @@ Every streaming session writes a compact JSON + plain-text report to `<root>/ses
 so the phone or PC can 1-click copy and share exactly what was intended vs what actually happened.
 """
 import json
+import os
 import re
 import secrets
 import threading
@@ -84,9 +85,21 @@ def analyze_verdicts(record):
     host_fps = float(host.get('enc_fps_avg') if host.get('enc_fps_avg') is not None else (host.get('enc_fps') or 0))
     host_enc_in = float(host.get('enc_in_fps_avg') if host.get('enc_in_fps_avg') is not None else (host.get('enc_in_fps') or 0))
     host_fresh_fps = float(host.get('fresh_cap_fps_avg') if host.get('fresh_cap_fps_avg') is not None else (host.get('fresh_cap_fps') or 0))
+    host_rep_fps = float(host.get('repeat_fps_avg') if host.get('repeat_fps_avg') is not None else (host.get('repeat_fps') or 0))
     host_cap_mode = str(host.get('cap_mode') or '').lower()
     host_gdi_pct = float(host.get('gdi_pct_session') if host.get('gdi_pct_session') is not None else (host.get('gdi_pct') or 0))
     dxgi_fail_cnt = int(host.get('dxgi_fail_count') or 0)
+
+    # R1: Flag presentation gaps >=50 ms even when average FPS is 60, and flag repeated frames during verified motion.
+    c_tl_v = record.get('client_timeline') or []
+    render_gap_ms = max(
+        [float(actual.get('render_interval_max_ms') or 0.0)]
+        + [float(w.get('ren_max_ms') or 0.0) for w in c_tl_v]
+    )
+    if render_gap_ms >= 50.0 and not any(s.startswith('FREEZES DETECTED:') for s in issues):
+        issues.append(f'PRESENTATION GAP (proxy): {render_gap_ms:.1f} ms')
+    if record.get('motion_expected') is True and host_fresh_fps > 0 and host_rep_fps >= host_fresh_fps * 0.5:
+        issues.append(f'REPEATED FRAMES DURING MOTION: fresh={host_fresh_fps:.1f} FPS, repeat={host_rep_fps:.1f} FPS')
     ws_send_max = float(
         host.get('ws_send_ms_max_session')
         if host.get('ws_send_ms_max_session') is not None
@@ -146,7 +159,7 @@ def analyze_verdicts(record):
             )
         else:
             issues.append(
-                f'OK (host-only): matched intended {w_lbl} @ {afps:.1f} FPS '
+                f'OK (host-only, display smoothness unverified): matched intended {w_lbl} @ {afps:.1f} FPS '
                 f'(phone timing unavailable, {rtt_lbl})'
             )
     return issues
@@ -245,8 +258,14 @@ def format_report_text(record):
     c_tl = record.get('client_timeline') or []
     h_tl = record.get('host_timeline') or []
     if c_tl:
-        worst = [w for w in c_tl if float(w.get('dec_max_ms') or 0) >= 50.0 or int(w.get('frz') or 0) > 0]
-        worst.sort(key=lambda w: float(w.get('dec_max_ms') or 0), reverse=True)
+        def _worst_gap_ms(w):
+            return max(
+                float(w.get('pkt_max_ms') or 0.0),
+                float(w.get('dec_max_ms') or 0.0),
+                float(w.get('ren_max_ms') or 0.0),
+            )
+        worst = [w for w in c_tl if _worst_gap_ms(w) >= 50.0 or int(w.get('frz') or 0) > 0]
+        worst.sort(key=_worst_gap_ms, reverse=True)
         if worst:
             lines.append('')
             lines.append('--- Freeze Correlation (Worst 1s Windows) ---')
@@ -288,12 +307,15 @@ class SessionReportStore:
         self._client_sids = {}
         self._host_files_by_sid = {}
 
-    def has_client_report(self, session_id):
-        sid = _safe_slug(str(session_id or '').strip(), '')
-        if not sid:
+    def has_client_report(self, session_id, target=''):
+        full_sid = str(session_id or '').strip()
+        tgt = str(target or '').strip()
+        if not full_sid:
             return False
         with self._lock:
-            return sid in self._client_sids
+            if tgt:
+                return (full_sid, tgt) in self._client_sids
+            return any(k[0] == full_sid for k in self._client_sids)
 
     def record_host_metrics(self, target, metrics, session_id='', timeline=None):
         tgt = str(target or '').strip()
@@ -329,37 +351,16 @@ class SessionReportStore:
         record['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         record['saved_at'] = time.time()
         raw_sid = str(record.get('session_id') or '').strip()
-        sid = _safe_slug(raw_sid, '') if raw_sid else ''
-        if not sid:
-            sid = secrets.token_hex(4)
-            record['session_id'] = sid
+        full_sid = raw_sid if raw_sid else secrets.token_hex(4)
+        record['session_id'] = full_sid
+        sid_slug = _safe_slug(full_sid, 'sid')
         tgt = str((record.get('intended') or {}).get('target') or '').strip()
+        key = (full_sid, tgt)
         with self._lock:
-            if is_pc_host and sid in self._client_sids:
-                return {'ok': False, 'skipped': True, 'error': 'Client report already recorded for session', 'text': ''}
-            if not is_pc_host and sid:
-                self._client_sids[sid] = True
-                if len(self._client_sids) > 128:
-                    self._client_sids.pop(next(iter(self._client_sids)))
-                prev_host = self._host_files_by_sid.pop(sid, None)
-                if prev_host:
-                    for fp in prev_host:
-                        try:
-                            Path(fp).unlink()
-                        except OSError:
-                            pass
-                if self.dir.exists():
-                    for dup in self.dir.glob(f'session_*_owner-key_{sid}_*.txt'):
-                        try:
-                            dup.unlink()
-                        except OSError:
-                            pass
-                        djp = dup.with_suffix('.json')
-                        if djp.exists():
-                            try:
-                                djp.unlink()
-                            except OSError:
-                                pass
+            # R5: Key strictly by full un-truncated (session_id, target) so long IDs & different monitors never collide!
+            if is_pc_host:
+                if key in self._client_sids or (not tgt and any(k[0] == full_sid for k in self._client_sids)):
+                    return {'ok': False, 'skipped': True, 'error': 'Client report already recorded for session', 'text': ''}
             if not record.get('host_metrics') and tgt:
                 # Strict match by (session_id, target) or exact target only — NEVER cross-blame another monitor!
                 hm = self._host_by_session.get((raw_sid, tgt)) if raw_sid else None
@@ -378,18 +379,56 @@ class SessionReportStore:
             self.dir.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime('%Y%m%d_%H%M%S')
             slug = _safe_slug(record.get('device_name') or record.get('source'), 'session')
-            uniq = secrets.token_hex(3)
-            base = f'session_{stamp}_{slug}_{sid}_{uniq}'
+            uniq = secrets.token_hex(4)
+            base = f'session_{stamp}_{slug}_{sid_slug}_{uniq}'
             txt_path = self.dir / f'{base}.txt'
             json_path = self.dir / f'{base}.json'
-            txt_path.write_text(text, encoding='utf-8')
-            json_path.write_text(json.dumps(record, indent=2), encoding='utf-8')
-            if is_pc_host and sid:
-                self._host_files_by_sid[sid] = (txt_path, json_path)
+            # R4: Atomic JSON-first commit (write tmp -> fsync -> replace) BEFORE marking _client_sids or removing superseded host files!
+            json_payload = json.dumps(record, indent=2)
+            json_tmp = self.dir / f'.{base}.json.tmp'
+            txt_tmp = self.dir / f'.{base}.txt.tmp'
+            try:
+                with open(json_tmp, 'w', encoding='utf-8') as jf:
+                    jf.write(json_payload)
+                    jf.flush()
+                    try:
+                        os.fsync(jf.fileno())
+                    except OSError:
+                        pass
+                os.replace(str(json_tmp), str(json_path))
+                with open(txt_tmp, 'w', encoding='utf-8') as tf:
+                    tf.write(text)
+                    tf.flush()
+                    try:
+                        os.fsync(tf.fileno())
+                    except OSError:
+                        pass
+                os.replace(str(txt_tmp), str(txt_path))
+            except Exception:
+                for tmp_p in (json_tmp, txt_tmp):
+                    try:
+                        if tmp_p.exists():
+                            tmp_p.unlink()
+                    except OSError:
+                        pass
+                raise
+            if not is_pc_host:
+                self._client_sids[key] = True
+                if len(self._client_sids) > 128:
+                    self._client_sids.pop(next(iter(self._client_sids)))
+                prev_host = self._host_files_by_sid.pop(key, None)
+                if prev_host:
+                    for fp in prev_host:
+                        try:
+                            Path(fp).unlink()
+                        except OSError:
+                            pass
+            else:
+                self._host_files_by_sid[key] = (txt_path, json_path)
                 if len(self._host_files_by_sid) > 128:
                     self._host_files_by_sid.pop(next(iter(self._host_files_by_sid)))
             self._prune_unlocked()
-            return {'ok': True, 'file': txt_path.name, 'path': str(txt_path), 'session_id': sid, 'text': text, 'verdicts': record['verdicts']}
+            return {'ok': True, 'file': txt_path.name, 'path': str(txt_path), 'session_id': full_sid, 'text': text, 'verdicts': record['verdicts']}
 
     def _prune_unlocked(self):
         txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -411,11 +450,12 @@ class SessionReportStore:
                 return []
             txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)[:max(limit * 3, 45)]
             parsed = []
-            client_sids = set()
+            client_keys = set()
             for p in txts:
                 summary = ''
                 src = ''
                 sid = ''
+                tgt = ''
                 jp = p.with_suffix('.json')
                 if jp.exists():
                     try:
@@ -424,15 +464,16 @@ class SessionReportStore:
                         summary = vs[0] if vs else ''
                         src = str(j.get('source') or '').lower()
                         sid = str(j.get('session_id') or '').strip()
+                        tgt = str((j.get('intended') or {}).get('target') or '').strip()
                     except Exception:
                         pass
                 if src and src != 'pc-host' and sid:
-                    client_sids.add(sid)
-                parsed.append((p, summary, src, sid))
+                    client_keys.add((sid, tgt))
+                parsed.append((p, summary, src, sid, tgt))
             out = []
-            for p, summary, src, sid in parsed:
+            for p, summary, src, sid, tgt in parsed:
                 if src == 'pc-host':
-                    if sid and sid in client_sids:
+                    if sid and ((sid, tgt) in client_keys or (not tgt and any(k[0] == sid for k in client_keys))):
                         continue
                     if summary.startswith('NO MEASUREMENTS:'):
                         continue

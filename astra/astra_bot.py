@@ -725,6 +725,10 @@ class Bot:
         return count
 
     def scout(self, image):
+        # F4: Use strict_match (NCC + pixel error) so dimmed Next buttons behind overlays/popups never pass scouting.
+        strict = getattr(self.vision, 'strict_match', None)
+        if callable(strict):
+            return strict(image, 'next.png', (1450, 500, 1920, 1030), 0.90)
         return self.vision.match(image, 'next.png', (1450, 500, 1920, 1030), 0.90)
 
     def start_search(self):
@@ -1257,7 +1261,8 @@ class Bot:
                     active_day = today
                     daily_active_secs = 0.0
                 else:
-                    daily_active_secs += max(0.0, min(300.0, now_mono - last_active_mark))
+                    # F5: Account full active elapsed seconds (never clamp long raids to 300s).
+                    daily_active_secs += max(0.0, now_mono - last_active_mark)
                 last_active_mark = now_mono
 
                 prof = getattr(self, 'profile', None) or self.config.get('farmbot_profile', {})

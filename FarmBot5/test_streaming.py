@@ -1280,8 +1280,205 @@ class CaptureLifecycleTests(unittest.TestCase):
                 self.assertTrue(enc.push_frame(frame))
             self.assertEqual(id(enc._yuv_buf), buf_id)
             with patch.object(hs.cv2, 'cvtColor', side_effect=MemoryError('tight RAM')):
-                self.assertTrue(enc.push_frame(frame))
+                self.assertEqual(enc.push_frame(frame), 'skipped')
             enc.close()
+
+    def test_gaming_room_safety_ownership_seats_and_sequence_ordering(self):
+        import tempfile
+        import gaming_room as gr
+        import gamepad_bridge as gb
+        import fast_capture as fc
+
+        # C2 + C3: Partial slot readiness must NOT report xinput_ready=True, and slot 2 returns unavailable
+        pool = gb.MultiGamepadPool(max_slots=4)
+        fake_pad1 = Mock()
+        def _fake_plug(slot):
+            if slot == 1:
+                pool._pads[1] = fake_pad1
+                pool.mode = 'xinput'
+                return True
+            pool.error = 'slot 2 failed'
+            return False
+        with patch.object(pool, '_plug_slot_unlocked', side_effect=_fake_plug):
+            prep = pool.prepare_slots(2)
+            self.assertFalse(prep['ok'])
+            self.assertFalse(prep['xinput_ready'])
+            self.assertEqual(prep['failed_slots'], [2])
+            r2 = pool.apply_slot_state(2, buttons=1, allow_kbd_fallback=False)
+            self.assertEqual(r2['mode'], 'unavailable')
+
+        # M3: restore_primary_monitor is a safe no-op when session never swapped primary
+        with patch.object(fc, '_SAVED_PRIMARY_DEVICE', ''), \
+                patch.object(fc, '_apply_primary_device') as mock_apply:
+            res_m3 = fc.restore_primary_monitor()
+            self.assertFalse(res_m3['changed'])
+            mock_apply.assert_not_called()
+
+        class _FakePool:
+            def __init__(self):
+                self.applied = []
+            def set_rumble_callback(self, cb): pass
+            def prepare_slots(self, n): return {'ok': True, 'xinput_ready': True, 'plugged_slots': list(range(1, n + 1))}
+            def ensure_slot(self, s): return True
+            def reset_slot(self, s): pass
+            def unplug_all(self): pass
+            def status(self): return {'xinput_ready': True, 'plugged_slots': [1]}
+            def apply_slot_state(self, slot, **kw):
+                self.applied.append((slot, kw))
+                return {'ok': True, 'mode': 'xinput', 'slot': slot}
+
+        with tempfile.TemporaryDirectory() as td:
+            fp = _FakePool()
+            rm = gr.GamingRoomManager(td, lambda p, d: d, lambda p, v: None, fp, lambda: [
+                {'index': 0, 'name': 'M1', 'primary': True, 'x': 0, 'y': 0, 'width': 1920, 'height': 1080},
+                {'index': 1, 'name': 'M2', 'primary': False, 'x': 1920, 'y': 0, 'width': 1920, 'height': 1080},
+            ])
+            # F6: Single-player rejects seat > 1 without mutating max_slots
+            rm.open_room('admin1', mode='single', monitor='monitor:1')
+            rm.join_player('guest1', name='Guest')
+            with self.assertRaises(ValueError):
+                rm.assign_seat('guest1', 2)
+            self.assertEqual(rm.max_slots, 1)
+
+            # F7: Missing game path raises BEFORE entering playing state
+            with self.assertRaises(ValueError):
+                rm.launch_and_start(game_path=str(Path(td) / 'missing_game.exe'), game_name='Missing')
+            self.assertEqual(rm.state, 'lobby')
+
+            # M1: Unrelated Notepad window must never be moved when game is already on target monitor
+            rm.game_name = 'Elden Ring'
+            rm.game_pid = 200
+            rm._tracked_pids = {200}
+            fake_wins = {
+                1001: (200, 'ELDEN RING', (1920, 0, 1920, 1080)),
+                1002: (350, 'Untitled - Notepad', (100, 100, 800, 600)),
+            }
+            with patch.object(gr, '_enum_visible_top_windows', return_value=fake_wins), \
+                    patch.object(gr, '_move_window_to_monitor') as mock_mv:
+                mv_res = rm.move_active_game_to_monitor('monitor:1')
+                self.assertTrue(mv_res['ok'])
+                self.assertFalse(mv_res['moved'])
+                mock_mv.assert_not_called()
+
+            # I1: Out-of-order press (seq=1) after release (seq=2) is dropped
+            rm.route_gamepad('admin1', {'seq': 2, 'buttons': 0})
+            stale_res = rm.route_gamepad('admin1', {'seq': 1, 'buttons': 4096})
+            self.assertTrue(stale_res.get('stale'))
+            self.assertEqual(len(fp.applied), 1)
+            self.assertEqual(fp.applied[0][1]['buttons'], 0)
+
+    def test_hub_fallback_and_seeded_initial_keyframe_burst(self):
+        import stream_runtime as sr
+
+        # F2: 6 seeded packets + 1 live delta before first read must NOT clear the queue
+        hub = Mock()
+        sub = sr._SharedVideoSubscriber('k', hub)
+        kf = b'\x01\x00\x00\x00\x01KEY'
+        deltas = [b'\x00\x00\x00\x00\x02D' + bytes([i]) for i in range(5)]
+        sub.seed_gop(kf, deltas)  # 6 total seeded packets (== _max_live)
+        sub.push_packet(b'\x00\x00\x00\x00\x03LIVE', is_key=False)
+        self.assertEqual(sub.dropped_to_key, 0)
+        first = sub.get_packet(timeout=0.05)
+        self.assertEqual(first, kf)
+
+        # F1: Terminal fallback from run_video must propagate through _SharedVideoChannel without spinning
+        calls = {'n': 0}
+        def _failing_run_video(*args, **kwargs):
+            calls['n'] += 1
+            return False
+        closed = threading.Event()
+        state = {'target': 'monitor:0', 'quality': '1080', 'fps': 60, 'codec': 'h264', 'is_lan': True, 'gaming': False, 'gen': 0}
+        with patch.object(sr, 'run_video', side_effect=_failing_run_video):
+            res = sr.run_shared_video(Mock(), state, closed, lambda *a, **k: None, Mock())
+        self.assertFalse(res)
+        self.assertEqual(calls['n'], 1)
+
+    def test_reports_atomic_commit_full_id_keying_and_presentation_gap(self):
+        import tempfile
+        import session_report as sr
+        import audio_streamer as aud
+
+        # R1 + R7: 60 FPS avg with 180ms render gap must NOT get OK verdict and must surface in Freeze Correlation
+        rec = {
+            'session_id': 'synth-gap',
+            'source': 'android',
+            'device_name': 'Pixel',
+            'duration_sec': 30.0,
+            'intended': {'target': 'monitor:1', 'width': 1920, 'height': 1080, 'fps': 60, 'codec': 'hevc'},
+            'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'fps_last': 60, 'frames': 1800,
+                       'frame_interval_avg_ms': 16.6, 'frame_interval_max_ms': 20.0, 'jitter_avg_ms': 1.0,
+                       'freezes': 0, 'render_interval_avg_ms': 16.7, 'render_interval_max_ms': 180.0},
+            'client_timeline': [{'t': 10.0, 'fps': 60, 'pkt_max_ms': 18.0, 'dec_max_ms': 20.0, 'ren_max_ms': 180.0, 'skip': 0, 'frz': 0}],
+        }
+        verdicts = sr.analyze_verdicts(rec)
+        self.assertTrue(any('PRESENTATION GAP' in v for v in verdicts), verdicts)
+        txt = sr.format_report_text(rec)
+        self.assertIn('ren_max=180.0ms', txt)
+
+        # R4 + R5: Failed client write keeps host report intact; distinct monitors & long IDs don't collide
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.SessionReportStore(td)
+            h_res = store.save({
+                'session_id': 'a' * 36 + '_one',
+                'source': 'pc-host',
+                'device_name': 'host',
+                'duration_sec': 15.0,
+                'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'frames': 900},
+            })
+            self.assertTrue(h_res['ok'])
+            host_txt = Path(h_res['path'])
+            # Simulated disk-full error on client save must NOT delete host_txt or mark client received!
+            with patch('os.replace', side_effect=OSError('No space left')):
+                with self.assertRaises(OSError):
+                    store.save({
+                        'session_id': 'a' * 36 + '_one',
+                        'source': 'android',
+                        'device_name': 'Pixel',
+                        'duration_sec': 15.0,
+                        'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60},
+                        'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'frames': 900},
+                    })
+            self.assertTrue(host_txt.exists())
+            self.assertFalse(store.has_client_report('a' * 36 + '_one', 'monitor:0'))
+
+            # Client report for monitor:1 must NOT delete monitor:0 host report under the same session ID
+            c_m1 = store.save({
+                'session_id': 'a' * 36 + '_one',
+                'source': 'android',
+                'device_name': 'Pixel',
+                'duration_sec': 15.0,
+                'intended': {'target': 'monitor:1', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'frames': 900},
+            })
+            self.assertTrue(c_m1['ok'])
+            self.assertTrue(host_txt.exists())
+
+            # Distinct 40-char session ID sharing first 32 chars must NOT be suppressed
+            h_two = store.save({
+                'session_id': 'a' * 36 + '_two',
+                'source': 'pc-host',
+                'device_name': 'host',
+                'duration_sec': 15.0,
+                'intended': {'target': 'monitor:1', 'width': 1920, 'height': 1080, 'fps': 60},
+                'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'frames': 900},
+            })
+            self.assertTrue(h_two['ok'])
+
+        # A1: Preserves originally muted PC speaker state on restore
+        fake_ep = Mock()
+        fake_ep.GetMasterVolumeLevelScalar.return_value = 0.5
+        fake_ep.GetMute.return_value = 1  # Originally muted!
+        with patch.object(aud, '_get_endpoint_volume', return_value=fake_ep), \
+                patch.object(aud.os, 'name', 'nt'):
+            aud._SAVED_PC_VOL = None
+            aud._SAVED_PC_MUTE = None
+            aud._PC_SILENCED_BY_US = False
+            aud._PC_MUTED_BY_US = False
+            self.assertTrue(aud.set_pc_audio_route('phone'))
+            aud.restore_pc_speaker()
+            # Final SetMute call must restore 1 (originally muted), NOT 0!
+            self.assertEqual(fake_ep.SetMute.call_args_list[-1][0][0], 1)
 
     def test_wgc_fallback_captures_monitor_bgra_and_releases_cleanly(self):
         import os

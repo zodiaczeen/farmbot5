@@ -63,6 +63,11 @@ public class UdpP2pClient {
     private volatile byte[] tokenPrefix;
     private volatile String remoteSessionId = "";
     private volatile long lastRxMs = 0L;
+    private volatile long lastVideoProgressMs = 0L;
+    private volatile boolean handshakeDone = false;
+    private volatile boolean notifiedConnected = false;
+    private volatile String pendingInfoJson = "";
+    private final java.util.ArrayDeque<Long> lossEpisodeTimestamps = new java.util.ArrayDeque<>();
     private int ctrlSeq = 0;
 
     private static final class FecGroup {
@@ -308,7 +313,7 @@ public class UdpP2pClient {
             Thread puncher = new Thread(() -> {
                 long startPunch = System.currentTimeMillis();
                 long endPunch = startPunch + 2600L;
-                while (!closed.get() && !active.get() && System.currentTimeMillis() < endPunch) {
+                while (!closed.get() && !handshakeDone && !active.get() && System.currentTimeMillis() < endPunch) {
                     long elapsed = System.currentTimeMillis() - startPunch;
                     for (Object[] c : lanCandidates) {
                         sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
@@ -329,20 +334,38 @@ public class UdpP2pClient {
             DatagramPacket dp = new DatagramPacket(buf, buf.length);
             long startWaitMs = System.currentTimeMillis();
             long lastKeepaliveMs = startWaitMs;
-            boolean notifiedConnected = false;
+            notifiedConnected = false;
+            handshakeDone = false;
+            pendingInfoJson = "";
+            lastVideoProgressMs = 0L;
+            lossEpisodeTimestamps.clear();
 
             while (!closed.get()) {
                 long now = System.currentTimeMillis();
-                if (!active.get() && (now - startWaitMs) > 2800L) {
-                    // NAT/firewall blocked direct UDP -> stay silently on Phase 1 Dual-Socket WS!
+                // N2: Stay on WebSocket if UDP fails to deliver a verified keyframe within 3.5s of start!
+                if (!active.get() && (now - startWaitMs) > (handshakeDone ? 3500L : 2800L)) {
+                    break;
+                }
+                // N4: Video-progress watchdog runs independently of control/keepalive packets!
+                if (active.get() && awaitingKeyframe && awaitingKeyframeSinceMs > 0L && (now - awaitingKeyframeSinceMs) > 950L) {
+                    if (active.getAndSet(false) && listener != null) {
+                        listener.onFallbackToWs("Keyframe wait timeout");
+                    }
+                    break;
+                }
+                if (active.get() && lastVideoProgressMs > 0L && (now - lastVideoProgressMs) > 1800L) {
+                    if (active.getAndSet(false) && listener != null) {
+                        listener.onFallbackToWs("UDP video stall");
+                    }
                     break;
                 }
                 if (active.get() && lastRxMs > 0L && (now - lastRxMs) > 2600L) {
-                    active.set(false);
-                    if (listener != null) listener.onFallbackToWs("UDP timeout");
+                    if (active.getAndSet(false) && listener != null) {
+                        listener.onFallbackToWs("UDP timeout");
+                    }
                     break;
                 }
-                if (active.get() && (now - lastKeepaliveMs) >= 3000L) {
+                if ((active.get() || handshakeDone) && (now - lastKeepaliveMs) >= 3000L) {
                     lastKeepaliveMs = now;
                     sendRaw(helloPkt, peerAddr, peerPort);
                 }
@@ -366,16 +389,10 @@ public class UdpP2pClient {
                 if (ptype == PKT_HELLO_ACK) {
                     peerAddr = dp.getAddress();
                     peerPort = dp.getPort();
-                    String infoJson = "";
+                    handshakeDone = true;
                     if (len > HEADER_LEN + 16) {
-                        infoJson = new String(buf, HEADER_LEN + 16, len - (HEADER_LEN + 16), StandardCharsets.UTF_8);
-                    }
-                    if (!notifiedConnected) {
-                        notifiedConnected = true;
-                        active.set(true);
-                        if (listener != null) {
-                            listener.onP2pConnected(peerAddr.getHostAddress() + ":" + peerPort, infoJson);
-                        }
+                        String infoJson = new String(buf, HEADER_LEN + 16, len - (HEADER_LEN + 16), StandardCharsets.UTF_8);
+                        if (!infoJson.isEmpty()) pendingInfoJson = infoJson;
                     }
                 } else if (ptype == PKT_VIDEO_CHUNK) {
                     if (len < HEADER_LEN + 11) continue;
@@ -516,36 +533,52 @@ public class UdpP2pClient {
             for (Long k : stale) slots.remove(k);
             boolean frameGap = (lastEmittedFrameId >= 0L && slot.frameId > lastEmittedFrameId + 1L) || skippedIncomplete;
             lastEmittedFrameId = slot.frameId;
+            long now = System.currentTimeMillis();
             if (slot.isKey) {
                 awaitingKeyframe = false;
                 awaitingKeyframeSinceMs = 0L;
-                consecutiveLossEvents = 0;
+                // N2: Only commit UDP active and pause WebSocket AFTER proving UDP delivered a usable IDR keyframe!
+                if (!notifiedConnected && peerAddr != null && peerPort > 0) {
+                    notifiedConnected = true;
+                    active.set(true);
+                    if (listener != null) {
+                        listener.onP2pConnected(peerAddr.getHostAddress() + ":" + peerPort, pendingInfoJson);
+                    }
+                }
             } else if (frameGap) {
-                // Drop dependent HEVC P-frames until next clean IDR keyframe -> ZERO broken/smeared graphics!
-                long now = System.currentTimeMillis();
+                // N4: Sliding 10s loss-episode counter (never cleared by a single keyframe!)
                 if (!awaitingKeyframe) {
                     awaitingKeyframe = true;
                     awaitingKeyframeSinceMs = now;
-                    consecutiveLossEvents++;
+                }
+                lossEpisodeTimestamps.addLast(now);
+                while (!lossEpisodeTimestamps.isEmpty() && (now - lossEpisodeTimestamps.peekFirst()) > 10000L) {
+                    lossEpisodeTimestamps.pollFirst();
                 }
                 if (now - lastNackMs > 500L) {
                     lastNackMs = now;
                     sendRaw(buildPacket(PKT_NACK_KF, null), peerAddr, peerPort);
                 }
-                if (consecutiveLossEvents >= 4 && active.getAndSet(false) && listener != null) {
+                if (lossEpisodeTimestamps.size() >= 4 && active.getAndSet(false) && listener != null) {
                     listener.onFallbackToWs("High UDP packet loss");
+                } else if (awaitingKeyframeSinceMs > 0L && (now - awaitingKeyframeSinceMs) > 950L
+                        && active.getAndSet(false) && listener != null) {
+                    listener.onFallbackToWs("Keyframe wait timeout");
                 }
                 return;
             } else if (awaitingKeyframe) {
-                long now = System.currentTimeMillis();
                 if (awaitingKeyframeSinceMs > 0L && (now - awaitingKeyframeSinceMs) > 950L) {
-                    // Never hang >950ms waiting for a lost keyframe on weak 4G -> fall back cleanly to TCP WS!
                     if (active.getAndSet(false) && listener != null) {
                         listener.onFallbackToWs("Keyframe wait timeout");
                     }
                 }
                 return;
             }
+            if (!notifiedConnected) {
+                // Wait for the first UDP keyframe before forwarding packets to decoder
+                return;
+            }
+            lastVideoProgressMs = now;
             if (listener != null) listener.onVideoPacket(framed);
         }
     }

@@ -334,6 +334,7 @@ class UdpP2pSession:
             elif ptype == PKT_CONTROL and len(body) >= 5:
                 with self._lock:
                     self.peer_addr = addr
+                ctrl_seq = struct.unpack_from('>I', body, 0)[0]
                 try:
                     msg = json.loads(body[4:].decode('utf-8', errors='replace'))
                 except ValueError:
@@ -342,6 +343,9 @@ class UdpP2pSession:
                 if mtype == 'gamepad':
                     if self.perms.get('gaming_buddy') or self.perms.get('pc_control') or self.perms.get('admin'):
                         self._used_gamepad = True
+                        # I1: Pass UDP control sequence into GamingRoomManager so stale out-of-order presses never override releases!
+                        if 'seq' not in msg:
+                            msg['seq'] = ctrl_seq
                         try:
                             rm.route_gamepad(self.dev_key, msg)
                         except Exception:
@@ -384,6 +388,7 @@ class UdpP2pSession:
         self._sub = sub
         self._ch = ch
         sent_info = ''
+        drop_until_key = False
         try:
             while not self.closed.is_set() and not ch.stop.is_set():
                 if sub.info_payload and sub.info_payload != sent_info:
@@ -395,10 +400,22 @@ class UdpP2pSession:
                 if pkt is None or len(pkt) < 6:
                     continue
                 is_key = (pkt[0] == 1)
+                if drop_until_key and not is_key:
+                    continue
                 ts_ms = struct.unpack_from('>I', pkt, 1)[0]
                 au = pkt[5:]
                 self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
                 dgrams = encode_video_frame_packets(self.token_prefix, self._frame_id, is_key, ts_ms, au)
+                if not dgrams and au:
+                    # N1: Oversize frame (>250 chunks): notify client, skip dependent P-frames, request fresh IDR!
+                    drop_until_key = True
+                    self._send_control_reply({'type': 'udp_oversize', 'frame_id': self._frame_id, 'bytes': len(au)})
+                    try:
+                        ch.request_keyframe()
+                    except Exception:
+                        pass
+                    continue
+                drop_until_key = False
                 pace = len(dgrams) > 4
                 for idx_d, dg in enumerate(dgrams):
                     self._send_raw(dg)

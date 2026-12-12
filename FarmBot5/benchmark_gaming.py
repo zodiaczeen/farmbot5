@@ -8,6 +8,7 @@ import argparse
 import json
 import statistics
 import subprocess
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -44,19 +45,36 @@ def _sample_nvidia_smi():
 def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir='', record_timeline=False):
     fc.ensure_1ms_timer()
     interval = 1.0 / max(10, int(target_fps))
-    cap_ms_list = []
-    conv_ms_list = []
-    fresh_frames = 0
-    repeat_frames = 0
-    dxgi_frames = 0
-    gdi_frames = 0
-    gpu_samples = []
-    enc_samples = []
-    timeline = []
-
     t_start = time.perf_counter()
     deadline = t_start + max(3.0, float(seconds))
     next_tick = t_start
+    dxgi_frames = 0
+    wgc_frames = 0
+    gdi_frames = 0
+    fresh_frames = 0
+    repeat_frames = 0
+    cap_ms_list = []
+    conv_ms_list = []
+    gpu_samples = []
+    enc_samples = []
+    timeline = []
+    yuv_buf = None
+    run_wall_start = time.time()
+
+    # B2: Sample nvidia-smi on a background thread so synchronous subprocess latency never stalls capture!
+    smi_stop = threading.Event()
+    smi_latest = {'val': None}
+
+    def _smi_worker():
+        while not smi_stop.is_set():
+            val = _sample_nvidia_smi()
+            if val is not None:
+                smi_latest['val'] = val
+            smi_stop.wait(1.0)
+
+    smi_thread = threading.Thread(target=_smi_worker, daemon=True)
+    smi_thread.start()
+
     last_smi = t_start
     sec_fresh = 0
     sec_rep = 0
@@ -64,74 +82,96 @@ def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir='', re
     sec_yuv_max = 0.0
     sec_mode = 'dxgi'
 
-    while time.perf_counter() < deadline:
-        t0 = time.perf_counter()
-        frame, is_fresh, _ = fc.capture_monitor_dxgi_meta(monitor_idx)
-        rel_fn = None
-        if frame is not None:
-            dxgi_frames += 1
-            sec_mode = 'dxgi'
-            if is_fresh:
-                fresh_frames += 1
-                sec_fresh += 1
+    try:
+        while time.perf_counter() < deadline:
+            t0 = time.perf_counter()
+            frame, is_fresh, _ = fc.capture_monitor_dxgi_meta(monitor_idx)
+            rel_fn = None
+            if frame is not None:
+                dxgi_frames += 1
+                sec_mode = 'dxgi'
+                if is_fresh:
+                    fresh_frames += 1
+                    sec_fresh += 1
+                else:
+                    repeat_frames += 1
+                    sec_rep += 1
             else:
-                repeat_frames += 1
-                sec_rep += 1
-        else:
-            frame, _, rel_fn = fc.capture_monitor_gdi_owned(monitor_idx)
-            gdi_frames += 1
-            fresh_frames += 1
-            sec_fresh += 1
-            sec_mode = 'gdi'
-        t1 = time.perf_counter()
-        cap_ms = (t1 - t0) * 1000.0
-        cap_ms_list.append(cap_ms)
-        if cap_ms > sec_cap_max:
-            sec_cap_max = cap_ms
+                # B1: Try production WGC fallback before GDI!
+                wgc_frame, wgc_fresh, _ = fc.capture_monitor_wgc_meta(monitor_idx) if hasattr(fc, 'capture_monitor_wgc_meta') else (None, False, 0.0)
+                if wgc_frame is not None:
+                    frame = wgc_frame
+                    wgc_frames += 1
+                    sec_mode = 'wgc'
+                    if wgc_fresh:
+                        fresh_frames += 1
+                        sec_fresh += 1
+                    else:
+                        repeat_frames += 1
+                        sec_rep += 1
+                else:
+                    frame, _, rel_fn = fc.capture_monitor_gdi_owned(monitor_idx)
+                    gdi_frames += 1
+                    fresh_frames += 1
+                    sec_fresh += 1
+                    sec_mode = 'gdi'
+            t1 = time.perf_counter()
+            cap_ms = (t1 - t0) * 1000.0
+            cap_ms_list.append(cap_ms)
+            if cap_ms > sec_cap_max:
+                sec_cap_max = cap_ms
 
-        try:
-            tc0 = time.perf_counter()
-            _ = cv2.cvtColor(frame, cv2.COLOR_BGRA2YUV_I420)
-            tc1 = time.perf_counter()
-            yuv_ms = (tc1 - tc0) * 1000.0
-            conv_ms_list.append(yuv_ms)
-            if yuv_ms > sec_yuv_max:
-                sec_yuv_max = yuv_ms
-        finally:
-            if rel_fn is not None:
-                rel_fn()
+            try:
+                tc0 = time.perf_counter()
+                h_f, w_f = frame.shape[:2]
+                exp_shape = (h_f * 3 // 2, w_f)
+                if yuv_buf is None or yuv_buf.shape != exp_shape:
+                    yuv_buf = np.empty(exp_shape, dtype=np.uint8)
+                cv2.cvtColor(frame, cv2.COLOR_BGRA2YUV_I420, dst=yuv_buf)
+                tc1 = time.perf_counter()
+                yuv_ms = (tc1 - tc0) * 1000.0
+                conv_ms_list.append(yuv_ms)
+                if yuv_ms > sec_yuv_max:
+                    sec_yuv_max = yuv_ms
+            finally:
+                if rel_fn is not None:
+                    rel_fn()
 
-        now = time.perf_counter()
-        if now - last_smi >= 1.0:
-            last_smi = now
-            smi = _sample_nvidia_smi()
-            gpu_p = None
-            if smi:
-                gpu_p = smi[0]
-                gpu_samples.append(smi[0])
-                enc_samples.append(smi[1])
-            if record_timeline and len(timeline) < 600:
-                timeline.append({
-                    't': round(now - t_start, 1),
-                    'cap': sec_mode,
-                    'fresh': sec_fresh,
-                    'rep': sec_rep,
-                    'cap_ms_max': round(sec_cap_max, 2),
-                    'yuv_ms_max': round(sec_yuv_max, 2),
-                    'gpu_pct': gpu_p,
-                })
-            sec_fresh = 0
-            sec_rep = 0
-            sec_cap_max = 0.0
-            sec_yuv_max = 0.0
+            now = time.perf_counter()
+            if now - last_smi >= 1.0:
+                last_smi = now
+                smi = smi_latest['val']
+                gpu_p = None
+                if smi:
+                    gpu_p = smi[0]
+                    gpu_samples.append(smi[0])
+                    enc_samples.append(smi[1])
+                if record_timeline and len(timeline) < 600:
+                    timeline.append({
+                        't': round(now - t_start, 1),
+                        'cap': sec_mode,
+                        'fresh': sec_fresh,
+                        'rep': sec_rep,
+                        'cap_ms_max': round(sec_cap_max, 2),
+                        'yuv_ms_max': round(sec_yuv_max, 2),
+                        'gpu_pct': gpu_p,
+                    })
+                sec_fresh = 0
+                sec_rep = 0
+                sec_cap_max = 0.0
+                sec_yuv_max = 0.0
 
-        next_tick += interval
-        rem = next_tick - time.perf_counter()
-        if rem < -interval * 2.0:
-            next_tick = time.perf_counter()
-        elif rem > 0.002:
-            time.sleep(rem - 0.0015)
+            next_tick += interval
+            rem = next_tick - time.perf_counter()
+            if rem < -interval * 2.0:
+                next_tick = time.perf_counter()
+            elif rem > 0.002:
+                time.sleep(rem - 0.0015)
+    finally:
+        smi_stop.set()
+        smi_thread.join(timeout=1.5)
 
+    run_wall_end = time.time()
     dur = max(0.1, time.perf_counter() - t_start)
     tot = fresh_frames + repeat_frames
     summary = {
@@ -143,6 +183,7 @@ def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir='', re
         'fresh_fps': round(fresh_frames / dur, 1),
         'repeat_fps': round(repeat_frames / dur, 1),
         'dxgi_frames': dxgi_frames,
+        'wgc_frames': wgc_frames,
         'gdi_frames': gdi_frames,
         'gdi_pct': round(100.0 * gdi_frames / max(1, tot), 1),
         'dxgi_last_error': fc.get_last_dxgi_error(monitor_idx),
@@ -160,9 +201,24 @@ def run_benchmark(monitor_idx=1, seconds=30.0, target_fps=60, reports_dir='', re
     if reports_dir:
         rdir = Path(reports_dir)
         rdir.mkdir(parents=True, exist_ok=True)
-        latest_phone = sorted(rdir.glob('session_*Pixel*.json'), key=lambda p: p.stat().st_mtime, reverse=True)
-        if latest_phone:
-            summary['latest_phone_report'] = latest_phone[0].name
+        # B3: Only pair a phone report matching this monitor AND overlapping this benchmark run window!
+        want_tgt = f'monitor:{int(monitor_idx)}'
+        matched_phone = None
+        for cand in sorted(rdir.glob('session_*.json'), key=lambda p: p.stat().st_mtime, reverse=True):
+            try:
+                j = json.loads(cand.read_text(encoding='utf-8'))
+                if str(j.get('source') or '').lower() == 'pc-host':
+                    continue
+                if str((j.get('intended') or {}).get('target') or '') != want_tgt:
+                    continue
+                saved_at = float(j.get('saved_at') or cand.stat().st_mtime)
+                rep_dur = float(j.get('duration_sec') or 0.0)
+                if saved_at >= run_wall_start - 5.0 and (saved_at - rep_dur) <= run_wall_end + 5.0:
+                    matched_phone = cand.name
+                    break
+            except Exception:
+                continue
+        summary['latest_phone_report'] = matched_phone
         out_path = rdir / f"benchmark_m{monitor_idx}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
         out_path.write_text(json.dumps(summary, indent=2), encoding='utf-8')
         summary['saved_to'] = str(out_path)

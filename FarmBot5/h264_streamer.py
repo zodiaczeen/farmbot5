@@ -253,6 +253,8 @@ class H264Encoder:
         self._pts_queue = collections.deque(maxlen=128)
         self._yuv_buf = None
         self._bgra_buf = None
+        self._last_gc_at = 0.0
+        self.mem_skips = 0
 
         # Tiny dashboard preview thumbnails (<=640x360 @ <=20 FPS) use lightweight ultrafast CPU x264 (~1% CPU,
         # ~25 MB RAM, ZERO NVIDIA NVENC slots / ZERO VRAM) so 3 open dashboard cards never starve Gaming Mode!
@@ -444,9 +446,14 @@ class H264Encoder:
                     self._yuv_buf = yuv_buf
                 payload = cv2.cvtColor(frame, code, dst=yuv_buf)
         except (MemoryError, SystemError):
-            import gc
-            gc.collect()
-            return True
+            # S4: Return distinct 'skipped' status (0 pipe writes, caller must NOT increment enc_in_count!)
+            self.mem_skips = getattr(self, 'mem_skips', 0) + 1
+            now_gc = time.monotonic()
+            if now_gc - getattr(self, '_last_gc_at', 0.0) >= 5.0:
+                self._last_gc_at = now_gc
+                import gc
+                gc.collect()
+            return 'skipped'
         mv = memoryview(payload).cast('B')
         total = len(mv)
         sent = 0

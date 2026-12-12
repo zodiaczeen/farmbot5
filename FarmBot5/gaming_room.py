@@ -390,6 +390,50 @@ def _enum_visible_top_windows():
     return out
 
 
+def _get_process_identity(pid):
+    """Return (exe_basename_lower, create_time_u64) for ownership verification (M1), or ('', 0) if unavailable."""
+    if os.name != 'nt' or not pid:
+        return ('', 0)
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return ('', 0)
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            sz = wt.DWORD(1024)
+            exe_name = ''
+            try:
+                k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+                k32.QueryFullProcessImageNameW.restype = wt.BOOL
+                if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                    exe_name = Path(buf.value).name.lower()
+            except Exception:
+                pass
+            ct = wt.FILETIME()
+            et = wt.FILETIME()
+            kt = wt.FILETIME()
+            ut = wt.FILETIME()
+            ctime = 0
+            try:
+                k32.GetProcessTimes.argtypes = [wt.HANDLE, ctypes.POINTER(wt.FILETIME), ctypes.POINTER(wt.FILETIME),
+                                                ctypes.POINTER(wt.FILETIME), ctypes.POINTER(wt.FILETIME)]
+                k32.GetProcessTimes.restype = wt.BOOL
+                if k32.GetProcessTimes(h, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                    ctime = (int(ct.dwHighDateTime) << 32) | int(ct.dwLowDateTime)
+            except Exception:
+                pass
+            return (exe_name, ctime)
+        finally:
+            k32.CloseHandle(h)
+    except Exception:
+        return ('', 0)
+
+
 def _is_candidate_game_window(title, rect, game_name=''):
     low = (title or '').strip().lower()
     if not low or any(tok in low for tok in _SKIP_WINDOW_TITLES):
@@ -428,10 +472,16 @@ class GamingRoomManager:
         self.controllers_ready = False
         self.remote_gpu_boost = True
         self.swap_primary_display = False  # Keep M1 (RTX) Primary so Optimus DX12 games (Elden Ring) never crash with 0xc0000005; move borderless window to M2!
+        self.allow_kbd_fallback = False    # Disabled by default in Gaming Rooms (C3); opt-in P1 only
         self._gpu_prof = None
         self._watch_gen = 0
         self._tracked_pids = set()
+        self._tracked_procs = {}    # pid -> (exe_name_lower, create_time) for M1 PID-reuse protection
+        self._tracked_hwnds = set()
         self._tracked_exe = ''
+        self._seat_gen = {1: 0, 2: 0, 3: 0, 4: 0}
+        self._dispatch_locks = {1: threading.Lock(), 2: threading.Lock(), 3: threading.Lock(), 4: threading.Lock()}
+        self._last_gp_seq = {}      # (device_id, seat, seat_gen) -> last accepted 32-bit sequence (I1)
 
         # Players: device_id -> dict
         self.players = {}
@@ -642,6 +692,14 @@ class GamingRoomManager:
             self.game_path = str(game_path or '').strip()
             self.game_name = str(game_name or (Path(self.game_path).stem if self.game_path else '')).strip()
             self.game_pid = 0
+            self._watch_gen += 1
+            self._tracked_pids.clear()
+            self._tracked_procs.clear()
+            self._tracked_hwnds.clear()
+            self._tracked_exe = ''
+            self._last_gp_seq.clear()
+            for s_k in self._seat_gen:
+                self._seat_gen[s_k] += 1
             self.created_at = time.time()
             self.controllers_ready = False
             self.players = {}
@@ -656,6 +714,7 @@ class GamingRoomManager:
                 'ready': False,
                 'ping_ms': 0,
                 'last_seen': time.time(),
+                'last_seen_mono': time.monotonic(),
             }
         # Pre-plug requested Xbox 360 controllers right away so Windows sees them before game starts!
         prep = self.prepare_controllers()
@@ -679,6 +738,7 @@ class GamingRoomManager:
                 if controller_name:
                     existing['controller_name'] = str(controller_name)[:60]
                 existing['last_seen'] = now
+                existing['last_seen_mono'] = time.monotonic()
                 snap = self.snapshot(for_device_id=did)
             else:
                 # Assign next free active Xbox slot (1..max_slots), else Spectator (0)
@@ -698,6 +758,7 @@ class GamingRoomManager:
                     'ready': False,
                     'ping_ms': 0,
                     'last_seen': now,
+                    'last_seen_mono': time.monotonic(),
                 }
                 snap = self.snapshot(for_device_id=did)
         self._broadcast_event({'type': 'gaming_room_update', 'room': self.snapshot()})
@@ -719,12 +780,13 @@ class GamingRoomManager:
             if ping_ms is not None:
                 p['ping_ms'] = max(0, int(ping_ms))
             p['last_seen'] = time.time()
+            p['last_seen_mono'] = time.monotonic()
             snap = self.snapshot()
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return snap
 
     def assign_seat(self, device_id, new_seat):
-        """Instant 0.1ms Virtual Seat Hot-Swap (King of the Hill: swap Spectator Z into P2 with zero game restart!)."""
+        """Instant 0.1ms Virtual Seat Hot-Swap with single-player guard (F6) and atomic generation bump (C4)."""
         did = str(device_id or '').strip()
         seat = int(new_seat)
         if seat < 0 or seat > 4:
@@ -732,6 +794,8 @@ class GamingRoomManager:
         with self.lock:
             if not self.active:
                 raise ValueError('No active Gaming Room')
+            if self.mode == 'single' and seat > 1:
+                raise ValueError('Single-player mode allows only Seat 1 (P1); switch to Multiplayer first')
             player = self.players.get(did)
             if not player:
                 raise ValueError('Player not found in Gaming Room')
@@ -740,33 +804,46 @@ class GamingRoomManager:
             old_seat = int(player.get('seat', 0))
             if old_seat == seat:
                 return {'ok': True, 'room': self.snapshot()}
-            # If someone else holds `seat`, swap them into `old_seat` cleanly!
             occupant = None
             if seat > 0:
                 for oid, op in self.players.items():
                     if oid != did and op.get('seat') == seat:
                         occupant = op
                         break
-            if old_seat > 0:
-                self.pool.reset_slot(old_seat)
-            if seat > 0:
-                self.pool.ensure_slot(seat)
-                self.pool.reset_slot(seat)
+            affected = sorted({s for s in (old_seat, seat) if s > 0})
+            for s_k in affected:
+                self._seat_gen[s_k] = self._seat_gen.get(s_k, 0) + 1
             player['seat'] = seat
             if occupant is not None:
                 occupant['seat'] = old_seat
+            # Clear stale sequence entries for affected slots
+            for k in [k for k in self._last_gp_seq if k[1] in affected]:
+                self._last_gp_seq.pop(k, None)
             snap = self.snapshot()
+        # Reset affected slots under their dispatch locks so no in-flight route_gamepad lands post-swap (C4)
+        for s_k in affected:
+            with self._dispatch_locks[s_k]:
+                if s_k == seat:
+                    self.pool.ensure_slot(s_k)
+                self.pool.reset_slot(s_k)
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return {'ok': True, 'room': snap}
 
     def kick_player(self, device_id):
         did = str(device_id or '').strip()
+        old_seat = 0
         with self.lock:
             p = self.players.pop(did, None)
             if p and p.get('seat', 0) > 0:
-                self.pool.reset_slot(p['seat'])
+                old_seat = int(p['seat'])
+                self._seat_gen[old_seat] = self._seat_gen.get(old_seat, 0) + 1
+            for k in [k for k in self._last_gp_seq if k[0] == did]:
+                self._last_gp_seq.pop(k, None)
             self._rumble_sinks.pop(did, None)
             snap = self.snapshot()
+        if old_seat > 0:
+            with self._dispatch_locks[old_seat]:
+                self.pool.reset_slot(old_seat)
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return {'ok': True, 'room': snap}
 
@@ -778,6 +855,7 @@ class GamingRoomManager:
             if s > self.max_slots:
                 evicted_slots.append(s)
                 p['seat'] = 0
+                self._seat_gen[s] = self._seat_gen.get(s, 0) + 1
         return evicted_slots
 
     def set_room_config(self, monitor=None, max_slots=None, mode=None, locked_no_touch=None,
@@ -830,238 +908,314 @@ class GamingRoomManager:
         return res
 
     def launch_and_start(self, game_path='', game_name=''):
-        """Ensure controllers are plugged, launch game onto Monitor 2 fullscreen, and lock session."""
+        """Validate game path first (F7), prepare controllers, launch onto target monitor with strict ownership (M1)."""
         with self.lock:
             if not self.active:
                 raise ValueError('Open a Gaming Room first')
+            prev_state = self.state
             gp = str(game_path or self.game_path or '').strip()
             gn = str(game_name or self.game_name or (Path(gp).stem if gp else '')).strip()
-            if gp:
-                self.game_path = gp
-                self.game_name = gn
             target_mon_idx = int(self.monitor.split(':', 1)[1]) if ':' in self.monitor else 0
             slots_needed = self.max_slots
 
-        # 1. Guarantee all virtual Xbox 360 controllers are plugged BEFORE starting the game!
-        prep = self.pool.prepare_slots(slots_needed)
-        with self.lock:
-            self.controllers_ready = bool(prep.get('xinput_ready'))
-            self.state = 'playing'
-
-        # 2. Apply Remote-Only NVIDIA RTX & Windows High-Performance Profile (auto-restores on game exit/end!)
-        if os.name == 'nt' and gp and self.remote_gpu_boost:
-            try:
-                self._gpu_profile().apply(fps_cap=60)
-            except Exception:
-                pass
-
-        # 3. Only swap Windows Primary to Monitor 2 when explicitly opted in (`swap_primary_display=True`).
-        #    Keeping Monitor 1 Primary on Optimus laptops keeps Monitor 2 on Intel UHD DXGI (~2ms = 60 FPS)
-        #    while `_relocate()` moves Borderless Windowed games onto Monitor 2 cleanly without 0x887A0004!
-        if os.name == 'nt' and target_mon_idx > 0 and self.swap_primary_display:
-            try:
-                import fast_capture as _fc
-                mons_pre = self._list_monitors() or []
-                if 0 <= target_mon_idx < len(mons_pre) and not mons_pre[target_mon_idx].get('primary'):
-                    sw = _fc.set_primary_monitor(target_mon_idx)
-                    if sw.get('changed'):
-                        if hasattr(_fc, 'wait_for_dxgi_ready'):
-                            _fc.wait_for_dxgi_ready(target_mon_idx, timeout=2.0)
-                        else:
-                            time.sleep(0.45)
-            except Exception:
-                pass
-
-        # 4. Launch the game executable/shortcut (resolving .lnk/.url cleanly!) and watch for exit!
-        launched = False
+        # F7: Validate game path & resolved shortcut BEFORE mutating state, display, or GPU profile!
+        p = None
+        meta = {}
         if gp:
             p = Path(gp)
             if not p.is_file():
                 raise ValueError(f'Game file not found: {gp}')
             meta = self._catalog().resolve_shortcut(str(p))
-            before_hwnds = set(_enum_visible_top_windows().keys())
-            if os.name == 'nt':
-                ext = p.suffix.lower()
-                resolved_target = meta.get('target') or ''
-                resolved_cwd = meta.get('working_dir') or str(p.parent)
-                resolved_args = meta.get('arguments') or ''
-                proc = None
-                if ext == '.lnk' and resolved_target and Path(resolved_target).is_file() and Path(resolved_target).suffix.lower() == '.exe':
-                    import shlex as _shlex
-                    argv = [resolved_target] + (_shlex.split(resolved_args, posix=False) if resolved_args else [])
-                    cwd = resolved_cwd if Path(resolved_cwd).is_dir() else str(Path(resolved_target).parent)
-                    proc = _spawn_external_game_isolated(argv, cwd=cwd)
-                    proc_pid = proc.pid
-                elif ext in ('.lnk', '.url'):
-                    os.startfile(str(p))
-                    proc_pid = 0
-                else:
-                    proc = _spawn_external_game_isolated([str(p)], cwd=str(p.parent))
-                    proc_pid = proc.pid
-                if proc_pid:
-                    def _audit_child_dlls(pid_chk=proc_pid):
-                        time.sleep(2.5)
-                        verify_child_dlls(pid_chk)
-                    threading.Thread(target=_audit_child_dlls, daemon=True).start()
-                launched = True
-                with self.lock:
-                    self.game_pid = proc_pid
-                    self._watch_gen += 1
-                    my_watch_gen = self._watch_gen
-                    self._tracked_pids = {proc_pid} if proc_pid else set()
-                    exe_cand = Path(resolved_target).name if resolved_target else p.name
-                    self._tracked_exe = exe_cand if exe_cand.lower().endswith('.exe') else ''
-                tracked = {'pids': set(self._tracked_pids), 'hwnds': set(), 'seen_game': False}
-                game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
+            if p.suffix.lower() == '.lnk':
+                rt = meta.get('target') or ''
+                if rt and rt.lower().endswith('.exe') and not Path(rt).is_file():
+                    raise ValueError(f'Shortcut target executable not found: {rt}')
 
-                def _relocate():
-                    deadline = time.monotonic() + 45.0
-                    moved_hwnds = {}
-                    last_move_at = 0.0
-                    while time.monotonic() < deadline and self._watch_gen == my_watch_gen:
-                        time.sleep(0.45)
-                        mons_now = self._list_monitors() or []
-                        target_mon = mons_now[target_mon_idx] if 0 <= target_mon_idx < len(mons_now) else (mons_now[0] if mons_now else None)
-                        if target_mon is None:
-                            continue
-                        cur = _enum_visible_top_windows()
-                        candidates = []
-                        for hwnd, (wpid, wtitle, wrect) in cur.items():
-                            if not _is_candidate_game_window(wtitle, wrect, gn):
-                                continue
-                            is_new = hwnd not in before_hwnds
-                            title_low = wtitle.lower()
-                            title_hit = bool(game_tokens and any(tok in title_low for tok in game_tokens))
-                            pid_hit = bool(proc_pid and wpid == proc_pid)
-                            if not (is_new or pid_hit or title_hit):
-                                continue
-                            tracked['hwnds'].add(hwnd)
-                            if wpid:
-                                tracked['pids'].add(wpid)
-                                with self.lock:
-                                    self._tracked_pids.add(wpid)
-                            tracked['seen_game'] = True
-                            if _is_on_monitor(wrect, target_mon):
-                                moved_hwnds[hwnd] = time.monotonic()
-                                continue
-                            priority = (3 if pid_hit else 0) + (2 if title_hit else 0) + (1 if is_new else 0)
-                            area = wrect[2] * wrect[3]
-                            candidates.append((priority, area, hwnd, wtitle))
-                        if candidates:
-                            candidates.sort(reverse=True)
-                            _, _, best_hwnd, best_title = candidates[0]
-                            ok_mv = _move_window_to_monitor(best_hwnd, target_mon)
-                            ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
-                            sys.stderr.write(f'[{ts}] [gaming_room] relocate "{best_title}" -> {target_mon.get("name")} ok={ok_mv} rect={_window_rect(best_hwnd)}\n')
-                            if ok_mv:
-                                moved_hwnds[best_hwnd] = time.monotonic()
-                                last_move_at = time.monotonic()
+        with self.lock:
+            if gp:
+                self.game_path = gp
+                self.game_name = gn
+            self.state = 'launching'
+
+        gpu_applied = False
+        primary_swapped_here = False
+        try:
+            # 1. Guarantee all virtual Xbox 360 controllers are plugged BEFORE starting the game!
+            prep = self.pool.prepare_slots(slots_needed)
+            with self.lock:
+                self.controllers_ready = bool(prep.get('xinput_ready'))
+
+            # 2. Apply Remote-Only NVIDIA RTX & Windows High-Performance Profile (auto-restores on game exit/end!)
+            if os.name == 'nt' and gp and self.remote_gpu_boost:
+                try:
+                    self._gpu_profile().apply(fps_cap=60)
+                    gpu_applied = True
+                except Exception:
+                    pass
+
+            # 3. Only swap Windows Primary to Monitor 2 when explicitly opted in (`swap_primary_display=True`).
+            if os.name == 'nt' and target_mon_idx > 0 and self.swap_primary_display:
+                try:
+                    import fast_capture as _fc
+                    mons_pre = self._list_monitors() or []
+                    if 0 <= target_mon_idx < len(mons_pre) and not mons_pre[target_mon_idx].get('primary'):
+                        sw = _fc.set_primary_monitor(target_mon_idx)
+                        if sw.get('changed'):
+                            primary_swapped_here = True
+                            if hasattr(_fc, 'wait_for_dxgi_ready'):
+                                _fc.wait_for_dxgi_ready(target_mon_idx, timeout=2.0)
                             else:
-                                last_move_at = 0.0
-                        elif last_move_at and (time.monotonic() - last_move_at) >= 12.0:
-                            # Only exit early if no candidate snapped back for 12 continuous seconds!
-                            return
+                                time.sleep(0.45)
+                except Exception:
+                    pass
 
-                def _pid_alive(pid):
-                    if not pid:
-                        return False
-                    try:
-                        k32 = ctypes.windll.kernel32
-                        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
-                        k32.OpenProcess.restype = wt.HANDLE
-                        k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
-                        k32.GetExitCodeProcess.restype = wt.BOOL
-                        k32.CloseHandle.argtypes = [wt.HANDLE]
-                        k32.CloseHandle.restype = wt.BOOL
-                        h = k32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
-                        if not h:
+            # 4. Launch the game executable/shortcut (resolving .lnk/.url cleanly!) and watch for exit!
+            launched = False
+            if gp:
+                before_hwnds = set(_enum_visible_top_windows().keys())
+                if os.name == 'nt':
+                    ext = p.suffix.lower()
+                    resolved_target = meta.get('target') or ''
+                    resolved_cwd = meta.get('working_dir') or str(p.parent)
+                    resolved_args = meta.get('arguments') or ''
+                    proc = None
+                    if ext == '.lnk' and resolved_target and Path(resolved_target).is_file() and Path(resolved_target).suffix.lower() == '.exe':
+                        import shlex as _shlex
+                        argv = [resolved_target] + (_shlex.split(resolved_args, posix=False) if resolved_args else [])
+                        cwd = resolved_cwd if Path(resolved_cwd).is_dir() else str(Path(resolved_target).parent)
+                        proc = _spawn_external_game_isolated(argv, cwd=cwd)
+                        proc_pid = proc.pid
+                    elif ext in ('.lnk', '.url'):
+                        os.startfile(str(p))
+                        proc_pid = 0
+                    else:
+                        proc = _spawn_external_game_isolated([str(p)], cwd=str(p.parent))
+                        proc_pid = proc.pid
+                    if proc_pid:
+                        def _audit_child_dlls(pid_chk=proc_pid):
+                            time.sleep(2.5)
+                            verify_child_dlls(pid_chk)
+                        threading.Thread(target=_audit_child_dlls, daemon=True).start()
+                    launched = True
+                    exe_cand = Path(resolved_target).name if resolved_target else p.name
+                    tracked_exe_low = exe_cand.lower() if exe_cand.lower().endswith('.exe') else ''
+                    with self.lock:
+                        self.game_pid = proc_pid
+                        self._watch_gen += 1
+                        my_watch_gen = self._watch_gen
+                        self._tracked_pids = {proc_pid} if proc_pid else set()
+                        self._tracked_procs = ({proc_pid: _get_process_identity(proc_pid)} if proc_pid else {})
+                        self._tracked_hwnds = set()
+                        self._tracked_exe = exe_cand if exe_cand.lower().endswith('.exe') else ''
+                    tracked = {'pids': set(self._tracked_pids), 'hwnds': set(), 'seen_game': False}
+                    game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
+
+                    def _matches_launched_game(hwnd, wpid, wtitle):
+                        """Strict M1 ownership check: never adopt unrelated newly opened windows like Notepad!"""
+                        if proc_pid and wpid == proc_pid:
+                            return True, 3
+                        if wpid and wpid in tracked['pids']:
+                            return True, 3
+                        if tracked_exe_low and wpid:
+                            p_exe, _ = _get_process_identity(wpid)
+                            if p_exe and p_exe == tracked_exe_low:
+                                return True, 3
+                        title_low = (wtitle or '').lower()
+                        is_new = hwnd not in before_hwnds
+                        # Title match requires ALL meaningful tokens (or exact game name) AND a newly created window
+                        # when proc_pid was unknown (e.g. .url launcher), never an unrelated editor sharing 1 word!
+                        if game_tokens and is_new:
+                            gn_low = gn.lower().strip()
+                            if (gn_low and gn_low in title_low) or (len(game_tokens) >= 2 and all(t in title_low for t in game_tokens)):
+                                return True, 2
+                        return False, 0
+
+                    def _relocate():
+                        deadline = time.monotonic() + 45.0
+                        moved_hwnds = {}
+                        last_move_at = 0.0
+                        while time.monotonic() < deadline and self._watch_gen == my_watch_gen:
+                            time.sleep(0.45)
+                            if self._watch_gen != my_watch_gen:
+                                return
+                            mons_now = self._list_monitors() or []
+                            with self.lock:
+                                cur_mon_idx = int(self.monitor.split(':', 1)[1]) if ':' in self.monitor else target_mon_idx
+                            target_mon = mons_now[cur_mon_idx] if 0 <= cur_mon_idx < len(mons_now) else (mons_now[0] if mons_now else None)
+                            if target_mon is None:
+                                continue
+                            cur = _enum_visible_top_windows()
+                            candidates = []
+                            for hwnd, (wpid, wtitle, wrect) in cur.items():
+                                if not _is_candidate_game_window(wtitle, wrect, gn):
+                                    continue
+                                owned, priority = _matches_launched_game(hwnd, wpid, wtitle)
+                                if not owned:
+                                    continue
+                                tracked['hwnds'].add(hwnd)
+                                if wpid:
+                                    tracked['pids'].add(wpid)
+                                    with self.lock:
+                                        self._tracked_pids.add(wpid)
+                                        if wpid not in self._tracked_procs:
+                                            self._tracked_procs[wpid] = _get_process_identity(wpid)
+                                        self._tracked_hwnds.add(hwnd)
+                                tracked['seen_game'] = True
+                                if _is_on_monitor(wrect, target_mon):
+                                    moved_hwnds[hwnd] = time.monotonic()
+                                    continue
+                                area = wrect[2] * wrect[3]
+                                candidates.append((priority, area, hwnd, wtitle))
+                            if candidates:
+                                candidates.sort(reverse=True)
+                                _, _, best_hwnd, best_title = candidates[0]
+                                ok_mv = _move_window_to_monitor(best_hwnd, target_mon)
+                                ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
+                                sys.stderr.write(f'[{ts}] [gaming_room] relocate "{best_title}" -> {target_mon.get("name")} ok={ok_mv} rect={_window_rect(best_hwnd)}\n')
+                                if ok_mv:
+                                    moved_hwnds[best_hwnd] = time.monotonic()
+                                    last_move_at = time.monotonic()
+                                else:
+                                    last_move_at = 0.0
+                            elif last_move_at and (time.monotonic() - last_move_at) >= 12.0:
+                                return
+
+                    def _pid_alive(pid):
+                        if not pid:
                             return False
                         try:
-                            code = wt.DWORD(0)
-                            return bool(k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259)
-                        finally:
-                            k32.CloseHandle(h)
-                    except Exception:
-                        return False
-
-                def _watch_game_exit():
-                    """Auto-restore Monitor 1 as Main Screen + Native RTX Profile as soon as the game closes!"""
-                    u32 = ctypes.windll.user32
-                    u32.IsWindow.argtypes = [wt.HWND]
-                    u32.IsWindow.restype = wt.BOOL
-                    started_at = time.monotonic()
-                    gone_streak = 0
-                    while self._watch_gen == my_watch_gen:
-                        time.sleep(1.5)
-                        if self._watch_gen != my_watch_gen:
-                            return
-                        alive = False
-                        if proc is not None and proc.poll() is None:
-                            alive = True
-                            tracked['seen_game'] = True
-                        if not alive:
-                            for pid in list(tracked['pids']):
-                                if _pid_alive(pid):
-                                    alive = True
-                                    tracked['seen_game'] = True
-                                    break
-                        if not alive:
-                            for hw in list(tracked['hwnds']):
-                                if u32.IsWindow(hw):
-                                    alive = True
-                                    tracked['seen_game'] = True
-                                    break
-                        if not alive and game_tokens:
-                            cur_w = _enum_visible_top_windows()
-                            for hw, (wpid, wtitle, wrect) in cur_w.items():
-                                if _is_candidate_game_window(wtitle, wrect, gn) and any(tok in wtitle.lower() for tok in game_tokens):
-                                    tracked['hwnds'].add(hw)
-                                    if wpid:
-                                        tracked['pids'].add(wpid)
-                                    tracked['seen_game'] = True
-                                    alive = True
-                                    break
-                        if alive:
-                            gone_streak = 0
-                            continue
-                        # Wait up to 25s for slow launcher -> DX12 child game handoff before declaring exited
-                        if not tracked['seen_game'] and (time.monotonic() - started_at) < 25.0:
-                            continue
-                        gone_streak += 1
-                        if gone_streak >= 2:
+                            k32 = ctypes.windll.kernel32
+                            k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+                            k32.OpenProcess.restype = wt.HANDLE
+                            k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+                            k32.GetExitCodeProcess.restype = wt.BOOL
+                            k32.CloseHandle.argtypes = [wt.HANDLE]
+                            k32.CloseHandle.restype = wt.BOOL
+                            h = k32.OpenProcess(0x1000, False, int(pid))
+                            if not h:
+                                return False
                             try:
-                                import fast_capture as _fc
-                                _fc.restore_primary_monitor()
-                            except Exception:
-                                pass
-                            try:
-                                self._gpu_profile().restore()
-                            except Exception:
-                                pass
-                            with self.lock:
-                                if self._watch_gen != my_watch_gen:
-                                    return
-                                self.game_pid = 0
-                                if self.active and self.state == 'playing':
-                                    self.state = 'lobby'
-                                snap_after = self.snapshot()
-                            self._broadcast_event({'type': 'gaming_room_update', 'room': snap_after})
-                            return
+                                code = wt.DWORD(0)
+                                return bool(k32.GetExitCodeProcess(h, ctypes.byref(code)) and code.value == 259)
+                            finally:
+                                k32.CloseHandle(h)
+                        except Exception:
+                            return False
 
-                threading.Thread(target=_relocate, daemon=True).start()
-                threading.Thread(target=_watch_game_exit, daemon=True).start()
+                    def _watch_game_exit():
+                        """Auto-restore Primary + Native RTX Profile as soon as the launched game closes."""
+                        u32 = ctypes.windll.user32
+                        u32.IsWindow.argtypes = [wt.HWND]
+                        u32.IsWindow.restype = wt.BOOL
+                        started_at = time.monotonic()
+                        gone_streak = 0
+                        while self._watch_gen == my_watch_gen:
+                            time.sleep(1.5)
+                            if self._watch_gen != my_watch_gen:
+                                return
+                            alive = False
+                            if proc is not None and proc.poll() is None:
+                                alive = True
+                                tracked['seen_game'] = True
+                            if not alive:
+                                for pid in list(tracked['pids']):
+                                    if _pid_alive(pid):
+                                        alive = True
+                                        tracked['seen_game'] = True
+                                        break
+                            if not alive:
+                                for hw in list(tracked['hwnds']):
+                                    if u32.IsWindow(hw):
+                                        alive = True
+                                        tracked['seen_game'] = True
+                                        break
+                            if not alive and (tracked_exe_low or game_tokens):
+                                cur_w = _enum_visible_top_windows()
+                                for hw, (wpid, wtitle, wrect) in cur_w.items():
+                                    if _is_candidate_game_window(wtitle, wrect, gn):
+                                        owned, _ = _matches_launched_game(hw, wpid, wtitle)
+                                        if owned:
+                                            tracked['hwnds'].add(hw)
+                                            if wpid:
+                                                tracked['pids'].add(wpid)
+                                                with self.lock:
+                                                    self._tracked_pids.add(wpid)
+                                                    if wpid not in self._tracked_procs:
+                                                        self._tracked_procs[wpid] = _get_process_identity(wpid)
+                                                    self._tracked_hwnds.add(hw)
+                                            tracked['seen_game'] = True
+                                            alive = True
+                                            break
+                            if alive:
+                                gone_streak = 0
+                                continue
+                            if not tracked['seen_game'] and (time.monotonic() - started_at) < 25.0:
+                                continue
+                            gone_streak += 1
+                            if gone_streak >= 2:
+                                try:
+                                    import fast_capture as _fc
+                                    _fc.restore_primary_monitor()
+                                except Exception:
+                                    pass
+                                try:
+                                    self._gpu_profile().restore()
+                                except Exception:
+                                    pass
+                                with self.lock:
+                                    if self._watch_gen != my_watch_gen:
+                                        return
+                                    self.game_pid = 0
+                                    self._tracked_pids.clear()
+                                    self._tracked_procs.clear()
+                                    self._tracked_hwnds.clear()
+                                    if self.active and self.state == 'playing':
+                                        self.state = 'lobby'
+                                    snap_after = self.snapshot()
+                                self._broadcast_event({'type': 'gaming_room_update', 'room': snap_after})
+                                return
 
-        snap = self.snapshot()
-        self._broadcast_event({'type': 'gaming_room_start', 'room': snap})
-        return {'ok': True, 'launched': launched, 'controllers': prep, 'room': snap}
+                    threading.Thread(target=_relocate, daemon=True).start()
+                    threading.Thread(target=_watch_game_exit, daemon=True).start()
+
+            with self.lock:
+                self.state = 'playing'
+                snap = self.snapshot()
+            self._broadcast_event({'type': 'gaming_room_start', 'room': snap})
+            return {'ok': True, 'launched': launched, 'controllers': prep, 'room': snap}
+        except Exception:
+            # F7 rollback: undo display swap, GPU profile, and state on launch failure!
+            if primary_swapped_here:
+                try:
+                    import fast_capture as _fc
+                    _fc.restore_primary_monitor()
+                except Exception:
+                    pass
+            if gpu_applied:
+                try:
+                    self._gpu_profile().restore()
+                except Exception:
+                    pass
+            with self.lock:
+                self.state = prev_state
+            raise
 
     def move_active_game_to_monitor(self, monitor='', swap_primary=None):
-        """1-tap manual move: snap active game window onto target monitor (keeps M1 Primary unless swap_primary enabled)."""
+        """Authoritative 1-tap manual move (M1+M2): only move verified game windows, cancel stale relocation, update room target."""
         with self.lock:
             mon_str = str(monitor or self.monitor or 'monitor:1')
+            if not mon_str.startswith('monitor:'):
+                mon_str = self.monitor or 'monitor:1'
             gn = self.game_name or ''
             gpid = self.game_pid or 0
+            tracked_pids = set(self._tracked_pids)
+            if gpid:
+                tracked_pids.add(gpid)
+            tracked_hwnds = set(self._tracked_hwnds)
+            tracked_exe_low = str(self._tracked_exe or '').strip().lower()
             do_swap = self.swap_primary_display if swap_primary is None else bool(swap_primary)
+            # Cancel any stale launch relocation loop so it never yanks the window back (M2)
+            self._watch_gen += 1
         target_mon_idx = int(mon_str.split(':', 1)[1]) if ':' in mon_str else 1
         if os.name == 'nt' and target_mon_idx > 0 and do_swap:
             try:
@@ -1082,32 +1236,51 @@ class GamingRoomManager:
         target_mon = mons[target_mon_idx] if 0 <= target_mon_idx < len(mons) else mons[-1]
         cur = _enum_visible_top_windows()
         game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
-        fg_raw = ctypes.windll.user32.GetForegroundWindow() if os.name == 'nt' else 0
-        fg = int(fg_raw) if fg_raw else 0
+        gn_low = gn.lower().strip()
+        already_on_target = False
         ranked = []
         for hwnd, (wpid, wtitle, wrect) in cur.items():
             if not _is_candidate_game_window(wtitle, wrect, gn):
                 continue
-            if _is_on_monitor(wrect, target_mon):
-                continue
             tlow = wtitle.lower()
             score = 0
-            if gpid and wpid == gpid:
+            if wpid and wpid in tracked_pids:
+                score += 12
+            elif hwnd in tracked_hwnds:
                 score += 10
-            if game_tokens and any(tok in tlow for tok in game_tokens):
+            elif tracked_exe_low and wpid and _get_process_identity(wpid)[0] == tracked_exe_low:
+                score += 10
+            elif gn_low and gn_low in tlow:
+                score += 8
+            elif len(game_tokens) >= 2 and all(tok in tlow for tok in game_tokens):
                 score += 6
-            if hwnd == fg:
-                score += 4
-            # Deprioritize browsers/IDEs if an actual game window is also open
-            if any(b in tlow for b in ('chrome', 'brave', 'edge', 'firefox', 'code', 'antigravity', 'explorer')):
-                score -= 5
+            # M1: Never consider unrelated desktop apps (Notepad, Chrome, VS Code, etc.)!
+            if score <= 0:
+                continue
+            if _is_on_monitor(wrect, target_mon):
+                already_on_target = True
+                continue
             ranked.append((score, wrect[2] * wrect[3], hwnd, wtitle))
         if not ranked:
-            return {'ok': True, 'moved': False, 'message': 'Game window is already on ' + target_mon['name']}
+            if already_on_target:
+                with self.lock:
+                    if self.active:
+                        self.monitor = mon_str
+                    snap = self.snapshot()
+                self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
+                return {'ok': True, 'moved': False, 'monitor': target_mon['name'], 'message': 'Game window is already on ' + target_mon['name'], 'room': snap}
+            return {'ok': False, 'moved': False, 'error': 'No verified game window found to move'}
         ranked.sort(reverse=True)
         _, _, best_hwnd, best_title = ranked[0]
         ok = _move_window_to_monitor(best_hwnd, target_mon)
-        return {'ok': ok, 'moved': ok, 'title': best_title, 'monitor': target_mon['name']}
+        snap = None
+        if ok:
+            with self.lock:
+                if self.active:
+                    self.monitor = mon_str
+                snap = self.snapshot()
+            self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
+        return {'ok': ok, 'moved': ok, 'title': best_title, 'monitor': target_mon['name'], 'room': snap}
 
     def restore_primary_display(self):
         """Manually restore Monitor 1 back to Windows Primary Display."""
@@ -1123,49 +1296,60 @@ class GamingRoomManager:
         return {'ok': bool(res.get('ok', True)), 'changed': bool(res.get('changed', False)), 'room': snap}
 
     def close_active_game(self, end_session=False):
-        """Instantly close the running remote game process tree and restore Monitor 1 + Native RTX."""
+        """Gracefully close ONLY verified tracked game processes (M1: never close unrelated apps or blind /IM!)."""
         safe_skip_exes = {
-            'explorer.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'conhost.exe',
+            'explorer.exe', 'cmd.exe', 'powershell.exe', 'pwsh.exe', 'conhost.exe', 'notepad.exe',
             'steam.exe', 'epicgameslauncher.exe', 'farmbot5.exe', 'python.exe', 'pythonw.exe',
+            'chrome.exe', 'msedge.exe', 'brave.exe', 'firefox.exe', 'code.exe',
         }
         with self.lock:
             self._watch_gen += 1
             pids = set(self._tracked_pids)
             if self.game_pid:
                 pids.add(self.game_pid)
-            exe_name = str(self._tracked_exe or '').strip()
-            gn = str(self.game_name or '').strip()
+            tracked_procs = dict(self._tracked_procs)
+            tracked_hwnds = set(self._tracked_hwnds)
             self.game_pid = 0
             self._tracked_pids.clear()
+            self._tracked_procs.clear()
+            self._tracked_hwnds.clear()
             self._tracked_exe = ''
 
         killed = 0
         if os.name == 'nt':
             cnw = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-            game_tokens = [tok for tok in (gn.lower().replace('-', ' ').replace('_', ' ').split()) if len(tok) >= 3]
-            if game_tokens:
-                try:
-                    for _, (wpid, wtitle, wrect) in _enum_visible_top_windows().items():
-                        if wpid and _is_candidate_game_window(wtitle, wrect, gn) and any(tok in wtitle.lower() for tok in game_tokens):
-                            pids.add(wpid)
-                except Exception:
-                    pass
+            verified_pids = []
             for pid in sorted(pids):
                 if not pid or pid == os.getpid():
                     continue
+                cur_exe, cur_ct = _get_process_identity(pid)
+                if cur_exe and cur_exe in safe_skip_exes:
+                    continue
+                expected = tracked_procs.get(pid)
+                if expected and expected[1] and cur_ct and cur_ct != expected[1]:
+                    # PID was reused by a different process after game exited — skip!
+                    continue
+                if expected and expected[0] and cur_exe and cur_exe != expected[0]:
+                    continue
+                verified_pids.append(int(pid))
+
+            # Step 1: Request graceful WM_CLOSE on verified game windows first
+            WM_CLOSE = 0x0010
+            if tracked_hwnds:
                 try:
-                    r = subprocess.run(
-                        ['taskkill', '/F', '/T', '/PID', str(int(pid))],
-                        capture_output=True, timeout=3, creationflags=cnw,
-                    )
-                    if r.returncode == 0:
-                        killed += 1
+                    u32 = ctypes.windll.user32
+                    for hw in list(tracked_hwnds):
+                        if u32.IsWindow(wt.HWND(int(hw))):
+                            u32.PostMessageW(wt.HWND(int(hw)), WM_CLOSE, 0, 0)
+                    time.sleep(0.5)
                 except Exception:
                     pass
-            if exe_name and exe_name.lower().endswith('.exe') and exe_name.lower() not in safe_skip_exes:
+
+            # Step 2: Force-terminate ONLY verified tracked game PIDs that did not exit gracefully
+            for pid in verified_pids:
                 try:
                     r = subprocess.run(
-                        ['taskkill', '/F', '/T', '/IM', exe_name],
+                        ['taskkill', '/F', '/T', '/PID', str(pid)],
                         capture_output=True, timeout=3, creationflags=cnw,
                     )
                     if r.returncode == 0:
@@ -1215,6 +1399,16 @@ class GamingRoomManager:
             self._rumble_sinks.clear()
             self.game_pid = 0
             self._watch_gen += 1
+            self._tracked_pids.clear()
+            self._tracked_procs.clear()
+            self._tracked_hwnds.clear()
+            self._tracked_exe = ''
+            self._last_gp_seq.clear()
+            for s_k in self._seat_gen:
+                self._seat_gen[s_k] += 1
+        for s_k in (1, 2, 3, 4):
+            with self._dispatch_locks[s_k]:
+                pass
         self.pool.unplug_all()
         if os.name == 'nt':
             try:
@@ -1244,10 +1438,14 @@ class GamingRoomManager:
             return s if (0 < s <= self.max_slots) else 0
 
     def route_gamepad(self, device_id, msg):
-        """Ultra-low-latency (<0.2ms) gamepad dispatch to the player's assigned Xbox 360 slot."""
+        """Ultra-low-latency (<0.2ms) gamepad dispatch with sequence ordering (I1) and atomic seat generation (C4)."""
         did = str(device_id or '').strip()
+        raw_seq = msg.get('seq')
+        seq = int(raw_seq) & 0xFFFFFFFF if raw_seq is not None else None
         with self.lock:
-            if self.active:
+            room_active = self.active
+            allow_kbd = (not room_active) or (self.mode == 'single' and self.allow_kbd_fallback)
+            if room_active:
                 p = self.players.get(did)
                 if p is None:
                     return {'ok': False, 'seat': 0, 'error': 'Not seated in Gaming Room'}
@@ -1255,30 +1453,50 @@ class GamingRoomManager:
                 if seat > self.max_slots:
                     p['seat'] = 0
                     seat = 0
-                p['last_seen'] = time.monotonic()
+                p['last_seen'] = time.time()
+                p['last_seen_mono'] = time.monotonic()
                 btns = int(msg.get('buttons', 0) or 0)
                 p['active_buttons'] = btns
                 if btns:
                     p['last_input_at'] = time.time()
-                # Pressing any button in lobby auto-marks the player's controller Ready!
                 if btns and not p.get('ready'):
                     p['ready'] = True
                     if p.get('controller_type') == 'none':
                         p['controller_type'] = str(msg.get('source') or 'physical')[:20]
             else:
                 seat = 1
-        if seat <= 0:
-            return {'ok': True, 'seat': 0, 'spectator': True}
-        return self.pool.apply_slot_state(
-            seat,
-            buttons=msg.get('buttons', 0),
-            lx=msg.get('lx', 0.0),
-            ly=msg.get('ly', 0.0),
-            rx=msg.get('rx', 0.0),
-            ry=msg.get('ry', 0.0),
-            lt=msg.get('lt', 0.0),
-            rt=msg.get('rt', 0.0),
-        )
+            if seat <= 0:
+                return {'ok': True, 'seat': 0, 'spectator': True}
+            sgen = self._seat_gen.get(seat, 0)
+            if seq is not None:
+                sk = (did, seat, sgen)
+                prev_seq = self._last_gp_seq.get(sk)
+                if prev_seq is not None:
+                    delta = (seq - prev_seq) & 0xFFFFFFFF
+                    if delta == 0 or delta >= 0x80000000:
+                        return {'ok': True, 'seat': seat, 'stale': True}
+                self._last_gp_seq[sk] = seq
+        with self._dispatch_locks[seat]:
+            # Re-verify seat ownership & generation inside dispatch lock so no post-swap input lands (C4)
+            with self.lock:
+                if self._seat_gen.get(seat, 0) != sgen:
+                    return {'ok': True, 'seat': seat, 'stale_seat': True}
+                if self.active:
+                    p_now = self.players.get(did)
+                    if p_now is None or int(p_now.get('seat', 0)) != seat:
+                        return {'ok': True, 'seat': seat, 'stale_seat': True}
+            if hasattr(self.pool, 'allow_kbd_fallback'):
+                self.pool.allow_kbd_fallback = allow_kbd
+            return self.pool.apply_slot_state(
+                seat,
+                buttons=msg.get('buttons', 0),
+                lx=msg.get('lx', 0.0),
+                ly=msg.get('ly', 0.0),
+                rx=msg.get('rx', 0.0),
+                ry=msg.get('ry', 0.0),
+                lt=msg.get('lt', 0.0),
+                rt=msg.get('rt', 0.0),
+            )
 
     def snapshot(self, for_device_id=''):
         with self.lock:

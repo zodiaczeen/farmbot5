@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 643
-APK_VERSION_NAME = '6.0.0-alpha44'
+APK_VERSION_CODE = 644
+APK_VERSION_NAME = '6.0.0-alpha45'
 _WOL_CACHE = None
 
 
@@ -4527,6 +4527,7 @@ class Handler(BaseHTTPRequestHandler):
                         game_path=b.get('game_path'),
                         game_name=b.get('game_name'),
                         remote_gpu_boost=b.get('remote_gpu_boost'),
+                        swap_primary_display=b.get('swap_primary_display'),
                     ))
                     return
                 if path == '/api/gaming/prepare-controllers':
@@ -5336,23 +5337,25 @@ class Handler(BaseHTTPRequestHandler):
                     if status.get('dxgi_err'):
                         host_agg['dxgi_last_err'] = str(status['dxgi_err'])
                     host_agg['host_ovf'] = max(host_agg['host_ovf'], int(status.get('host_overflows') or 0))
-                    if len(host_timeline) < 600:
-                        host_timeline.append({
-                            't': elapsed_s,
-                            'cap': status.get('cap_mode', ''),
-                            'gdi_pct': round(g_pct, 1),
-                            'fresh': round(fr, 1),
-                            'rep': round(rp, 1),
-                            'enc_in': round(ein, 1),
-                            'enc': round(ef, 1) if has_ef else None,
-                            'cap_ms': round(float(status.get('cap_ms_avg') or 0.0), 2),
-                            'cap_max': round(cm_max, 2),
-                            'ws_max': round(ws_wmax, 2),
-                            'ovf': int(status.get('host_overflows') or 0),
-                            'dxgi_fails': df_d,
-                        })
+                    if len(host_timeline) >= 600:
+                        host_timeline.pop(0)
+                    host_timeline.append({
+                        't': elapsed_s,
+                        'cap': status.get('cap_mode', ''),
+                        'gdi_pct': round(g_pct, 1),
+                        'fresh': round(fr, 1),
+                        'rep': round(rp, 1),
+                        'enc_in': round(ein, 1),
+                        'enc': round(ef, 1) if has_ef else None,
+                        'cap_ms': round(float(status.get('cap_ms_avg') or 0.0), 2),
+                        'cap_max': round(cm_max, 2),
+                        'ws_max': round(ws_wmax, 2),
+                        'ovf': int(status.get('host_overflows') or 0),
+                        'dxgi_fails': df_d,
+                    })
+                status_tgt = str(status.get('target') or state['target'])
                 c.session_reports().record_host_metrics(
-                    state['target'], _build_session_host_metrics(),
+                    status_tgt, _build_session_host_metrics(),
                     session_id=stream_sid, timeline=host_timeline,
                 )
 

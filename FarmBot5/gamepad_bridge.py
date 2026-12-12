@@ -58,6 +58,7 @@ class MultiGamepadPool:
         self._btn_map = None
         self.mode = 'idle'      # 'xinput', 'kbd_fallback', 'idle'
         self.error = ''
+        self.allow_kbd_fallback = True
         self._held_keys = set()
 
     def set_rumble_callback(self, cb):
@@ -136,12 +137,17 @@ class MultiGamepadPool:
             for extra in list(self._pads.keys()):
                 if extra > n:
                     self._unplug_slot_unlocked(extra)
+            plugged_sorted = sorted(self._pads.keys())
+            failed_slots = [s for s in range(1, n + 1) if s not in self._pads]
+            all_ready = (len(failed_slots) == 0)
             return {
-                'ok': len(plugged) == n,
-                'plugged_slots': sorted(self._pads.keys()),
-                'xinput_ready': len(self._pads) > 0,
-                'mode': self.mode,
-                'error': self.error,
+                'ok': all_ready,
+                'plugged_slots': plugged_sorted,
+                'ready_slots': plugged_sorted,
+                'failed_slots': failed_slots,
+                'xinput_ready': all_ready,
+                'mode': 'xinput' if all_ready else self.mode,
+                'error': '' if all_ready else (self.error or f'Unavailable controller slot(s): {failed_slots}'),
                 'driver_installer': find_vigembus_installer(),
             }
 
@@ -181,22 +187,24 @@ class MultiGamepadPool:
                 'driver_installer': find_vigembus_installer(),
             }
 
-    def apply_slot_state(self, slot, buttons=0, lx=0.0, ly=0.0, rx=0.0, ry=0.0, lt=0.0, rt=0.0):
+    def apply_slot_state(self, slot, buttons=0, lx=0.0, ly=0.0, rx=0.0, ry=0.0, lt=0.0, rt=0.0, allow_kbd_fallback=None):
         """Ultra-low-latency per-slot XInput update (<0.2ms, zero cross-player lock contention)."""
         slot = max(1, min(self.max_slots, int(slot)))
+        use_kbd = self.allow_kbd_fallback if allow_kbd_fallback is None else bool(allow_kbd_fallback)
         pad = self._pads.get(slot)
         if pad is None:
             if not self.ensure_slot(slot):
-                if slot == 1:
+                if slot == 1 and use_kbd:
                     self._apply_kbd_fallback(
                         int(buttons or 0),
                         float(lx or 0.0), float(ly or 0.0),
                         float(rx or 0.0), float(ry or 0.0),
                     )
-                return {'mode': 'kbd_fallback', 'slot': slot, 'error': self.error}
+                    return {'ok': True, 'mode': 'kbd_fallback', 'slot': slot, 'error': self.error}
+                return {'ok': False, 'mode': 'unavailable', 'slot': slot, 'error': self.error or f'Slot {slot} unavailable'}
             pad = self._pads.get(slot)
             if pad is None:
-                return {'mode': 'kbd_fallback', 'slot': slot, 'error': self.error}
+                return {'ok': False, 'mode': 'unavailable', 'slot': slot, 'error': self.error or f'Slot {slot} unavailable'}
 
         b = int(buttons or 0)
         lx = max(-1.0, min(1.0, float(lx or 0.0)))

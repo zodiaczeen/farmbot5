@@ -189,8 +189,9 @@ class CaptureSlot:
                         self.cond.notify_all()
                     if old_owned is not None:
                         old_owned.release()
-                    # Back off longer for offline emulators so we don't hammer adb.exe + ffmpeg
-                    backoff = 3.0 if ('not found' in str(exc).lower() or 'offline' in str(exc).lower()) else 0.8
+                    # S5: Keep 3.0s backoff for offline emulators, but fast retry (~0.05-0.15s) for transient monitor glitches!
+                    err_low = str(exc).lower()
+                    backoff = 3.0 if ('not found' in err_low or 'offline' in err_low) else min(0.15, max(self.interval * 2.0, 0.05))
                     self.stop.wait(backoff)
                     next_tick = time.perf_counter()
                     continue
@@ -464,10 +465,13 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                 if frame is not None:
                     try:
                         ok = enc.push_frame(frame, cap_ts=cap_ts) if supports_cap_ts else enc.push_frame(frame)
-                        enc_in_count += 1
+                        if ok is True:
+                            enc_in_count += 1
                     finally:
                         if rel_fn is not None:
                             rel_fn()
+                    if ok == 'skipped':
+                        continue
                     if not ok:
                         raise RuntimeError('Encoder rejected a frame')
                 elif rel_fn is not None:
@@ -549,7 +553,8 @@ class _SharedVideoSubscriber:
                 self._seeded_cap = self._max_live
                 self._cond.notify_all()
                 return
-            cap = self._seeded_cap if len(self._q) > self._max_live else self._max_live
+            # F2: Keep initial burst allowance (_seeded_cap) until consumer drains queue <= _max_live!
+            cap = max(self._max_live, self._seeded_cap)
             if len(self._q) >= cap:
                 if is_key:
                     self._q.clear()
@@ -565,8 +570,6 @@ class _SharedVideoSubscriber:
                 self._cond.notify_all()
             else:
                 self._q.append(packet)
-                if len(self._q) <= self._max_live:
-                    self._seeded_cap = self._max_live
                 self._cond.notify_all()
         if need_kf and self._on_need_keyframe:
             try:
@@ -612,6 +615,9 @@ class _SharedVideoChannel:
         self.delta_since_key = []
         self._state = None
         self._last_kf_req = 0.0
+        self.enc_gen = 0
+        self.fallback_requested = False
+        self.last_error = ''
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -688,29 +694,48 @@ class _SharedVideoChannel:
             elif opcode == 1:
                 try:
                     msg = json.loads(payload)
-                    if msg.get('type') == 'stream_info':
+                    mtype = msg.get('type')
+                    if mtype == 'stream_info':
+                        # S6: Tag stream_info with encoder generation and invalidate old cached GOP on restart!
                         with self.lock:
-                            self.info_json = payload
+                            msg['enc_gen'] = self.enc_gen
+                            tagged = json.dumps(msg)
+                            self.info_json = tagged
+                            self.last_key_packet = None
+                            self.delta_since_key = []
                             targets = list(self.subs)
                         for sub in targets:
-                            sub.info_payload = payload
-                    elif msg.get('type') == 'stream_status':
+                            with sub._cond:
+                                sub._q.clear()
+                                sub._needs_key = True
+                                sub._seeded_cap = sub._max_live
+                            sub.info_payload = tagged
+                    elif mtype == 'stream_status':
                         with self.lock:
                             self.last_status = msg
+                    elif mtype == 'error':
+                        with self.lock:
+                            self.last_error = str(msg.get('error') or '')
                 except Exception:
                     pass
 
         def _wrapped_factory(*args, **kwargs):
             enc = self.encoder_factory(*args, **kwargs)
             with self.lock:
+                self.enc_gen += 1
                 self._active_encoder = enc
+                self.last_key_packet = None
+                self.delta_since_key = []
             return enc
 
+        ok_run = True
         try:
-            run_video(self.ctrl, state, self.stop, _hub_send, _wrapped_factory, on_status=self.on_status)
+            ok_run = run_video(self.ctrl, state, self.stop, _hub_send, _wrapped_factory, on_status=self.on_status)
         finally:
             with self.lock:
                 self._active_encoder = None
+                if ok_run is False:
+                    self.fallback_requested = True
             self.stop.set()
             with self.lock:
                 targets = list(self.subs)
@@ -856,5 +881,13 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
                 state['on_req_kf'] = None
             sub.close()
         if ch.stop.is_set() and not closed.is_set() and state['gen'] == gen:
+            # F1: Propagate terminal encoder fallback cleanly instead of endlessly respawning dead encoders!
+            if getattr(ch, 'fallback_requested', False):
+                if getattr(ch, 'last_error', ''):
+                    try:
+                        send(json.dumps({'type': 'error', 'error': ch.last_error, 'fallback': True}), opcode=1)
+                    except OSError:
+                        pass
+                return False
             closed.wait(0.4)
     return True
