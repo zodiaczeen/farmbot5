@@ -226,9 +226,10 @@ class VmGamingBridge:
                 need_sync = (self._saves_synced_gen != self._boot_gen)
                 cur_gen = self._boot_gen
             if need_sync:
-                self.sync_saves_host_to_vm()
-                with self._lock:
-                    self._saves_synced_gen = cur_gen
+                sr = self.sync_saves_host_to_vm()
+                if sr.get('ok'):
+                    with self._lock:
+                        self._saves_synced_gen = cur_gen
             return {'ok': True, 'already_running': True, 'ip': st['ip'], 'status': st}
 
         # Single-flight boot coordination: concurrent Video/Control/Audio WS requests share ONE boot/repair pass!
@@ -302,9 +303,10 @@ class VmGamingBridge:
                         need_sync = (self._saves_synced_gen != self._boot_gen)
                         cur_gen = self._boot_gen
                     if need_sync:
-                        self.sync_saves_host_to_vm()
-                        with self._lock:
-                            self._saves_synced_gen = cur_gen
+                        sr = self.sync_saves_host_to_vm()
+                        if sr.get('ok'):
+                            with self._lock:
+                                self._saves_synced_gen = cur_gen
                     return {'ok': True, 'ip': cur['ip'], 'status': cur}
                 # Self-heal VM config.json ('instances': []), Private firewall profile, and latest gaming_room.py once IP appears
                 if cur.get('state') == 'Running' and cur.get('ip') and not repaired_cfg:
@@ -391,7 +393,8 @@ class VmGamingBridge:
             "    $rel = $f.FullName.Substring($hDir.Length).TrimStart('\\'); "
             "    $dst = Join-Path $vDir $rel; "
             "    $vTick = if ($allVmTimes -and $allVmTimes.ContainsKey($dst.ToLower())) { [long]$allVmTimes[$dst.ToLower()] } else { 0 }; "
-            "    if ($f.LastWriteTimeUtc.Ticks -gt ($vTick + 20000000)) { "
+            "    # Always push Host save to VM when VM file is missing or timestamps differ (Host is authoritative at boot!) "
+            "    if ($vTick -eq 0 -or [math]::Abs($f.LastWriteTimeUtc.Ticks - $vTick) -gt 20000000) { "
             "      [void]$dirs.Add((Split-Path $dst -Parent)); "
             "      $toCopy += ,@($f.FullName, $dst) "
             "    } "
@@ -418,9 +421,19 @@ class VmGamingBridge:
         return {'ok': ok, 'synced': cnt, 'detail': out}
 
     def sync_saves_vm_to_host(self):
-        """Sync newer game save progress from VM back to Host PC before shutdown (with safety .farmbot_backup!)."""
+        """Safely sync newer game save progress from VM back to Host PC before shutdown.
+
+        Ironclad data-safety invariants:
+          1. NEVER runs if Host->VM boot sync did not succeed for this boot generation.
+          2. NEVER overwrites an existing backup: writes immutable timestamped snapshots to
+             %USERPROFILE%\\FarmBotSaveBackups\\<timestamp>\\ before replacing any Host save.
+          3. NEVER overwrites a populated Elden Ring .sl2 save with an empty/new-game .sl2.
+        """
         if os.name != 'nt':
             return {'ok': False, 'synced': 0}
+        with self._lock:
+            if self._saves_synced_gen != self._boot_gen:
+                return {'ok': False, 'synced': 0, 'detail': 'SKIPPED_HOST_SYNC_NOT_VERIFIED'}
         pairs = self._save_sync_pairs()
         arr_lit = ','.join(f"@('{h.replace(chr(39), chr(39)*2)}','{v.replace(chr(39), chr(39)*2)}')" for h, v in pairs)
         ps = (
@@ -428,7 +441,8 @@ class VmGamingBridge:
             "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
             f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
             "if (-not $s) { Write-Output 'NO_SESSION'; exit 1 }; "
-            "$cnt = 0; "
+            "$cnt = 0; $tsTag = (Get-Date -Format 'yyyyMMdd_HHmmss'); "
+            "$bakBase = Join-Path $env:USERPROFILE ('FarmBotSaveBackups\\' + $tsTag); "
             f"$pairs = @({arr_lit}); "
             "$vRoots = @($pairs | ForEach-Object { $_[1] }); "
             "$allVmFiles = Invoke-Command -Session $s -ArgumentList (,$vRoots) -ScriptBlock { param($roots) "
@@ -441,8 +455,21 @@ class VmGamingBridge:
             "  $hTick = if (Test-Path $dst) { (Get-Item $dst).LastWriteTimeUtc.Ticks } else { 0 }; "
             "  if ([long]$vf.Ticks -gt ($hTick + 20000000)) { "
             "    $dstDir = Split-Path $dst -Parent; New-Item -ItemType Directory -Path $dstDir -Force | Out-Null; "
-            "    if ((Test-Path $dst) -and ($dst -like '*.sl2')) { Copy-Item $dst ($dst + '.farmbot_backup') -Force -ErrorAction SilentlyContinue }; "
-            "    Copy-Item -Path $vf.Full -Destination $dst -FromSession $s -Force -ErrorAction SilentlyContinue; "
+            "    $tmp = $dst + '.vm_incoming.tmp'; "
+            "    Copy-Item -Path $vf.Full -Destination $tmp -FromSession $s -Force -ErrorAction SilentlyContinue; "
+            "    if (-not (Test-Path $tmp)) { continue }; "
+            "    # Refuse to overwrite a populated Elden Ring .sl2 save with an empty/new-game .sl2! "
+            "    if (($dst -like '*.sl2') -and (Test-Path $dst)) { "
+            "      $hBytes = [System.IO.File]::ReadAllBytes($dst); $vBytes = [System.IO.File]::ReadAllBytes($tmp); "
+            "      $hNz = 0; for ($i=0x310; $i -lt [math]::Min($hBytes.Length, 0x18FFFFF); $i+=64) { if ($hBytes[$i] -ne 0) { $hNz++ } }; "
+            "      $vNz = 0; for ($i=0x310; $i -lt [math]::Min($vBytes.Length, 0x18FFFFF); $i+=64) { if ($vBytes[$i] -ne 0) { $vNz++ } }; "
+            "      if ($hNz -gt 50 -and $vNz -lt 50) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; continue } "
+            "    }; "
+            "    if (Test-Path $dst) { "
+            "      $bakDst = Join-Path $bakBase $vf.Rel; New-Item -ItemType Directory -Path (Split-Path $bakDst -Parent) -Force | Out-Null; "
+            "      Copy-Item -Path $dst -Destination $bakDst -Force -ErrorAction SilentlyContinue "
+            "    }; "
+            "    Move-Item -Path $tmp -Destination $dst -Force -ErrorAction SilentlyContinue; "
             "    $cnt++ "
             "  } "
             "}; "
