@@ -347,7 +347,7 @@ class UdpP2pSession:
                         if 'seq' not in msg:
                             msg['seq'] = ctrl_seq
                         try:
-                            rm.route_gamepad(self.dev_key, msg)
+                            rm.route_gamepad(self.dev_key, msg, is_admin=bool(self.perms.get('admin')))
                         except Exception:
                             pass
                 elif mtype == 'room_ping':
@@ -447,10 +447,11 @@ class UdpP2pSession:
             pass
         if self._used_gamepad:
             try:
-                import gamepad_bridge as _gp
-                my_slot = self.ctrl.gaming().seat_for_device(self.dev_key)
-                if my_slot > 0:
-                    _gp.reset(slot=my_slot)
+                rm = self.ctrl.gaming()
+                rm.clear_device_seq(self.dev_key)
+                my_slot = rm.seat_for_device(self.dev_key)
+                if my_slot > 0 and getattr(rm, 'pool', None) is not None:
+                    rm.pool.reset_slot(my_slot)
             except Exception:
                 pass
         try:

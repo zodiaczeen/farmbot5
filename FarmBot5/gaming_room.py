@@ -481,7 +481,7 @@ class GamingRoomManager:
         self._tracked_exe = ''
         self._seat_gen = {1: 0, 2: 0, 3: 0, 4: 0}
         self._dispatch_locks = {1: threading.Lock(), 2: threading.Lock(), 3: threading.Lock(), 4: threading.Lock()}
-        self._last_gp_seq = {}      # (device_id, seat, seat_gen) -> last accepted 32-bit sequence (I1)
+        self._last_gp_seq = {}      # (device_id, seat, seat_gen) -> (epoch, last_seq, last_mono) (I1)
 
         # Players: device_id -> dict
         self.players = {}
@@ -1070,8 +1070,11 @@ class GamingRoomManager:
                                 candidates.sort(reverse=True)
                                 _, _, best_hwnd, best_title = candidates[0]
                                 ok_mv = _move_window_to_monitor(best_hwnd, target_mon)
+                                rect_after = _window_rect(best_hwnd)
+                                if not ok_mv and _is_on_monitor(rect_after, target_mon):
+                                    ok_mv = True
                                 ts = datetime.now().strftime('%Y-%m-%d %H:%M:%S.%f')[:-3]
-                                sys.stderr.write(f'[{ts}] [gaming_room] relocate "{best_title}" -> {target_mon.get("name")} ok={ok_mv} rect={_window_rect(best_hwnd)}\n')
+                                sys.stderr.write(f'[{ts}] [gaming_room] relocate "{best_title}" -> {target_mon.get("name")} ok={ok_mv} rect={rect_after}\n')
                                 if ok_mv:
                                     moved_hwnds[best_hwnd] = time.monotonic()
                                     last_move_at = time.monotonic()
@@ -1437,16 +1440,46 @@ class GamingRoomManager:
             s = int(p.get('seat', 0))
             return s if (0 < s <= self.max_slots) else 0
 
-    def route_gamepad(self, device_id, msg):
+    def clear_device_seq(self, device_id):
+        """Clear remembered gamepad sequence/epoch for a device on stream disconnect or reconnect."""
+        did = str(device_id or '').strip()
+        if not did:
+            return
+        with self.lock:
+            for k in [k for k in self._last_gp_seq if k[0] == did]:
+                self._last_gp_seq.pop(k, None)
+
+    def route_gamepad(self, device_id, msg, is_admin=False):
         """Ultra-low-latency (<0.2ms) gamepad dispatch with sequence ordering (I1) and atomic seat generation (C4)."""
         did = str(device_id or '').strip()
         raw_seq = msg.get('seq')
         seq = int(raw_seq) & 0xFFFFFFFF if raw_seq is not None else None
+        raw_epoch = msg.get('epoch')
+        epoch = int(raw_epoch) & 0xFFFFFFFF if raw_epoch is not None else None
+        now_mono = time.monotonic()
         with self.lock:
             room_active = self.active
             allow_kbd = (not room_active) or (self.mode == 'single' and self.allow_kbd_fallback)
             if room_active:
                 p = self.players.get(did)
+                if p is None and is_admin and did:
+                    # Auto-seat host/admin if they open a monitor stream while a Gaming Room is active
+                    taken = {int(v.get('seat', 0)) for v in self.players.values() if int(v.get('seat', 0)) > 0}
+                    free_seat = next((s for s in range(1, self.max_slots + 1) if s not in taken), 0)
+                    p = {
+                        'id': did,
+                        'name': 'Host (Admin)',
+                        'is_admin': True,
+                        'seat': free_seat,
+                        'ready': True,
+                        'controller_type': str(msg.get('source') or 'virtual')[:20],
+                        'controller_name': '',
+                        'active_buttons': 0,
+                        'last_input_at': 0.0,
+                        'last_seen': time.time(),
+                        'last_seen_mono': now_mono,
+                    }
+                    self.players[did] = p
                 if p is None:
                     return {'ok': False, 'seat': 0, 'error': 'Not seated in Gaming Room'}
                 seat = int(p.get('seat', 0))
@@ -1454,7 +1487,7 @@ class GamingRoomManager:
                     p['seat'] = 0
                     seat = 0
                 p['last_seen'] = time.time()
-                p['last_seen_mono'] = time.monotonic()
+                p['last_seen_mono'] = now_mono
                 btns = int(msg.get('buttons', 0) or 0)
                 p['active_buttons'] = btns
                 if btns:
@@ -1470,12 +1503,20 @@ class GamingRoomManager:
             sgen = self._seat_gen.get(seat, 0)
             if seq is not None:
                 sk = (did, seat, sgen)
-                prev_seq = self._last_gp_seq.get(sk)
-                if prev_seq is not None:
-                    delta = (seq - prev_seq) & 0xFFFFFFFF
-                    if delta == 0 or delta >= 0x80000000:
-                        return {'ok': True, 'seat': seat, 'stale': True}
-                self._last_gp_seq[sk] = seq
+                prev = self._last_gp_seq.get(sk)
+                if prev is not None:
+                    prev_epoch, prev_seq, prev_mono = prev
+                    # New stream epoch, idle gap (>2s), or fresh low sequence restart (legacy client reconnect) resets sequence baseline!
+                    same_stream = (
+                        (epoch == prev_epoch)
+                        and ((now_mono - prev_mono) <= 2.0)
+                        and not (epoch is None and seq <= 4 and prev_seq > 16)
+                    )
+                    if same_stream:
+                        delta = (seq - prev_seq) & 0xFFFFFFFF
+                        if delta == 0 or delta >= 0x80000000:
+                            return {'ok': True, 'seat': seat, 'stale': True}
+                self._last_gp_seq[sk] = (epoch, seq, now_mono)
         with self._dispatch_locks[seat]:
             # Re-verify seat ownership & generation inside dispatch lock so no post-swap input lands (C4)
             with self.lock:

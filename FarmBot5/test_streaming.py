@@ -1599,6 +1599,91 @@ class CaptureLifecycleTests(unittest.TestCase):
         txt2 = sr.format_report_text(rec)
         self.assertIn('min unavailable', txt2)
 
+    def test_gamepad_reconnect_epoch_and_disconnect_never_lock_out_input(self):
+        import gaming_room as gr
+        import udp_p2p as up
+
+        class _FakePool:
+            def __init__(self):
+                self.calls = []
+                self.resets = []
+                self.allow_kbd_fallback = False
+
+            def apply_slot_state(self, slot, buttons=0, lx=0.0, ly=0.0, rx=0.0, ry=0.0, lt=0.0, rt=0.0):
+                self.calls.append((slot, buttons, lx, ly))
+                return {'ok': True, 'mode': 'xinput', 'slot': slot}
+
+            def reset_slot(self, slot):
+                self.resets.append(slot)
+
+            def prepare_slots(self, n):
+                return {'ok': True, 'xinput_ready': True, 'plugged_slots': list(range(1, n + 1)), 'ready_slots': list(range(1, n + 1)), 'failed_slots': []}
+
+            def ensure_slot(self, s):
+                return True
+
+            def unplug_all(self):
+                pass
+
+            def set_rumble_callback(self, _cb):
+                pass
+
+            def status(self):
+                return {'mode': 'xinput', 'xinput_ready': True, 'plugged_slots': [1], 'max_slots': 4, 'error': ''}
+
+        pool = _FakePool()
+        rm = gr.GamingRoomManager(
+            root_path=Path(__file__).resolve().parent,
+            read_json=lambda *_a, **_k: {},
+            write_json=lambda *_a, **_k: None,
+            gamepad_pool=pool,
+            list_monitors_fn=lambda: [{'index': 0, 'x': 0, 'y': 0, 'width': 1920, 'height': 1080, 'primary': True}],
+        )
+
+        # 1. Stream 1 sends up to seq=500 under epoch=111
+        r1 = rm.route_gamepad('pixel-1', {'epoch': 111, 'seq': 500, 'buttons': 1})
+        self.assertTrue(r1.get('ok'))
+        # Out-of-order seq=499 within the SAME epoch=111 must still be dropped (I1)
+        r_old = rm.route_gamepad('pixel-1', {'epoch': 111, 'seq': 499, 'buttons': 2})
+        self.assertTrue(r_old.get('stale'))
+        self.assertEqual(len(pool.calls), 1)
+
+        # 2. Stream 2 reconnects with a NEW epoch=222 starting at seq=1 -> MUST NOT be locked out!
+        r2 = rm.route_gamepad('pixel-1', {'epoch': 222, 'seq': 1, 'buttons': 4})
+        self.assertFalse(r2.get('stale', False))
+        self.assertEqual(len(pool.calls), 2)
+        self.assertEqual(pool.calls[-1][1], 4)
+
+        # 3. Legacy client without epoch reconnecting at seq=1 after high seq=500 -> MUST NOT be locked out!
+        rm.clear_device_seq('pixel-1')
+        rm.route_gamepad('pixel-1', {'seq': 500, 'buttons': 8})
+        r3 = rm.route_gamepad('pixel-1', {'seq': 1, 'buttons': 16})
+        self.assertFalse(r3.get('stale', False))
+        self.assertEqual(pool.calls[-1][1], 16)
+
+        # 4. Active room auto-seats admin if monitor stream sends gamepad before explicit join
+        rm.active = True
+        rm.max_slots = 2
+        rm.players.clear()
+        r_adm = rm.route_gamepad('admin-dev', {'epoch': 333, 'seq': 1, 'buttons': 32}, is_admin=True)
+        self.assertFalse(r_adm.get('stale', False))
+        self.assertEqual(pool.calls[-1][1], 32)
+
+        # 5. UdpP2pSession.close() cleanly resets slot via rm.pool.reset_slot and clears device seq
+        class _FakeCtrl:
+            def gaming(self):
+                return rm
+
+        class _FakeMgr:
+            def _remove(self, _sid, _sess):
+                pass
+
+        sess = up.UdpP2pSession(_FakeMgr(), 'sid-1', _FakeCtrl(), 'admin-dev', {'admin': True}, {'target': 'monitor:1'})
+        sess._used_gamepad = True
+        sess.close()
+        self.assertIn(1, pool.resets)
+        self.assertFalse(any(k[0] == 'admin-dev' for k in rm._last_gp_seq))
+
 
 if __name__ == '__main__':
     unittest.main()

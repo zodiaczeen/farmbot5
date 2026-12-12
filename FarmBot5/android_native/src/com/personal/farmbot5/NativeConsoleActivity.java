@@ -3540,6 +3540,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         out[1] = (float) (y * mag / r);
     }
 
+    private final int gpEpoch = Math.max(1, (int) ((System.nanoTime() ^ System.currentTimeMillis()) & 0x7FFFFFFFL));
     private int gpSeq = 0;
     private boolean gpFlushScheduled = false;
     private final Runnable gpFlushRunnable = () -> {
@@ -3587,6 +3588,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             applyRadialStick(gpRx, gpRy, rOut);
             JSONObject j = new JSONObject();
             j.put("type", "gamepad");
+            j.put("epoch", gpEpoch);
             j.put("seq", ++gpSeq);
             j.put("buttons", gpButtons);
             j.put("lx", lOut[0]);

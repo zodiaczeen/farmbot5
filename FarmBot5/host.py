@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 644
-APK_VERSION_NAME = '6.0.0-alpha45'
+APK_VERSION_CODE = 645
+APK_VERSION_NAME = '6.0.0-alpha46'
 _WOL_CACHE = None
 
 
@@ -5002,7 +5002,7 @@ class Handler(BaseHTTPRequestHandler):
             'gen': 0,
         }
         dev_key = self.device_id or ('admin' if self.has_perm('admin') else 'guest')
-        if is_gaming_ws and rm.active:
+        if rm.active and (is_gaming_ws or self.has_perm('admin')):
             try:
                 matched_d = next((d for d in c.access.list_devices() if d.get('id') == self.device_id), None)
                 dname = 'Host (Admin)' if self.has_perm('admin') else ((matched_d or {}).get('name') or 'Gaming Buddy')
@@ -5190,7 +5190,7 @@ class Handler(BaseHTTPRequestHandler):
                             if self.has_perm('gaming_buddy') or self.has_perm('pc_control') or self.has_perm('admin'):
                                 try:
                                     used_gamepad[0] = True
-                                    rm.route_gamepad(dev_key, msg)
+                                    rm.route_gamepad(dev_key, msg, is_admin=self.has_perm('admin'))
                                 except Exception:
                                     pass
                         elif mtype == 'room_ping':
@@ -5237,9 +5237,10 @@ class Handler(BaseHTTPRequestHandler):
                 rm.unregister_rumble_sink(dev_key, _rumble_sink)
                 rm.unregister_event_sink(self.connection)
                 c.release_stream_input(self.connection, release_mods=True)
-                # Reset ONLY this disconnecting player's individual gamepad slot (never other co-op players!)
+                # Reset ONLY this disconnecting player's individual gamepad slot & clear sequence tracker!
                 if used_gamepad[0]:
                     try:
+                        rm.clear_device_seq(dev_key)
                         my_slot = rm.seat_for_device(dev_key)
                         if my_slot > 0:
                             _gp().reset(slot=my_slot)
