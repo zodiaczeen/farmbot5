@@ -357,6 +357,9 @@ def _move_window_to_monitor(hwnd, mon):
             int(mon['width']), int(mon['height']),
             SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
         )
+        time.sleep(0.08)
+        if _is_on_monitor(_window_rect(hwnd), mon):
+            return True
         _force_foreground_window(h)
         _send_win_shift_arrow(direction)
         time.sleep(0.18)
@@ -475,6 +478,8 @@ class GamingRoomManager:
         self.allow_kbd_fallback = False    # Disabled by default in Gaming Rooms (C3); opt-in P1 only
         self._gpu_prof = None
         self._watch_gen = 0
+        self._relocate_gen = 0
+        self._tearing_down = False
         self._tracked_pids = set()
         self._tracked_procs = {}    # pid -> (exe_name_lower, create_time) for M1 PID-reuse protection
         self._tracked_hwnds = set()
@@ -485,7 +490,7 @@ class GamingRoomManager:
 
         # Players: device_id -> dict
         self.players = {}
-        # Active WebSocket rumble listeners: device_id -> callable(large, small)
+        # Active WebSocket rumble listeners: device_id -> list of callable(large, small) (ref-counted for dual WS!)
         self._rumble_sinks = {}
         # Active WebSocket room event listeners: conn_id -> callable(event_dict)
         self._event_sinks = {}
@@ -520,30 +525,45 @@ class GamingRoomManager:
         return 'monitor:0'
 
     def _on_slot_rumble(self, slot, large_motor, small_motor):
-        target_sink = None
+        target_sinks = []
         with self.lock:
             for dev_id, p in self.players.items():
                 if p.get('seat') == slot:
-                    target_sink = self._rumble_sinks.get(dev_id)
+                    sinks = self._rumble_sinks.get(dev_id) or []
+                    if sinks:
+                        target_sinks = [sinks[-1]]  # Deliver once to latest live socket for this player
                     break
-        if target_sink is not None:
+        for fn in target_sinks:
             try:
-                target_sink(large_motor, small_motor)
+                fn(large_motor, small_motor)
             except Exception:
                 pass
 
     def register_rumble_sink(self, device_id, sink_fn):
-        if not device_id:
+        if not device_id or sink_fn is None:
             return
+        did = str(device_id)
         with self.lock:
-            self._rumble_sinks[str(device_id)] = sink_fn
+            lst = self._rumble_sinks.setdefault(did, [])
+            if sink_fn not in lst:
+                lst.append(sink_fn)
 
     def unregister_rumble_sink(self, device_id, sink_fn=None):
         if not device_id:
             return
+        did = str(device_id)
         with self.lock:
-            if sink_fn is None or self._rumble_sinks.get(str(device_id)) is sink_fn:
-                self._rumble_sinks.pop(str(device_id), None)
+            if sink_fn is None:
+                self._rumble_sinks.pop(did, None)
+            else:
+                lst = self._rumble_sinks.get(did)
+                if lst:
+                    try:
+                        lst.remove(sink_fn)
+                    except ValueError:
+                        pass
+                    if not lst:
+                        self._rumble_sinks.pop(did, None)
 
     def register_event_sink(self, conn_id, sink_fn):
         with self.lock:
@@ -865,15 +885,20 @@ class GamingRoomManager:
     def set_room_config(self, monitor=None, max_slots=None, mode=None, locked_no_touch=None,
                         game_path=None, game_name=None, remote_gpu_boost=None, swap_primary_display=None):
         evicted_slots = []
+        switched_to_vm = False
         with self.lock:
             if not self.active:
                 raise ValueError('No active Gaming Room')
+            prev_mon = self.monitor
             if mode is not None:
                 self.mode = 'single' if str(mode).lower() == 'single' else 'multiplayer'
                 if self.mode == 'single':
                     self.max_slots = 1
             if monitor is not None and (str(monitor).startswith('monitor:') or str(monitor) == 'vm:gaming'):
                 self.monitor = str(monitor)
+                if self.monitor == 'vm:gaming' and prev_mon != 'vm:gaming':
+                    switched_to_vm = True
+                    self.controllers_ready = False
             if max_slots is not None:
                 self.max_slots = 1 if self.mode == 'single' else max(1, min(4, int(max_slots)))
             evicted_slots = self._evict_seats_above_limit_unlocked()
@@ -891,7 +916,10 @@ class GamingRoomManager:
                 self.game_name = str(game_name).strip()[:80]
             snap = self.snapshot()
         for old_slot in evicted_slots:
-            self.pool.reset_slot(old_slot)
+            with self._dispatch_locks[old_slot]:
+                self.pool.reset_slot(old_slot)
+        if switched_to_vm:
+            self.pool.unplug_all()
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return {'ok': True, 'room': snap}
 
@@ -903,7 +931,8 @@ class GamingRoomManager:
             self.max_slots = n
             evicted_slots = self._evict_seats_above_limit_unlocked()
         for old_slot in evicted_slots:
-            self.pool.reset_slot(old_slot)
+            with self._dispatch_locks[old_slot]:
+                self.pool.reset_slot(old_slot)
         res = self.pool.prepare_slots(n)
         with self.lock:
             self.controllers_ready = bool(res.get('xinput_ready'))
@@ -911,7 +940,17 @@ class GamingRoomManager:
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
         return res
 
-    def launch_and_start(self, game_path='', game_name=''):
+    @staticmethod
+    def _parse_monitor_idx(mon_str, default=0):
+        s = str(mon_str or '').strip()
+        if s.startswith('monitor:'):
+            try:
+                return max(0, int(s.split(':', 1)[1]))
+            except ValueError:
+                return int(default)
+        return int(default)
+
+    def launch_and_start(self, game_path='', game_name='', arguments='', working_dir=''):
         """Validate game path first (F7), prepare controllers, launch onto target monitor with strict ownership (M1)."""
         with self.lock:
             if not self.active:
@@ -919,7 +958,7 @@ class GamingRoomManager:
             prev_state = self.state
             gp = str(game_path or self.game_path or '').strip()
             gn = str(game_name or self.game_name or (Path(gp).stem if gp else '')).strip()
-            target_mon_idx = int(self.monitor.split(':', 1)[1]) if ':' in self.monitor else 0
+            target_mon_idx = self._parse_monitor_idx(self.monitor, default=0)
             slots_needed = self.max_slots
 
         # F7: Validate game path & resolved shortcut BEFORE mutating state, display, or GPU profile!
@@ -939,6 +978,15 @@ class GamingRoomManager:
                     except OSError:
                         need_auth = True
                     if need_auth:
+                        # Clear any stale conflicting SMB session first (prevents Error 1219)
+                        try:
+                            subprocess.run(
+                                ['net', 'use', share_root, '/delete', '/y'],
+                                capture_output=True, text=True, timeout=4,
+                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000),
+                            )
+                        except Exception:
+                            pass
                         for user_fmt in (f'{parts[0]}\\vmshare', 'vmshare'):
                             try:
                                 r_net = subprocess.run(
@@ -1003,8 +1051,8 @@ class GamingRoomManager:
                 if os.name == 'nt':
                     ext = p.suffix.lower()
                     resolved_target = meta.get('target') or ''
-                    resolved_cwd = meta.get('working_dir') or str(p.parent)
-                    resolved_args = meta.get('arguments') or ''
+                    resolved_cwd = str(working_dir or meta.get('working_dir') or str(p.parent))
+                    resolved_args = str(arguments or meta.get('arguments') or '')
                     proc = None
                     if ext == '.lnk' and resolved_target and Path(resolved_target).is_file() and Path(resolved_target).suffix.lower() == '.exe':
                         import shlex as _shlex
@@ -1016,7 +1064,10 @@ class GamingRoomManager:
                         os.startfile(str(p))
                         proc_pid = 0
                     else:
-                        proc = _spawn_external_game_isolated([str(p)], cwd=str(p.parent))
+                        import shlex as _shlex
+                        argv = [str(p)] + (_shlex.split(resolved_args, posix=False) if resolved_args else [])
+                        cwd = resolved_cwd if Path(resolved_cwd).is_dir() else str(p.parent)
+                        proc = _spawn_external_game_isolated(argv, cwd=cwd)
                         proc_pid = proc.pid
                     if proc_pid:
                         def _audit_child_dlls(pid_chk=proc_pid):
@@ -1029,7 +1080,9 @@ class GamingRoomManager:
                     with self.lock:
                         self.game_pid = proc_pid
                         self._watch_gen += 1
+                        self._relocate_gen += 1
                         my_watch_gen = self._watch_gen
+                        my_relocate_gen = self._relocate_gen
                         self._tracked_pids = {proc_pid} if proc_pid else set()
                         self._tracked_procs = ({proc_pid: _get_process_identity(proc_pid)} if proc_pid else {})
                         self._tracked_hwnds = set()
@@ -1061,13 +1114,13 @@ class GamingRoomManager:
                         deadline = time.monotonic() + 45.0
                         moved_hwnds = {}
                         last_move_at = 0.0
-                        while time.monotonic() < deadline and self._watch_gen == my_watch_gen:
+                        while time.monotonic() < deadline and self._relocate_gen == my_relocate_gen:
                             time.sleep(0.45)
-                            if self._watch_gen != my_watch_gen:
+                            if self._relocate_gen != my_relocate_gen:
                                 return
                             mons_now = self._list_monitors() or []
                             with self.lock:
-                                cur_mon_idx = int(self.monitor.split(':', 1)[1]) if ':' in self.monitor else target_mon_idx
+                                cur_mon_idx = self._parse_monitor_idx(self.monitor, default=target_mon_idx)
                             target_mon = mons_now[cur_mon_idx] if 0 <= cur_mon_idx < len(mons_now) else (mons_now[0] if mons_now else None)
                             if target_mon is None:
                                 continue
@@ -1235,7 +1288,7 @@ class GamingRoomManager:
         with self.lock:
             mon_str = str(monitor or self.monitor or 'monitor:1')
             if not mon_str.startswith('monitor:'):
-                mon_str = self.monitor or 'monitor:1'
+                mon_str = self.monitor if str(self.monitor or '').startswith('monitor:') else 'monitor:1'
             gn = self.game_name or ''
             gpid = self.game_pid or 0
             tracked_pids = set(self._tracked_pids)
@@ -1244,9 +1297,9 @@ class GamingRoomManager:
             tracked_hwnds = set(self._tracked_hwnds)
             tracked_exe_low = str(self._tracked_exe or '').strip().lower()
             do_swap = self.swap_primary_display if swap_primary is None else bool(swap_primary)
-            # Cancel any stale launch relocation loop so it never yanks the window back (M2)
-            self._watch_gen += 1
-        target_mon_idx = int(mon_str.split(':', 1)[1]) if ':' in mon_str else 1
+            # Cancel ONLY stale launch relocation loop — keep _watch_game_exit alive for auto-restore!
+            self._relocate_gen += 1
+        target_mon_idx = self._parse_monitor_idx(mon_str, default=1)
         if os.name == 'nt' and target_mon_idx > 0 and do_swap:
             try:
                 import fast_capture as _fc
@@ -1422,13 +1475,16 @@ class GamingRoomManager:
 
     def end_room(self):
         with self.lock:
+            self._tearing_down = True
             self.active = False
             self.state = 'idle'
+            self.monitor = self._pick_default_monitor()
             self.controllers_ready = False
             self.players.clear()
             self._rumble_sinks.clear()
             self.game_pid = 0
             self._watch_gen += 1
+            self._relocate_gen += 1
             self._tracked_pids.clear()
             self._tracked_procs.clear()
             self._tracked_hwnds.clear()
@@ -1436,10 +1492,14 @@ class GamingRoomManager:
             self._last_gp_seq.clear()
             for s_k in self._seat_gen:
                 self._seat_gen[s_k] += 1
-        for s_k in (1, 2, 3, 4):
-            with self._dispatch_locks[s_k]:
-                pass
-        self.pool.unplug_all()
+        try:
+            for s_k in (1, 2, 3, 4):
+                with self._dispatch_locks[s_k]:
+                    pass
+            self.pool.unplug_all()
+        finally:
+            with self.lock:
+                self._tearing_down = False
         if os.name == 'nt':
             try:
                 import fast_capture as _fc
@@ -1485,14 +1545,21 @@ class GamingRoomManager:
         epoch = int(raw_epoch) & 0xFFFFFFFF if raw_epoch is not None else None
         now_mono = time.monotonic()
         with self.lock:
+            if self._tearing_down:
+                return {'ok': True, 'seat': 0, 'tearing_down': True}
             room_active = self.active
             allow_kbd = (not room_active) or (self.mode == 'single' and self.allow_kbd_fallback)
             if room_active:
                 p = self.players.get(did)
                 if p is None and is_admin and did:
-                    # Auto-seat host/admin if they open a monitor stream while a Gaming Room is active
+                    # Auto-seat host/admin if they open a monitor stream while a Gaming Room is active.
+                    # In single-player mode, if generic 'admin' placeholder holds Seat 1, transfer Seat 1 to this paired admin device!
                     taken = {int(v.get('seat', 0)) for v in self.players.values() if int(v.get('seat', 0)) > 0}
                     free_seat = next((s for s in range(1, self.max_slots + 1) if s not in taken), 0)
+                    if free_seat == 0 and self.max_slots == 1 and 'admin' in self.players and did != 'admin':
+                        if int(self.players['admin'].get('seat', 0)) == 1:
+                            self.players['admin']['seat'] = 0
+                            free_seat = 1
                     p = {
                         'id': did,
                         'name': 'Host (Admin)',
@@ -1545,26 +1612,37 @@ class GamingRoomManager:
                             return {'ok': True, 'seat': seat, 'stale': True}
                 self._last_gp_seq[sk] = (epoch, seq, now_mono)
         with self._dispatch_locks[seat]:
-            # Re-verify seat ownership & generation inside dispatch lock so no post-swap input lands (C4)
+            # Re-verify seat ownership & generation inside dispatch lock so no post-swap/post-end input lands (C4)
             with self.lock:
-                if self._seat_gen.get(seat, 0) != sgen:
+                if self._tearing_down or self._seat_gen.get(seat, 0) != sgen:
                     return {'ok': True, 'seat': seat, 'stale_seat': True}
                 if self.active:
                     p_now = self.players.get(did)
                     if p_now is None or int(p_now.get('seat', 0)) != seat:
                         return {'ok': True, 'seat': seat, 'stale_seat': True}
-            if hasattr(self.pool, 'allow_kbd_fallback'):
-                self.pool.allow_kbd_fallback = allow_kbd
-            return self.pool.apply_slot_state(
-                seat,
-                buttons=msg.get('buttons', 0),
-                lx=msg.get('lx', 0.0),
-                ly=msg.get('ly', 0.0),
-                rx=msg.get('rx', 0.0),
-                ry=msg.get('ry', 0.0),
-                lt=msg.get('lt', 0.0),
-                rt=msg.get('rt', 0.0),
-            )
+            try:
+                return self.pool.apply_slot_state(
+                    seat,
+                    buttons=msg.get('buttons', 0),
+                    lx=msg.get('lx', 0.0),
+                    ly=msg.get('ly', 0.0),
+                    rx=msg.get('rx', 0.0),
+                    ry=msg.get('ry', 0.0),
+                    lt=msg.get('lt', 0.0),
+                    rt=msg.get('rt', 0.0),
+                    allow_kbd_fallback=allow_kbd,
+                )
+            except TypeError:
+                return self.pool.apply_slot_state(
+                    seat,
+                    buttons=msg.get('buttons', 0),
+                    lx=msg.get('lx', 0.0),
+                    ly=msg.get('ly', 0.0),
+                    rx=msg.get('rx', 0.0),
+                    ry=msg.get('ry', 0.0),
+                    lt=msg.get('lt', 0.0),
+                    rt=msg.get('rt', 0.0),
+                )
 
     def snapshot(self, for_device_id=''):
         with self.lock:

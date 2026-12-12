@@ -29,8 +29,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 652
-APK_VERSION_NAME = '6.0.0-alpha53'
+APK_VERSION_CODE = 653
+APK_VERSION_NAME = '6.0.0-alpha54'
 _WOL_CACHE = None
 
 
@@ -3941,21 +3941,29 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/ws/stream':
                 self._check_origin()
-                if q.get('target', [''])[0] == 'vm:gaming':
-                    rm_vm = c.gaming()
+                rm_vm = c.gaming()
+                is_buddy_only_vm = self.has_perm('gaming_buddy') and not self.has_perm('pc_control') and not self.has_perm('admin')
+                wants_vm = (q.get('target', [''])[0] == 'vm:gaming') or (
+                    is_buddy_only_vm and bool(getattr(rm_vm, 'active', False)) and getattr(rm_vm, 'monitor', '') == 'vm:gaming'
+                )
+                if wants_vm:
                     buddy_vm_ok = self.has_perm('gaming_buddy') and bool(getattr(rm_vm, 'active', False)) and getattr(rm_vm, 'monitor', '') == 'vm:gaming'
                     if not ((self.has_perm('admin') and c.remote) or buddy_vm_ok):
                         self.send(403, {'error': 'VM streaming requires admin + desktop sharing or an active Gaming VM invite'})
                         return
                     try:
-                        ok_vm, err_vm = c.vm().proxy_websocket(self.connection, path, u.query, self.headers)
+                        vm_q = u.query if 'target=' in (u.query or '') else ((u.query + '&' if u.query else '') + 'target=vm%3Agaming')
+                        ok_vm, err_vm = c.vm().proxy_websocket(self.connection, path, vm_q, self.headers)
                         if not ok_vm:
                             try:
                                 self.send(503, {'error': err_vm or 'Gaming VM unavailable'})
                             except Exception:
                                 pass
-                    except OSError:
-                        pass
+                    except OSError as exc_vm:
+                        try:
+                            self.send(503, {'error': f'Gaming VM proxy error: {exc_vm}'})
+                        except Exception:
+                            pass
                     finally:
                         closed.set()
                         with c.lock:
@@ -3969,22 +3977,29 @@ class Handler(BaseHTTPRequestHandler):
                 finally:
                     closed.set()
                     c.release_stream_input(self.connection)
-                    try:
-                        dev_key = self.device_id or ('admin' if self.has_perm('admin') else '')
-                        rm = c.gaming()
-                        seat = rm.seat_for_device(dev_key)
-                        if seat > 0:
-                            _gp().reset(slot=seat)
-                    except Exception:
-                        pass
+                    dev_key_fin = self.device_id or ('admin' if self.has_perm('admin') else '')
                     with c.lock:
                         c.stream_sessions.pop(self.connection, None)
                         if hasattr(c, 'stream_meta'):
                             c.stream_meta.pop(self.connection, None)
+                        other_same_dev = any(
+                            (oc is not self.connection) and not ocl.is_set()
+                            and ((getattr(c, 'stream_meta', {}).get(oc) or {}).get('dev_key') == dev_key_fin)
+                            for oc, ocl in list(c.stream_sessions.items())
+                        )
                         still_fullscreen = any(
-                            (m or {}).get('quality') in ('720', '900', '1080', '1080u')
+                            (m or {}).get('quality') in ('720', '900', '1080', '1080u') and not (m or {}).get('control_only')
                             for m in getattr(c, 'stream_meta', {}).values()
                         )
+                    # Only reset player's gamepad slot when their LAST stream socket closes (never on Video WS hiccup while Control WS stays alive!)
+                    if not other_same_dev:
+                        try:
+                            rm = c.gaming()
+                            seat = rm.seat_for_device(dev_key_fin)
+                            if seat > 0:
+                                _gp().reset(slot=seat)
+                        except Exception:
+                            pass
                     if not still_fullscreen:
                         try:
                             _audio().restore_pc_speaker()
@@ -3993,11 +4008,25 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/ws/audio':
                 self._check_origin()
-                if q.get('target', [''])[0] == 'vm:gaming' or (getattr(c.gaming(), 'monitor', '') == 'vm:gaming' and not q.get('target', [''])[0].startswith('monitor:')):
+                rm_vm_a = c.gaming()
+                vm_room_active = bool(getattr(rm_vm_a, 'active', False)) and getattr(rm_vm_a, 'monitor', '') == 'vm:gaming'
+                if q.get('target', [''])[0] == 'vm:gaming' or (vm_room_active and not q.get('target', [''])[0].startswith('monitor:')):
+                    buddy_vm_ok = self.has_perm('gaming_buddy') and vm_room_active
+                    if not ((self.has_perm('admin') and c.remote) or buddy_vm_ok):
+                        self.send(403, {'error': 'VM audio requires admin + desktop sharing or an active Gaming VM invite'})
+                        return
                     try:
-                        c.vm().proxy_websocket(self.connection, path, u.query, self.headers)
-                    except OSError:
-                        pass
+                        ok_va, err_va = c.vm().proxy_websocket(self.connection, path, u.query, self.headers)
+                        if not ok_va:
+                            try:
+                                self.send(503, {'error': err_va or 'Gaming VM audio unavailable'})
+                            except Exception:
+                                pass
+                    except OSError as exc_va:
+                        try:
+                            self.send(503, {'error': f'Gaming VM audio proxy error: {exc_va}'})
+                        except Exception:
+                            pass
                     finally:
                         closed.set()
                         with c.lock:
@@ -4687,14 +4716,21 @@ class Handler(BaseHTTPRequestHandler):
                         raw_gp = str(b.get('game_path') or rm.game_path or '').strip()
                         raw_gn = str(b.get('game_name') or rm.game_name or '').strip()
                         resolved_gp = raw_gp
+                        resolved_args = str(b.get('arguments') or '').strip()
+                        resolved_cwd = str(b.get('working_dir') or '').strip()
                         if raw_gp and Path(raw_gp).is_file():
                             try:
                                 meta = rm._catalog().resolve_shortcut(raw_gp)
                                 if meta.get('target'):
                                     resolved_gp = str(meta['target'])
+                                if not resolved_args and meta.get('arguments'):
+                                    resolved_args = str(meta['arguments'])
+                                if not resolved_cwd and meta.get('working_dir'):
+                                    resolved_cwd = str(meta['working_dir'])
                             except Exception:
                                 pass
                         vm_gp = c.vm().translate_for_live_vm(resolved_gp)
+                        vm_cwd = c.vm().translate_for_live_vm(resolved_cwd) if resolved_cwd else ''
                         # Open & launch directly inside VM (monitor:0 = VM's RTX 3050 1080p60 Virtual Display!)
                         c.vm().proxy_http('POST', '/api/gaming/open', json.dumps({
                             'mode': rm.mode,
@@ -4706,6 +4742,8 @@ class Handler(BaseHTTPRequestHandler):
                         code_vm, raw_vm, _ = c.vm().proxy_http('POST', '/api/gaming/start', json.dumps({
                             'game_path': vm_gp,
                             'game_name': raw_gn,
+                            'arguments': resolved_args,
+                            'working_dir': vm_cwd,
                         }).encode('utf-8'), timeout=35.0)
                         with rm.lock:
                             rm.game_path = raw_gp or rm.game_path
@@ -4725,6 +4763,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(200, rm.launch_and_start(
                         game_path=b.get('game_path', ''),
                         game_name=b.get('game_name', ''),
+                        arguments=b.get('arguments', ''),
+                        working_dir=b.get('working_dir', ''),
                     ))
                     return
                 if path == '/api/gaming/move-to-monitor':
@@ -4738,11 +4778,14 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if path == '/api/gaming/close-game':
                     if getattr(rm, 'monitor', '') == 'vm:gaming':
-                        c.vm().proxy_http('POST', '/api/gaming/close-game', json.dumps({'end_session': bool(b.get('end_session', False))}).encode('utf-8'))
-                        with rm.lock:
-                            rm.state = 'lobby'
-                        if bool(b.get('end_session', False)):
+                        end_sess = bool(b.get('end_session', False))
+                        c.vm().proxy_http('POST', '/api/gaming/close-game', json.dumps({'end_session': end_sess}).encode('utf-8'))
+                        if end_sess:
+                            rm.end_room()
                             c.vm().schedule_auto_shutdown(delay_sec=4.0)
+                        else:
+                            with rm.lock:
+                                rm.state = 'lobby'
                         self.send(200, {'ok': True, 'room': rm.snapshot(for_device_id=dev_key), 'vm': c.vm().status()})
                         return
                     self.send(200, rm.close_active_game(end_session=bool(b.get('end_session', False))))
@@ -5153,27 +5196,38 @@ class Handler(BaseHTTPRequestHandler):
             pass
         self.close_connection = True
 
+        is_control_only = (q.get('mode', [''])[0].lower() == 'control')
         req_codec = q.get('codec', ['h264'])[0].lower()
         if req_codec == 'h265':
             req_codec = 'hevc'
         req_q = q.get('quality', ['1080'])[0]
         if req_q not in ('360', '720', '900', '1080', '1080u'):
             req_q = '1080'
-        req_fps = max(5, min(90, int(q.get('fps', ['30'])[0])))
+        try:
+            req_fps = max(5, min(90, int(q.get('fps', ['30'])[0])))
+        except (TypeError, ValueError):
+            req_fps = 30
+        dev_key_meta = self.device_id or ('admin' if self.has_perm('admin') else 'guest')
         # When a high-FPS fullscreen console connects, stop background 360p WebView thumbnail encoders
         # so 100% of GPU QSV & CPU stays dedicated to smooth 60 FPS video (zero 4-encoder traffic jam!).
         if not hasattr(c, 'stream_meta'):
             c.stream_meta = {}
         with c.lock:
-            c.stream_meta[self.connection] = {'quality': req_q, 'fps': req_fps}
+            c.stream_meta[self.connection] = {
+                'quality': 'control' if is_control_only else req_q,
+                'fps': 0 if is_control_only else req_fps,
+                'control_only': is_control_only,
+                'dev_key': dev_key_meta,
+            }
             has_active_hd = any(
                 (oc is not self.connection) and not ocl.is_set()
+                and not (c.stream_meta.get(oc) or {}).get('control_only')
                 and ((c.stream_meta.get(oc) or {}).get('quality') in ('720', '900', '1080', '1080u'))
                 and int((c.stream_meta.get(oc) or {}).get('fps', 0)) >= 30
                 for oc, ocl in list(c.stream_sessions.items())
             )
             rm_chk = c.gaming()
-            if req_q == '360' and (has_active_hd or (rm_chk.active and rm_chk.state == 'playing')):
+            if (not is_control_only) and req_q == '360' and (has_active_hd or (rm_chk.active and rm_chk.state == 'playing')):
                 # Never allow background 360p dashboard thumbnails to spin up while a 60 FPS console or game is active!
                 c.stream_meta.pop(self.connection, None)
                 try:
@@ -5184,7 +5238,7 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     pass
                 return
-            if req_q in ('720', '900', '1080', '1080u') and req_fps >= 30:
+            if (not is_control_only) and req_q in ('720', '900', '1080', '1080u') and req_fps >= 30:
                 for other_conn, other_closed in list(c.stream_sessions.items()):
                     if other_conn is self.connection:
                         continue

@@ -44,7 +44,11 @@ class VmGamingBridge:
         self.vm_name = str(vm_name or DEFAULT_VM_NAME)
         self.vm_port = int(vm_port or DEFAULT_VM_PORT)
         self._host_token_fn = host_token_fn
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._boot_cond = threading.Condition(self._lock)
+        self._boot_waiter_active = False
+        self._boot_gen = 0
+        self._saves_synced_gen = -1
         self._cache = {}
         self._cache_ts = 0.0
         self._booting = False
@@ -54,6 +58,8 @@ class VmGamingBridge:
         self._auto_shutdown_enabled = True
         self._idle_shutdown_sec = 45.0
         self._governor_proc = None
+        self._vswitch_ip_cache = ''
+        self._vswitch_ip_ts = 0.0
         try:
             import vm_governor as _vmg
             self._orchestrator = _vmg.DualOsResourceOrchestrator(vm_name=self.vm_name)
@@ -92,8 +98,9 @@ class VmGamingBridge:
     def status(self, force=False):
         """Return live (2s-cached) VM availability, power state, IP, RAM, and FarmBot readiness."""
         now = time.monotonic()
-        if not force and self._cache and (now - self._cache_ts) < 2.0:
-            return dict(self._cache)
+        with self._lock:
+            if not force and self._cache and (now - self._cache_ts) < 2.0:
+                return dict(self._cache)
 
         info = {
             'target': VM_TARGET_ID,
@@ -114,7 +121,7 @@ class VmGamingBridge:
                 f"$vm = Get-VM -Name '{self.vm_name}' -ErrorAction SilentlyContinue; "
                 "if (-not $vm) { Write-Output '{}'; exit 0 }; "
                 "$ip = (Get-VMNetworkAdapter -VMName $vm.Name -ErrorAction SilentlyContinue).IPAddresses | "
-                "Where-Object { $_ -match '^\\d+\\.\\d+\\.\\d+\\.\\d+$' } | Select-Object -First 1; "
+                "Where-Object { $_ -match '^\\d+\\.\\d+\\.\\d+\\.\\d+$' -and $_ -notlike '169.254.*' } | Select-Object -First 1; "
                 "@{ state=[string]$vm.State; ram_gb=[math]::Round($vm.MemoryStartup/1GB, 2); ip=[string]$ip } | ConvertTo-Json -Compress"
             )
             ok, out = self._run_ps(ps, timeout=6)
@@ -142,8 +149,9 @@ class VmGamingBridge:
         if self._orchestrator is not None:
             info['orchestrator'] = self._orchestrator.snapshot()
 
-        self._cache = dict(info)
-        self._cache_ts = time.monotonic()
+        with self._lock:
+            self._cache = dict(info)
+            self._cache_ts = time.monotonic()
         return info
 
     def _start_memory_governor(self):
@@ -214,10 +222,35 @@ class VmGamingBridge:
             return {'ok': False, 'error': f"Hyper-V VM '{self.vm_name}' is not installed", 'status': st}
         if st.get('state') == 'Running' and st.get('farmbot_ready'):
             self._start_memory_governor()
+            with self._lock:
+                need_sync = (self._saves_synced_gen != self._boot_gen)
+                cur_gen = self._boot_gen
+            if need_sync:
+                self.sync_saves_host_to_vm()
+                with self._lock:
+                    self._saves_synced_gen = cur_gen
             return {'ok': True, 'already_running': True, 'ip': st['ip'], 'status': st}
 
-        with self._lock:
+        # Single-flight boot coordination: concurrent Video/Control/Audio WS requests share ONE boot/repair pass!
+        with self._boot_cond:
+            if self._boot_waiter_active and wait_ready:
+                deadline_w = time.monotonic() + float(timeout_sec)
+                while self._boot_waiter_active:
+                    rem = deadline_w - time.monotonic()
+                    if rem <= 0:
+                        break
+                    self._boot_cond.wait(timeout=min(1.0, rem))
+                cur = self.status(force=True)
+                return {
+                    'ok': bool(cur.get('farmbot_ready')),
+                    'ip': cur.get('ip', ''),
+                    'error': '' if cur.get('farmbot_ready') else (self._last_error or 'Gaming VM not ready'),
+                    'status': cur,
+                }
             st = self.status(force=True)
+            if st.get('state') == 'Running' and st.get('farmbot_ready'):
+                self._start_memory_governor()
+                return {'ok': True, 'already_running': True, 'ip': st['ip'], 'status': st}
             if st.get('state') == 'Off':
                 free_gb = self._host_free_ram_gb()
                 # Strictly preserve >= 1.5-2.5 GB free physical RAM for Host Windows + VS Code + DWM + Audio/Wi-Fi DPCs!
@@ -226,6 +259,7 @@ class VmGamingBridge:
                     return {'ok': False, 'error': self._last_error, 'status': st}
                 self._booting = True
                 self._boot_started = time.monotonic()
+                self._boot_gen += 1
                 self._last_error = ''
                 # Microsoft GPU-P requires STATIC RAM (DynamicMemoryEnabled=$false).
                 # Scale static VM RAM smoothly to available host headroom (VM uses its 12 GB NVMe pagefile for game overflow).
@@ -250,62 +284,192 @@ class VmGamingBridge:
                     self._booting = False
                     self._last_error = out or 'Failed to start FarmBotGamingVM'
                     return {'ok': False, 'error': self._last_error, 'status': self.status(force=True)}
+            if wait_ready:
+                self._boot_waiter_active = True
 
         self._start_memory_governor()
         if not wait_ready:
             return {'ok': True, 'booting': True, 'status': self.status(force=True)}
 
-        deadline = time.monotonic() + float(timeout_sec)
-        repaired_cfg = False
-        while time.monotonic() < deadline:
-            cur = self.status(force=True)
-            if cur.get('state') == 'Running' and cur.get('farmbot_ready'):
-                self._booting = False
-                return {'ok': True, 'ip': cur['ip'], 'status': cur}
-            # Self-heal VM config.json ('instances': []), Private firewall profile, and latest gaming_room.py once IP appears
-            if cur.get('state') == 'Running' and cur.get('ip') and not repaired_cfg:
-                repaired_cfg = True
-                gr_local = str(Path(__file__).resolve().parent / 'gaming_room.py')
-                tok_esc = self._auth_token().replace("'", "''")
-                fix_ps = (
-                    "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
-                    "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
-                    f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
-                    "if ($s) { "
-                    f"if (Test-Path '{gr_local}') {{ Copy-Item -Path '{gr_local}' -Destination 'C:\\FarmBot5\\gaming_room.py' -ToSession $s -Force -ErrorAction SilentlyContinue }}; "
-                    f"Invoke-Command -Session $s -ErrorAction SilentlyContinue -ArgumentList '{tok_esc}' -ScriptBlock {{ param($htok) "
-                    "Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue; "
-                    "Get-PnpDevice -Class Display -FriendlyName 'Microsoft Hyper-V Video' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' } | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue; "
-                    "$p = 'C:\\FarmBot5\\vm_data\\config.json'; "
-                    "if (-not (Test-Path $p) -or ((Get-Content $p -Raw -ErrorAction SilentlyContinue) -notmatch '\"instances\"')) { "
-                    "Set-Content -Path $p -Value '{\"instances\":[],\"adb\":\"adb\"}' -Encoding UTF8 }; "
-                    "$hp = 'C:\\FarmBot5\\vm_data\\farmbot5_host.json'; "
-                    "$hraw = (Get-Content $hp -Raw -ErrorAction SilentlyContinue); "
-                    "$needHost = (-not $hraw) -or ($hraw -notmatch '\"token\"') -or ($htok -and $hraw -notmatch [regex]::Escape($htok)); "
-                    "if ($needHost -and $htok) { "
-                    "  $obj = @{ token=$htok; remote_desktop=$true; cloudflare_enabled=$false; pc_name='FarmBotGamingVM' } | ConvertTo-Json; "
-                    "  Set-Content -Path $hp -Value $obj -Encoding UTF8 } }; "
-                    "Remove-PSSession $s -ErrorAction SilentlyContinue }"
-                )
-                self._run_ps(fix_ps, timeout=12)
-            time.sleep(1.5)
+        try:
+            deadline = time.monotonic() + float(timeout_sec)
+            repaired_cfg = False
+            while time.monotonic() < deadline:
+                cur = self.status(force=True)
+                if cur.get('state') == 'Running' and cur.get('farmbot_ready'):
+                    self._booting = False
+                    with self._lock:
+                        need_sync = (self._saves_synced_gen != self._boot_gen)
+                        cur_gen = self._boot_gen
+                    if need_sync:
+                        self.sync_saves_host_to_vm()
+                        with self._lock:
+                            self._saves_synced_gen = cur_gen
+                    return {'ok': True, 'ip': cur['ip'], 'status': cur}
+                # Self-heal VM config.json ('instances': []), Private firewall profile, and latest gaming_room.py once IP appears
+                if cur.get('state') == 'Running' and cur.get('ip') and not repaired_cfg:
+                    repaired_cfg = True
+                    gr_local = str(Path(__file__).resolve().parent / 'gaming_room.py')
+                    tok_esc = self._auth_token().replace("'", "''")
+                    fix_ps = (
+                        "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
+                        "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
+                        f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
+                        "if ($s) { "
+                        f"if (Test-Path '{gr_local}') {{ Copy-Item -Path '{gr_local}' -Destination 'C:\\FarmBot5\\gaming_room.py' -ToSession $s -Force -ErrorAction SilentlyContinue }}; "
+                        f"Invoke-Command -Session $s -ErrorAction SilentlyContinue -ArgumentList '{tok_esc}' -ScriptBlock {{ param($htok) "
+                        "Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue; "
+                        "Get-PnpDevice -Class Display -FriendlyName 'Microsoft Hyper-V Video' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' } | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue; "
+                        "$p = 'C:\\FarmBot5\\vm_data\\config.json'; "
+                        "if (-not (Test-Path $p) -or ((Get-Content $p -Raw -ErrorAction SilentlyContinue) -notmatch '\"instances\"')) { "
+                        "Set-Content -Path $p -Value '{\"instances\":[],\"adb\":\"adb\"}' -Encoding UTF8 }; "
+                        "$hp = 'C:\\FarmBot5\\vm_data\\farmbot5_host.json'; "
+                        "$hraw = (Get-Content $hp -Raw -ErrorAction SilentlyContinue); "
+                        "$needHost = (-not $hraw) -or ($hraw -notmatch '\"token\"') -or ($htok -and $hraw -notmatch [regex]::Escape($htok)); "
+                        "if ($needHost -and $htok) { "
+                        "  $obj = @{ token=$htok; remote_desktop=$true; cloudflare_enabled=$false; pc_name='FarmBotGamingVM' } | ConvertTo-Json; "
+                        "  Set-Content -Path $hp -Value $obj -Encoding UTF8 } }; "
+                        "Remove-PSSession $s -ErrorAction SilentlyContinue }"
+                    )
+                    self._run_ps(fix_ps, timeout=12)
+                time.sleep(1.5)
 
-        self._booting = False
-        cur = self.status(force=True)
-        return {
-            'ok': bool(cur.get('farmbot_ready')),
-            'ip': cur.get('ip', ''),
-            'error': '' if cur.get('farmbot_ready') else 'VM booted, waiting for FarmBot5 service inside VM',
-            'status': cur,
-        }
+            self._booting = False
+            cur = self.status(force=True)
+            return {
+                'ok': bool(cur.get('farmbot_ready')),
+                'ip': cur.get('ip', ''),
+                'error': '' if cur.get('farmbot_ready') else 'VM booted, waiting for FarmBot5 service inside VM',
+                'status': cur,
+            }
+        finally:
+            with self._boot_cond:
+                self._boot_waiter_active = False
+                self._boot_cond.notify_all()
+
+    @staticmethod
+    def _save_sync_pairs():
+        """Host <-> VM game save profile directory mappings (saves ONLY — excludes 600MB+ shader caches!)."""
+        hp = os.environ.get('USERPROFILE') or str(Path.home())
+        roam = os.environ.get('APPDATA') or str(Path(hp) / 'AppData' / 'Roaming')
+        loc = os.environ.get('LOCALAPPDATA') or str(Path(hp) / 'AppData' / 'Local')
+        vm_u = r'C:\Users\gamibg'
+        return [
+            (os.path.join(roam, 'EldenRing'), os.path.join(vm_u, r'AppData\Roaming\EldenRing')),
+            (os.path.join(roam, 'Goldberg SteamEmu Saves'), os.path.join(vm_u, r'AppData\Roaming\Goldberg SteamEmu Saves')),
+            (os.path.join(roam, 'Goldberg SocialClub Emu Saves'), os.path.join(vm_u, r'AppData\Roaming\Goldberg SocialClub Emu Saves')),
+            (os.path.join(roam, 'Goldberg UplayEmu Saves'), os.path.join(vm_u, r'AppData\Roaming\Goldberg UplayEmu Saves')),
+            (os.path.join(roam, 'GSE Saves'), os.path.join(vm_u, r'AppData\Roaming\GSE Saves')),
+            (os.path.join(loc, 'b1', 'Saved', 'SaveGames'), os.path.join(vm_u, r'AppData\Local\b1\Saved\SaveGames')),
+            (os.path.join(hp, 'Saved Games', 'kingdomcome2', 'saves'), os.path.join(vm_u, r'Saved Games\kingdomcome2\saves')),
+            (r'C:\Users\Public\Documents\OnlineFix', r'C:\Users\Public\Documents\OnlineFix'),
+            (r'C:\Users\Public\Documents\EMPRESS', r'C:\Users\Public\Documents\EMPRESS'),
+        ]
+
+    def sync_saves_host_to_vm(self):
+        """Sync Host game save profiles into VM local NVMe before gaming (newer-only, zero admin, 5 GB/s local NVMe!)."""
+        if os.name != 'nt':
+            return {'ok': False, 'synced': 0}
+        pairs = [(h, v) for h, v in self._save_sync_pairs() if os.path.isdir(h)]
+        if not pairs:
+            return {'ok': True, 'synced': 0}
+        arr_lit = ','.join(f"@('{h.replace(chr(39), chr(39)*2)}','{v.replace(chr(39), chr(39)*2)}')" for h, v in pairs)
+        ps = (
+            "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
+            "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
+            f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
+            "if (-not $s) { Write-Output 'NO_SESSION'; exit 1 }; "
+            "$cnt = 0; $toCopy = @(); $dirs = New-Object System.Collections.Generic.HashSet[string]; "
+            f"$pairs = @({arr_lit}); "
+            "$vRoots = @($pairs | ForEach-Object { $_[1] }); "
+            "$allVmTimes = Invoke-Command -Session $s -ArgumentList (,$vRoots) -ScriptBlock { param($roots) "
+            "  $m = @{}; foreach ($vd in $roots) { if (Test-Path $vd) { Get-ChildItem -Path $vd -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $m[$_.FullName.ToLower()] = $_.LastWriteTimeUtc.Ticks } } }; $m }; "
+            "foreach ($pair in $pairs) { "
+            "  $hDir = $pair[0]; $vDir = $pair[1]; "
+            "  $files = Get-ChildItem -Path $hDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -notin @('.bak','.farmbot_backup','.log','.tmp') -and $_.Name -notlike '*.farmbot_backup' -and $_.Length -lt 41943040 }; "
+            "  foreach ($f in $files) { "
+            "    $rel = $f.FullName.Substring($hDir.Length).TrimStart('\\'); "
+            "    $dst = Join-Path $vDir $rel; "
+            "    $vTick = if ($allVmTimes -and $allVmTimes.ContainsKey($dst.ToLower())) { [long]$allVmTimes[$dst.ToLower()] } else { 0 }; "
+            "    if ($f.LastWriteTimeUtc.Ticks -gt ($vTick + 20000000)) { "
+            "      [void]$dirs.Add((Split-Path $dst -Parent)); "
+            "      $toCopy += ,@($f.FullName, $dst) "
+            "    } "
+            "  } "
+            "}; "
+            "if ($dirs.Count -gt 0) { "
+            "  $dArr = @($dirs); "
+            "  Invoke-Command -Session $s -ArgumentList (,$dArr) -ScriptBlock { param($dl) foreach ($d in $dl) { New-Item -ItemType Directory -Path $d -Force | Out-Null } } "
+            "}; "
+            "foreach ($item in $toCopy) { "
+            "  Copy-Item -Path $item[0] -Destination $item[1] -ToSession $s -Force -ErrorAction SilentlyContinue; "
+            "  $cnt++ "
+            "}; "
+            "Remove-PSSession $s -ErrorAction SilentlyContinue; "
+            "Write-Output \"SYNCED=$cnt\""
+        )
+        ok, out = self._run_ps(ps, timeout=45)
+        cnt = 0
+        if 'SYNCED=' in out:
+            try:
+                cnt = int(out.split('SYNCED=')[-1].splitlines()[0].strip())
+            except Exception:
+                cnt = 0
+        return {'ok': ok, 'synced': cnt, 'detail': out}
+
+    def sync_saves_vm_to_host(self):
+        """Sync newer game save progress from VM back to Host PC before shutdown (with safety .farmbot_backup!)."""
+        if os.name != 'nt':
+            return {'ok': False, 'synced': 0}
+        pairs = self._save_sync_pairs()
+        arr_lit = ','.join(f"@('{h.replace(chr(39), chr(39)*2)}','{v.replace(chr(39), chr(39)*2)}')" for h, v in pairs)
+        ps = (
+            "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
+            "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
+            f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
+            "if (-not $s) { Write-Output 'NO_SESSION'; exit 1 }; "
+            "$cnt = 0; "
+            f"$pairs = @({arr_lit}); "
+            "$vRoots = @($pairs | ForEach-Object { $_[1] }); "
+            "$allVmFiles = Invoke-Command -Session $s -ArgumentList (,$vRoots) -ScriptBlock { param($roots) "
+            "  $out = @(); foreach ($vd in $roots) { if (Test-Path $vd) { Get-ChildItem -Path $vd -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -notin @('.bak','.farmbot_backup','.log','.tmp') -and $_.Name -notlike '*.farmbot_backup' -and $_.Length -lt 41943040 } | ForEach-Object { $out += [PSCustomObject]@{ Root=$vd; Rel=$_.FullName.Substring($vd.Length).TrimStart('\\'); Full=$_.FullName; Ticks=$_.LastWriteTimeUtc.Ticks } } } }; $out }; "
+            "$rootMap = @{}; foreach ($pair in $pairs) { $rootMap[$pair[1]] = $pair[0] }; "
+            "foreach ($vf in $allVmFiles) { "
+            "  if (-not $vf -or -not $vf.Rel) { continue }; "
+            "  $hDir = $rootMap[$vf.Root]; if (-not $hDir) { continue }; "
+            "  $dst = Join-Path $hDir $vf.Rel; "
+            "  $hTick = if (Test-Path $dst) { (Get-Item $dst).LastWriteTimeUtc.Ticks } else { 0 }; "
+            "  if ([long]$vf.Ticks -gt ($hTick + 20000000)) { "
+            "    $dstDir = Split-Path $dst -Parent; New-Item -ItemType Directory -Path $dstDir -Force | Out-Null; "
+            "    if ((Test-Path $dst) -and ($dst -like '*.sl2')) { Copy-Item $dst ($dst + '.farmbot_backup') -Force -ErrorAction SilentlyContinue }; "
+            "    Copy-Item -Path $vf.Full -Destination $dst -FromSession $s -Force -ErrorAction SilentlyContinue; "
+            "    $cnt++ "
+            "  } "
+            "}; "
+            "Remove-PSSession $s -ErrorAction SilentlyContinue; "
+            "Write-Output \"SYNCED_BACK=$cnt\""
+        )
+        ok, out = self._run_ps(ps, timeout=45)
+        cnt = 0
+        if 'SYNCED_BACK=' in out:
+            try:
+                cnt = int(out.split('SYNCED_BACK=')[-1].splitlines()[0].strip())
+            except Exception:
+                cnt = 0
+        return {'ok': ok, 'synced': cnt, 'detail': out}
 
     def shutdown_vm(self, reason='manual'):
-        """Cleanly shut down FarmBotGamingVM so 100% of Pool B RAM + RTX 3050 returns to Host Pool A."""
+        """Sync game saves back to Host, then cleanly shut down FarmBotGamingVM so 100% RAM + RTX 3050 returns to Host."""
         self.cancel_auto_shutdown()
         self._stop_memory_governor()
         st = self.status(force=True)
         if not st.get('available') or st.get('state') == 'Off':
             return {'ok': True, 'already_off': True, 'status': st}
+        # Always pull back any newer VM save progress BEFORE powering off!
+        try:
+            self.sync_saves_vm_to_host()
+        except Exception:
+            pass
         ok, out = self._run_ps(
             f"Stop-VM -Name '{self.vm_name}' -ErrorAction SilentlyContinue; "
             f"$dl = (Get-Date).AddSeconds(25); "
@@ -320,13 +484,22 @@ class VmGamingBridge:
         return {'ok': ok, 'reason': reason, 'output': out, 'status': self.status(force=True)}
 
     def _host_vswitch_ip(self):
-        """Return Host's IPv4 on vEthernet (Default Switch) so VM can open UNC \\\\<ip>\\FarmBotGames directly."""
+        """Return Host's IPv4 on vEthernet (Default Switch) (30s cached) so VM can open UNC \\\\<ip>\\FarmBotGames directly."""
+        now = time.monotonic()
+        with self._lock:
+            if self._vswitch_ip_cache and (now - self._vswitch_ip_ts) < 30.0:
+                return self._vswitch_ip_cache
         ok, out = self._run_ps(
             "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -match 'Default Switch' } | Select-Object -First 1).IPAddress",
             timeout=4,
         )
         ip = (out or '').strip()
-        return ip if ok and ip.count('.') == 3 else ''
+        if ok and ip.count('.') == 3:
+            with self._lock:
+                self._vswitch_ip_cache = ip
+                self._vswitch_ip_ts = now
+            return ip
+        return ''
 
     @staticmethod
     def translate_game_path(host_path, host_drive='D:', vm_drive='Z:', unc_root=''):
@@ -357,12 +530,14 @@ class VmGamingBridge:
         return ''
 
     def proxy_http(self, method, path_and_query, body_bytes=None, content_type='application/json', timeout=15.0):
-        """Forward an HTTP API call directly to FarmBot5 running inside the VM."""
+        """Forward an HTTP API call directly to FarmBot5 running inside the VM. Always returns (code, bytes, ctype)."""
+        self.cancel_auto_shutdown()
         st = self.status()
         if not st.get('farmbot_ready') or not st.get('ip'):
             boot = self.ensure_running(wait_ready=True, timeout_sec=35.0)
             if not boot.get('ok') or not boot.get('ip'):
-                return 503, {'ok': False, 'error': boot.get('error') or 'Gaming VM not ready'}
+                err_b = json.dumps({'ok': False, 'error': boot.get('error') or 'Gaming VM not ready'}).encode('utf-8')
+                return 503, err_b, 'application/json'
             ip = boot['ip']
         else:
             ip = st['ip']
@@ -389,6 +564,7 @@ class VmGamingBridge:
         """Zero-decode / zero-encode raw TCP WebSocket tunnel to VM's FarmBot5 (:8765).
         Rewrites target=vm:gaming -> target=monitor:0 (VM's RTX 3050 1080p60 Virtual Display).
         """
+        self.cancel_auto_shutdown()
         st = self.status()
         if not st.get('farmbot_ready') or not st.get('ip'):
             boot = self.ensure_running(wait_ready=True, timeout_sec=40.0)
@@ -398,7 +574,7 @@ class VmGamingBridge:
         else:
             ip = st['ip']
 
-        # Rewrite target=vm:gaming -> target=monitor:0 and strip client-specific token (we auth to VM with master token!)
+        # Rewrite target=vm:gaming -> target=monitor:0 and strip client-specific token (auth via Authorization header!)
         qs = urllib.parse.parse_qsl(raw_query or '', keep_blank_values=True)
         new_qs = []
         for k, v in qs:
@@ -409,8 +585,6 @@ class VmGamingBridge:
             else:
                 new_qs.append((k, v))
         tok = self._auth_token()
-        if tok:
-            new_qs.append(('token', tok))
         vm_path = path + ('?' + urllib.parse.urlencode(new_qs) if new_qs else '')
 
         vm_sock = socket.create_connection((ip, self.vm_port), timeout=6.0)

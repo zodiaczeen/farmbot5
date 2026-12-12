@@ -117,15 +117,62 @@ def _ps_no_window_kwargs():
     return kw
 
 
+_K32 = None
+_U32 = None
+
+
+def _win_libs():
+    """Return private kernel32/user32 handles with explicit 64-bit argtypes/restype (never truncates 64-bit HANDLEs)."""
+    global _K32, _U32
+    if _K32 is None and os.name == 'nt':
+        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        u32 = ctypes.WinDLL('user32', use_last_error=True)
+        k32.GetTickCount.argtypes = []
+        k32.GetTickCount.restype = wt.DWORD
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+        k32.QueryFullProcessImageNameW.argtypes = [wt.HANDLE, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
+        k32.QueryFullProcessImageNameW.restype = wt.BOOL
+        k32.GlobalMemoryStatusEx.argtypes = [ctypes.POINTER(_MEMSTAT)]
+        k32.GlobalMemoryStatusEx.restype = wt.BOOL
+        k32.GetSystemTimes.argtypes = [ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME)]
+        k32.GetSystemTimes.restype = wt.BOOL
+        k32.GetProcessTimes.argtypes = [wt.HANDLE, ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME), ctypes.POINTER(_FILETIME)]
+        k32.GetProcessTimes.restype = wt.BOOL
+        k32.GetPriorityClass.argtypes = [wt.HANDLE]
+        k32.GetPriorityClass.restype = wt.DWORD
+        k32.SetPriorityClass.argtypes = [wt.HANDLE, wt.DWORD]
+        k32.SetPriorityClass.restype = wt.BOOL
+        k32.SetProcessInformation.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+        k32.SetProcessInformation.restype = wt.BOOL
+        k32.CreateToolhelp32Snapshot.argtypes = [wt.DWORD, wt.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wt.HANDLE
+        k32.Process32FirstW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wt.BOOL
+        k32.Process32NextW.argtypes = [wt.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wt.BOOL
+        u32.GetLastInputInfo.argtypes = [ctypes.POINTER(_LASTINPUTINFO)]
+        u32.GetLastInputInfo.restype = wt.BOOL
+        u32.GetForegroundWindow.argtypes = []
+        u32.GetForegroundWindow.restype = wt.HWND
+        u32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wt.DWORD
+        _K32, _U32 = k32, u32
+    return _K32, _U32
+
+
 def get_host_idle_sec():
     """Return seconds since last keyboard/mouse input on Host Windows."""
     if os.name != 'nt':
         return 0.0
     try:
+        k32, u32 = _win_libs()
         lii = _LASTINPUTINFO()
         lii.cbSize = ctypes.sizeof(_LASTINPUTINFO)
-        if ctypes.windll.user32.GetLastInputInfo(ctypes.byref(lii)):
-            tick = ctypes.windll.kernel32.GetTickCount() & 0xFFFFFFFF
+        if u32.GetLastInputInfo(ctypes.byref(lii)):
+            tick = k32.GetTickCount() & 0xFFFFFFFF
             diff_ms = (tick - (lii.dwTime & 0xFFFFFFFF)) & 0xFFFFFFFF
             return round(diff_ms / 1000.0, 1)
     except Exception:
@@ -138,8 +185,7 @@ def get_foreground_app_name():
     if os.name != 'nt':
         return ''
     try:
-        u32 = ctypes.windll.user32
-        k32 = ctypes.windll.kernel32
+        k32, u32 = _win_libs()
         hwnd = u32.GetForegroundWindow()
         if not hwnd:
             return ''
@@ -167,9 +213,10 @@ def get_host_ram_stats():
     if os.name != 'nt':
         return 8.0, 50
     try:
+        k32, _ = _win_libs()
         st = _MEMSTAT()
         st.dwLength = ctypes.sizeof(_MEMSTAT)
-        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+        if k32.GlobalMemoryStatusEx(ctypes.byref(st)):
             return round(st.ullAvailPhys / (1024.0 ** 3), 2), int(st.dwMemoryLoad)
     except Exception:
         pass
@@ -185,8 +232,9 @@ def read_system_times():
     if os.name != 'nt':
         return (0, 0, 0)
     try:
+        k32, _ = _win_libs()
         idle, kern, user = _FILETIME(), _FILETIME(), _FILETIME()
-        if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
+        if k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kern), ctypes.byref(user)):
             return (_ft_to_int(idle), _ft_to_int(kern), _ft_to_int(user))
     except Exception:
         pass
@@ -223,16 +271,26 @@ def select_orchestrator_mode(host_idle_sec, host_cpu_pct, foreground_app, prev_m
     return 'BALANCED'
 
 
-def _apply_eco_qos(pid, enable=True):
-    """Apply or clear Windows 11 Efficiency Mode (EcoQoS) + BelowNormal priority on a single PID."""
+def _apply_eco_qos(pid, enable=True, expected_create_time=None, restore_priority=NORMAL_PRIORITY_CLASS):
+    """Apply or clear Windows 11 Efficiency Mode (EcoQoS) + priority on a single PID with PID-reuse verification.
+    When enable=True, returns (create_time_int, orig_priority_class) on success else None.
+    When enable=False, verifies create_time matches before restoring original priority class.
+    """
     if os.name != 'nt' or not pid:
-        return False
+        return None if enable else False
     try:
-        k32 = ctypes.windll.kernel32
+        k32, _ = _win_libs()
         hproc = k32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
         if not hproc:
-            return False
+            return None if enable else False
         try:
+            ct, et, kt, ut = _FILETIME(), _FILETIME(), _FILETIME(), _FILETIME()
+            ct_int = 0
+            if k32.GetProcessTimes(hproc, ctypes.byref(ct), ctypes.byref(et), ctypes.byref(kt), ctypes.byref(ut)):
+                ct_int = _ft_to_int(ct)
+            if not enable and expected_create_time is not None and ct_int != expected_create_time:
+                return False
+            orig_prio = int(k32.GetPriorityClass(hproc) or NORMAL_PRIORITY_CLASS)
             pts = _POWER_THROTTLING_STATE()
             pts.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION
             pts.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED
@@ -243,27 +301,26 @@ def _apply_eco_qos(pid, enable=True):
                 ctypes.byref(pts),
                 ctypes.sizeof(pts),
             )
-            k32.SetPriorityClass(
-                hproc,
-                BELOW_NORMAL_PRIORITY_CLASS if enable else NORMAL_PRIORITY_CLASS,
-            )
-            return True
+            target_prio = BELOW_NORMAL_PRIORITY_CLASS if enable else (restore_priority or NORMAL_PRIORITY_CLASS)
+            k32.SetPriorityClass(hproc, target_prio)
+            return (ct_int, orig_prio) if enable else True
         finally:
             k32.CloseHandle(hproc)
     except Exception:
-        return False
+        return None if enable else False
 
 
 def _enum_allowlisted_pids(foreground_app=''):
-    """Enumerate PIDs matching ECO_QOS_ALLOWLIST (skipping active foreground app)."""
+    """Enumerate (pid, exe_name) matching ECO_QOS_ALLOWLIST (skipping active foreground app)."""
     if os.name != 'nt':
         return []
     fg = (foreground_app or '').lower()
     out = []
+    invalid_h = ctypes.c_void_p(-1).value
     try:
-        k32 = ctypes.windll.kernel32
+        k32, _ = _win_libs()
         snap = k32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        if not snap or snap == ctypes.c_void_p(-1).value:
+        if not snap or snap == invalid_h:
             return []
         try:
             pe = _PROCESSENTRY32W()
@@ -272,7 +329,7 @@ def _enum_allowlisted_pids(foreground_app=''):
             while ok:
                 name = (pe.szExeFile or '').lower()
                 if name in ECO_QOS_ALLOWLIST and name != fg:
-                    out.append(int(pe.th32ProcessID))
+                    out.append((int(pe.th32ProcessID), name))
                 ok = k32.Process32NextW(snap, ctypes.byref(pe))
         finally:
             k32.CloseHandle(snap)
@@ -296,7 +353,7 @@ class DualOsResourceOrchestrator:
         self._applied_mode = ''
         self._last_apply_ts = 0.0
         self._transitions = 0
-        self._parked_pids = set()
+        self._parked_pids = {}  # pid -> (exe_name, create_time_int, orig_priority)
         self._prev_times = None
         self._telemetry = {
             'host_idle_sec': 0.0,
@@ -311,7 +368,7 @@ class DualOsResourceOrchestrator:
             return True
         ps = (
             f"Set-VMProcessor -VMName '{vm_name}' "
-            f"-Maximum {int(max_pct)} -RelativeWeight {int(weight)} -ErrorAction SilentlyContinue"
+            f"-Maximum {int(max_pct)} -RelativeWeight {int(weight)} -ErrorAction Stop"
         )
         try:
             proc = subprocess.run(
@@ -337,27 +394,31 @@ class DualOsResourceOrchestrator:
 
     def stop(self):
         self._stop.set()
-        t = None
         with self._lock:
             t = self._thread
             self._active = False
             self._mode = 'IDLE'
             self._applied_mode = ''
-            parked = list(self._parked_pids)
-            self._parked_pids.clear()
         if t is not None and t.is_alive():
-            t.join(timeout=3.0)
-        # Cleanly restore every parked background process out of EcoQoS
-        for pid in parked:
-            _apply_eco_qos(pid, enable=False)
+            t.join(timeout=7.0)
+        with self._lock:
+            parked = list(self._parked_pids.items())
+            self._parked_pids.clear()
+        # Cleanly restore every parked background process out of EcoQoS (verified by create_time)
+        for pid, (_exe, ct, orig_prio) in parked:
+            _apply_eco_qos(pid, enable=False, expected_create_time=ct, restore_priority=orig_prio)
 
     def step_once(self):
         """Run one telemetry + policy + actuator cycle (also directly unit-testable)."""
+        if self._stop.is_set():
+            return
         idle_s = get_host_idle_sec()
         fg = get_foreground_app_name()
         free_gb, ram_pct = get_host_ram_stats()
         cur_times = read_system_times()
         with self._lock:
+            if self._stop.is_set():
+                return
             cpu_pct = compute_cpu_pct(self._prev_times, cur_times)
             self._prev_times = cur_times
             prev_mode = self._mode if self._mode in MODE_PROFILES else 'HOST_CODING'
@@ -375,21 +436,45 @@ class DualOsResourceOrchestrator:
             if need_apply:
                 self._last_apply_ts = now
 
-        if need_apply:
+        if need_apply and not self._stop.is_set():
             prof = MODE_PROFILES[next_mode]
             if self._apply_vm_cpu_fn(self.vm_name, prof['count'], prof['max_pct'], prof['weight']):
                 with self._lock:
-                    self._applied_mode = next_mode
-                    self._transitions += 1
+                    if not self._stop.is_set():
+                        self._applied_mode = next_mode
+                        self._transitions += 1
+
+        if self._stop.is_set():
+            return
+
+        # Un-park any previously parked allowlisted app if user brought it to foreground!
+        if fg:
+            with self._lock:
+                to_unpark = [(pid, meta) for pid, meta in self._parked_pids.items() if meta[0] == fg]
+                for pid, _ in to_unpark:
+                    self._parked_pids.pop(pid, None)
+            for pid, (_exe, ct, orig_prio) in to_unpark:
+                _apply_eco_qos(pid, enable=False, expected_create_time=ct, restore_priority=orig_prio)
 
         # Park any newly spawned background bloat processes on E-cores (strict allowlist only)
-        allow_pids = _enum_allowlisted_pids(foreground_app=fg)
+        allow_entries = _enum_allowlisted_pids(foreground_app=fg)
         with self._lock:
-            new_pids = [p for p in allow_pids if p not in self._parked_pids]
-        for pid in new_pids:
-            if _apply_eco_qos(pid, enable=True):
+            new_entries = [
+                (p, n) if isinstance(item, tuple) else (item, '')
+                for item in allow_entries
+                for p, n in [(item if isinstance(item, tuple) else (item, ''))]
+                if p not in self._parked_pids
+            ]
+        for pid, exe_name in new_entries:
+            if self._stop.is_set():
+                break
+            meta = _apply_eco_qos(pid, enable=True)
+            if meta:
                 with self._lock:
-                    self._parked_pids.add(pid)
+                    if not self._stop.is_set():
+                        self._parked_pids[pid] = (exe_name, meta[0], meta[1])
+                    else:
+                        _apply_eco_qos(pid, enable=False, expected_create_time=meta[0], restore_priority=meta[1])
 
     def _loop(self):
         while not self._stop.is_set():

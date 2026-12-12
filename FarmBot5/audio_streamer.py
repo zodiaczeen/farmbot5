@@ -27,6 +27,7 @@ _SAVED_PC_MUTE = None
 _SAVED_ENDPOINT_ID = None
 _PC_SILENCED_BY_US = False
 _PC_MUTED_BY_US = False
+_AUDIO_ROUTE_LOCK = threading.Lock()
 
 
 def _get_endpoint_volume():
@@ -109,9 +110,15 @@ def _get_default_endpoint_id():
             ]
 
         comtypes.CoInitialize()
-        enum = comtypes.CoCreateInstance(GUID('{BCDE0395-E52F-467C-8E3D-C4579291692E}'), interface=_IMMEnum, clsctx=CLSCTX_ALL)
-        dev = enum.GetDefaultAudioEndpoint(0, 1)
-        return str(dev.GetId() or '')
+        try:
+            enum = comtypes.CoCreateInstance(GUID('{BCDE0395-E52F-467C-8E3D-C4579291692E}'), interface=_IMMEnum, clsctx=CLSCTX_ALL)
+            dev = enum.GetDefaultAudioEndpoint(0, 1)
+            return str(dev.GetId() or '')
+        finally:
+            try:
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
     except Exception:
         return ''
 
@@ -159,11 +166,12 @@ class ProcessLoopbackAudioStreamer:
         cmd = [
             self.ffmpeg,
             '-hide_banner', '-loglevel', 'error',
-            '-fflags', 'nobuffer', '-flags', 'low_delay',
+            '-probesize', '32', '-analyzeduration', '0',
+            '-fflags', '+nobuffer+flush_packets', '-flags', 'low_delay',
             '-f', 's16le', '-ar', str(self.rate), '-ac', str(self.channels),
             '-i', 'pipe:0',
             '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', f'{self.bitrate}k',
-            '-flush_packets', '1', '-f', 'adts', 'pipe:1',
+            '-avioflags', 'direct', '-flush_packets', '1', '-f', 'adts', 'pipe:1',
         ]
         self.proc = subprocess.Popen(
             cmd,
@@ -176,7 +184,9 @@ class ProcessLoopbackAudioStreamer:
         self._stdin_fd = self.proc.stdin.fileno()
         self._cap_thread = threading.Thread(target=self._wasapi_process_loop, daemon=True)
         self._cap_thread.start()
-        self._ready_ev.wait(timeout=3.0)
+        if not self._ready_ev.wait(timeout=3.0):
+            self.close()
+            raise RuntimeError(f'Process-tree audio loopback timed out for PID {self.target_pid}')
         if self._init_err is not None:
             self.close()
             raise RuntimeError(f'Process-tree audio loopback failed for PID {self.target_pid}: {self._init_err}')
@@ -345,7 +355,7 @@ class ProcessLoopbackAudioStreamer:
                     data_ptr, num_frames, buf_flags, _, _ = cap.GetBuffer()
                     n_bytes = int(num_frames) * 4
                     if n_bytes > 0:
-                        if buf_flags & 0x2:  # AUDCLNT_BUFFERFLAGS_SILENT
+                        if (buf_flags & 0x2) or not data_ptr:  # AUDCLNT_BUFFERFLAGS_SILENT or null discontinuity ptr
                             chunk = b'\x00' * n_bytes
                         else:
                             chunk = ctypes.string_at(data_ptr, n_bytes)
@@ -368,6 +378,10 @@ class ProcessLoopbackAudioStreamer:
                     audio_client.Stop()
                 except Exception:
                     pass
+            # Explicitly drop COM wrappers BEFORE CoUninitialize to prevent 0xC0000005 teardown faults
+            cap = None
+            audio_client = None
+            res_holder['unk'] = None
             if com_inited:
                 try:
                     ctypes.windll.ole32.CoUninitialize()
@@ -378,7 +392,8 @@ class ProcessLoopbackAudioStreamer:
         silence = b'\x00' * (960 * 4)  # 20ms of 48kHz stereo s16le
         while not self.closed and self.proc.poll() is None:
             try:
-                data = self._pcm_q.get(timeout=0.025)
+                # 45ms wait absorbs normal WASAPI callback jitter without splicing synthetic silence into live audio
+                data = self._pcm_q.get(timeout=0.045)
             except queue.Empty:
                 data = silence
             if self.closed:
@@ -424,51 +439,64 @@ def set_pc_audio_route(mode):
     - 'mute': hardware-mutes laptop speakers via SetMute(1) (phone closes /ws/audio so BOTH are silent).
     - 'both' / 'pc': restores saved mute & volume state if FarmBot changed them.
     """
-    global _SAVED_PC_VOL, _SAVED_PC_MUTE, _PC_SILENCED_BY_US, _PC_MUTED_BY_US
+    global _SAVED_PC_VOL, _SAVED_PC_MUTE, _SAVED_ENDPOINT_ID, _PC_SILENCED_BY_US, _PC_MUTED_BY_US
     if os.name != 'nt':
         return False
     mode = str(mode or 'both').lower()
-    try:
-        ep = _get_endpoint_volume()
-        cur_vol = float(ep.GetMasterVolumeLevelScalar())
+    with _AUDIO_ROUTE_LOCK:
         try:
-            cur_mute = int(bool(ep.GetMute()))
-        except Exception:
-            cur_mute = 0
-        if mode == 'phone':
-            if not _PC_SILENCED_BY_US and not _PC_MUTED_BY_US:
-                _SAVED_PC_VOL = cur_vol
-                _SAVED_PC_MUTE = cur_mute
-            # Keep unmuted on 'phone' so WASAPI loopback keeps sending full signal even with laptop silent!
-            ep.SetMasterVolumeLevelScalar(0.0, None)
-            if cur_mute != 0:
-                ep.SetMute(0, None)
-            _PC_SILENCED_BY_US = True
-            _PC_MUTED_BY_US = False
-        elif mode == 'mute':
-            if not _PC_SILENCED_BY_US and not _PC_MUTED_BY_US:
-                _SAVED_PC_VOL = cur_vol
-                _SAVED_PC_MUTE = cur_mute
-            ep.SetMute(1, None)
-            _PC_MUTED_BY_US = True
-        else:
-            if _PC_SILENCED_BY_US or _PC_MUTED_BY_US:
-                if _PC_SILENCED_BY_US and _SAVED_PC_VOL is not None:
-                    ep.SetMasterVolumeLevelScalar(float(_SAVED_PC_VOL), None)
-                # Restore original mute state — never unmute speakers the user had muted before streaming!
-                if _SAVED_PC_MUTE is not None:
-                    ep.SetMute(int(_SAVED_PC_MUTE), None)
-                else:
+            cur_ep_id = _get_default_endpoint_id()
+            ep = _get_endpoint_volume()
+            cur_vol = float(ep.GetMasterVolumeLevelScalar())
+            try:
+                cur_mute = int(bool(ep.GetMute()))
+            except Exception:
+                cur_mute = 0
+            if mode == 'phone':
+                if not _PC_SILENCED_BY_US and not _PC_MUTED_BY_US:
+                    _SAVED_PC_VOL = cur_vol
+                    _SAVED_PC_MUTE = cur_mute
+                    _SAVED_ENDPOINT_ID = cur_ep_id
+                # Keep unmuted on 'phone' so WASAPI loopback keeps sending full signal even with laptop silent!
+                ep.SetMasterVolumeLevelScalar(0.0, None)
+                if cur_mute != 0:
                     ep.SetMute(0, None)
-                _PC_SILENCED_BY_US = False
+                _PC_SILENCED_BY_US = True
                 _PC_MUTED_BY_US = False
-                _SAVED_PC_VOL = None
-                _SAVED_PC_MUTE = None
-            elif mode == 'pc':
-                ep.SetMute(0, None)
-        return True
-    except Exception:
-        return False
+            elif mode == 'mute':
+                if not _PC_SILENCED_BY_US and not _PC_MUTED_BY_US:
+                    _SAVED_PC_VOL = cur_vol
+                    _SAVED_PC_MUTE = cur_mute
+                    _SAVED_ENDPOINT_ID = cur_ep_id
+                ep.SetMute(1, None)
+                _PC_MUTED_BY_US = True
+            else:
+                if _PC_SILENCED_BY_US or _PC_MUTED_BY_US:
+                    same_ep = (not _SAVED_ENDPOINT_ID) or (not cur_ep_id) or (cur_ep_id == _SAVED_ENDPOINT_ID)
+                    if same_ep:
+                        if _PC_SILENCED_BY_US and _SAVED_PC_VOL is not None:
+                            ep.SetMasterVolumeLevelScalar(float(_SAVED_PC_VOL), None)
+                        # Restore original mute state — never unmute speakers the user had muted before streaming!
+                        if _SAVED_PC_MUTE is not None:
+                            ep.SetMute(int(_SAVED_PC_MUTE), None)
+                        else:
+                            ep.SetMute(0, None)
+                    _PC_SILENCED_BY_US = False
+                    _PC_MUTED_BY_US = False
+                    _SAVED_PC_VOL = None
+                    _SAVED_PC_MUTE = None
+                    _SAVED_ENDPOINT_ID = None
+                elif mode == 'pc':
+                    ep.SetMute(0, None)
+            return True
+        except Exception:
+            return False
+        finally:
+            try:
+                import comtypes
+                comtypes.CoUninitialize()
+            except Exception:
+                pass
 
 
 def restore_pc_speaker():
@@ -527,7 +555,8 @@ class WasapiAudioStreamer:
         cmd = [
             self.ffmpeg,
             '-hide_banner', '-loglevel', 'error',
-            '-fflags', 'nobuffer', '-flags', 'low_delay',
+            '-probesize', '32', '-analyzeduration', '0',
+            '-fflags', '+nobuffer+flush_packets', '-flags', 'low_delay',
             '-f', 's16le',
             '-ar', str(self.rate),
             '-ac', str(self.channels),
@@ -536,6 +565,7 @@ class WasapiAudioStreamer:
             '-ar', '48000',
             '-ac', '2',
             '-b:a', f'{self.bitrate}k',
+            '-avioflags', 'direct',
             '-flush_packets', '1',
             '-f', 'adts',
             'pipe:1',
@@ -566,6 +596,7 @@ class WasapiAudioStreamer:
             return (None, pa.paContinue)
 
         self._default_out_name = default_out.get('name', '')
+        self._default_endpoint_id = _get_default_endpoint_id()
         self._device_changed = False
         self._stream = self._pa.open(
             format=pa.paInt16,
@@ -581,12 +612,10 @@ class WasapiAudioStreamer:
         self._pump_thread.start()
 
     def _check_default_device_changed(self):
-        """Return True if Windows default playback device changed (e.g. Bluetooth headset connected)."""
+        """Return True if Windows default playback device changed (live Core Audio COM check, not stale PortAudio cache)."""
         try:
-            wasapi = self._pa.get_host_api_info_by_type(self._pa_mod.paWASAPI)
-            cur = self._pa.get_device_info_by_index(wasapi['defaultOutputDevice'])
-            cur_name = cur.get('name', '')
-            if cur_name and self._default_out_name and cur_name != self._default_out_name:
+            cur_id = _get_default_endpoint_id()
+            if cur_id and self._default_endpoint_id and cur_id != self._default_endpoint_id:
                 return True
         except Exception:
             pass
@@ -598,7 +627,8 @@ class WasapiAudioStreamer:
         last_dev_chk = _t.monotonic()
         while not self.closed and self.proc.poll() is None:
             try:
-                data = self._pcm_q.get(timeout=0.025)
+                # 45ms wait absorbs normal WASAPI callback jitter without splicing silence into live game audio
+                data = self._pcm_q.get(timeout=0.045)
             except queue.Empty:
                 # WASAPI loopback emits no callbacks during complete silence; feed silent PCM to keep ADTS clock alive
                 data = silence
@@ -696,7 +726,7 @@ class _AudioSubscription:
     def __init__(self, hub, device_name):
         self._hub = hub
         self.device_name = device_name
-        # 96 ADTS frames (~2.0s) absorbs 4G/5G cellular TCP jitter bursts without dropping audio frames
+        # 96 ADTS frames (~2.0s) absorbs 4G/5G cellular TCP jitter bursts without dropping audio frames (LAN drains at ~0 depth)
         self._q = queue.Queue(maxsize=96)
         self._closed = False
 

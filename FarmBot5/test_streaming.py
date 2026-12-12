@@ -422,7 +422,7 @@ class StreamingControllerTests(unittest.TestCase):
             self.assertEqual(st_sw, 200)
             # Now Z routes to Slot 2!
             self.ctrl.gaming().route_gamepad(dev_z, {'buttons': 4096, 'lx': 0.5})
-            fake_pool.apply_slot_state.assert_called_with(2, buttons=4096, lx=0.5, ly=0.0, rx=0.0, ry=0.0, lt=0.0, rt=0.0)
+            fake_pool.apply_slot_state.assert_called_with(2, buttons=4096, lx=0.5, ly=0.0, rx=0.0, ry=0.0, lt=0.0, rt=0.0, allow_kbd_fallback=False)
 
             # End session cleanly unplugs all virtual Xbox controllers
             self.assertEqual(dispatch(self.ctrl, 'POST', '/api/gaming/end', {}, headers=self.auth)[0], 200)
@@ -1982,7 +1982,8 @@ class CaptureLifecycleTests(unittest.TestCase):
             t.join(timeout=2.0)
         self.assertTrue(received)
         self.assertIn('target=monitor%3A0', received[0])
-        self.assertIn('token=tok123', received[0])
+        self.assertIn('Authorization: Bearer tok123', received[0])
+        self.assertNotIn('token=tok123', received[0])
         # Verify cross-origin header is stripped and master token is injected cleanly
         self.assertNotIn('Origin:', received[0])
 
@@ -2033,6 +2034,23 @@ class CaptureLifecycleTests(unittest.TestCase):
             txt = (src / fname).read_text(encoding='utf-8')
             self.assertIn('vm_bridge.py', txt, f'vm_bridge.py missing from {fname}')
             self.assertIn('vm_governor.py', txt, f'vm_governor.py missing from {fname}')
+
+        # 5. P0/P1 audit regression contracts: proxy_http 3-tuple on 503, end_room resets monitor, ref-counted rumble sinks
+        import vm_bridge
+        import gaming_room as gr
+        br_err = vm_bridge.VmGamingBridge()
+        br_err._cache = {'available': False, 'state': 'Unavailable', 'ip': '', 'farmbot_ready': False}
+        br_err._cache_ts = time.monotonic()
+        with patch.object(br_err, 'status', return_value={'available': False, 'state': 'Unavailable', 'ip': '', 'farmbot_ready': False}), \
+             patch.object(br_err, 'ensure_running', return_value={'ok': False, 'error': 'offline'}):
+            code, raw, ctype = br_err.proxy_http('POST', '/api/gaming/start', b'{}')
+            self.assertEqual(code, 503)
+            self.assertIsInstance(raw, (bytes, bytearray))
+            self.assertEqual(ctype, 'application/json')
+
+        self.assertTrue(any('EldenRing' in h for h, _ in vm_bridge.VmGamingBridge._save_sync_pairs()))
+        self.assertEqual(gr.GamingRoomManager._parse_monitor_idx('vm:gaming', default=0), 0)
+        self.assertEqual(gr.GamingRoomManager._parse_monitor_idx('monitor:1', default=0), 1)
 
 
 if __name__ == '__main__':

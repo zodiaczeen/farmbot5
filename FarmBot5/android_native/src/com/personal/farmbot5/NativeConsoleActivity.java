@@ -272,6 +272,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile Socket audioSocket;
     // Gamepad (Cosmic Byte Stellaris / XInput Bluetooth & USB-C) state
     private int gpButtons = 0;
+    private boolean gpHatActive = false;
     private float gpLx = 0f, gpLy = 0f, gpRx = 0f, gpRy = 0f, gpLt = 0f, gpRt = 0f;
     private long lastGpSendMs = 0L;
     private boolean penOnlyMode = false;
@@ -2103,14 +2104,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     params.setEndpointIdentificationAlgorithm("HTTPS");
                     ss.setSSLParameters(params);
                     ss.setTcpNoDelay(true);
-                    ss.setSoTimeout(25000);
+                    int audioSoTimeout = "vm:gaming".equals(currentTarget) ? 45000 : 25000;
+                    ss.setSoTimeout(audioSoTimeout);
                     ss.startHandshake();
                     sock = ss;
                 } else {
                     sock = new Socket();
                     sock.connect(new InetSocketAddress(host, port), 8000);
                     sock.setTcpNoDelay(true);
-                    sock.setSoTimeout(25000);
+                    sock.setSoTimeout("vm:gaming".equals(currentTarget) ? 45000 : 25000);
                 }
                 audioSocket = sock;
                 OutputStream out = sock.getOutputStream();
@@ -2207,9 +2209,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 drain.start();
 
                 long ptsUs = 0L;
+                boolean audioServerError = false;
                 while (audioRunning && myAGen == audioGen) {
                     WsFrame frame = readWsFrame(in);
                     if (frame == null || frame.opcode == 0x8) break;
+                    if (frame.opcode == 0x1 && frame.data != null) {
+                        String txt = new String(frame.data, StandardCharsets.UTF_8);
+                        if (txt.contains("\"type\":\"error\"") || txt.contains("\"type\": \"error\"")) {
+                            audioServerError = true;
+                            break;
+                        }
+                        continue;
+                    }
                     if (frame.opcode == 0x9) {
                         // Reply to host/Cloudflare WebSocket Ping with masked Pong (0xA) so audio WS never drops!
                         byte[] pdata = frame.data != null ? frame.data : new byte[0];
@@ -2243,23 +2254,31 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     }
                 }
                 alive.set(false);
+                if (audioServerError) {
+                    throw new IOException("Audio server reported error");
+                }
             } catch (Exception ignored) {
                 alive.set(false);
             } finally {
-                if (drain != null) { try { drain.join(300); } catch (Exception ignored) {} }
+                // Stop AudioTrack + MediaCodec BEFORE joining drain so trk.write() unblocks immediately (no race!)
                 if (track != null) {
                     try { track.stop(); } catch (Exception ignored) {}
-                    try { track.release(); } catch (Exception ignored) {}
                 }
                 if (acodec != null) {
                     try { acodec.stop(); } catch (Exception ignored) {}
+                }
+                if (drain != null) { try { drain.join(350); } catch (Exception ignored) {} }
+                if (track != null) {
+                    try { track.release(); } catch (Exception ignored) {}
+                }
+                if (acodec != null) {
                     try { acodec.release(); } catch (Exception ignored) {}
                 }
                 if (sock != null) { try { sock.close(); } catch (Exception ignored) {} }
                 if (audioSocket == sock) audioSocket = null;
             }
             if (audioRunning && myAGen == audioGen) {
-                try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+                try { Thread.sleep(1200); } catch (InterruptedException ignored) {}
             }
         }
     }
@@ -2315,7 +2334,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     javax.net.ssl.SSLParameters params = ss.getSSLParameters();
                     params.setEndpointIdentificationAlgorithm("HTTPS");
                     ss.setSSLParameters(params);
-                    ss.setSoTimeout(15000);
+                    int hsTimeout = "vm:gaming".equals(currentTarget) ? 45000 : 15000;
+                    ss.setSoTimeout(hsTimeout);
                     ss.setTcpNoDelay(true);
                     ss.startHandshake();
                     sock = ss;
@@ -2325,7 +2345,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     sock.connect(new InetSocketAddress(host, port), 8000);
                     sock.setTcpNoDelay(true);
                 }
-                sock.setSoTimeout(15000);
+                sock.setSoTimeout("vm:gaming".equals(currentTarget) ? 45000 : 15000);
                 activeSocket = sock;
 
                 OutputStream out = sock.getOutputStream();
@@ -3045,7 +3065,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void enqueueOutboundFrame(int opcode, byte[] payload, String moveKey) {
-        if (activeOut == null || payload == null) return;
+        if ((activeOut == null && controlOut == null && p2pClient == null) || payload == null) return;
         boolean startDrain;
         synchronized (outboundLock) {
             if (moveKey != null && !outboundQueue.isEmpty()) {
@@ -3782,12 +3802,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
             float hx = ev.getAxisValue(MotionEvent.AXIS_HAT_X);
             float hy = ev.getAxisValue(MotionEvent.AXIS_HAT_Y);
+            // Only overwrite D-Pad bits when the controller actually reports HAT axis motion (don't wipe KeyEvent/virtual D-Pad!)
             int prevDpad = gpButtons & 0x0F;
-            gpButtons &= ~0x0F; // Clear DPAD bits 0..3
-            if (hy < -0.5f) gpButtons |= (1 << 0);
-            if (hy > 0.5f) gpButtons |= (1 << 1);
-            if (hx < -0.5f) gpButtons |= (1 << 2);
-            if (hx > 0.5f) gpButtons |= (1 << 3);
+            boolean hasHat = dev != null && (dev.getMotionRange(MotionEvent.AXIS_HAT_X, ev.getSource()) != null
+                    || dev.getMotionRange(MotionEvent.AXIS_HAT_Y, ev.getSource()) != null);
+            if (hasHat && (Math.abs(hx) > 0.5f || Math.abs(hy) > 0.5f || gpHatActive)) {
+                gpButtons &= ~0x0F; // Clear DPAD bits 0..3
+                if (hy < -0.5f) gpButtons |= (1 << 0);
+                if (hy > 0.5f) gpButtons |= (1 << 1);
+                if (hx < -0.5f) gpButtons |= (1 << 2);
+                if (hx > 0.5f) gpButtons |= (1 << 3);
+                gpHatActive = (Math.abs(hx) > 0.5f || Math.abs(hy) > 0.5f);
+            }
             int nextDpad = gpButtons & 0x0F;
 
             // Send immediately on D-Pad changes OR when any stick/trigger transitions to neutral (prevents drift!).
@@ -4511,6 +4537,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     protected void onPause() {
         super.onPause();
         resetGamepadNeutral();
+        // Give sendExecutor 60ms to flush the neutral gamepad frame before closing sockets!
+        try { Thread.sleep(60); } catch (InterruptedException ignored) {}
         stopStream();
         stopAudio();
     }
