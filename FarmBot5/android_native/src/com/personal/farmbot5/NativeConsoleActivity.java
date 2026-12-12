@@ -213,6 +213,123 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         final long arrivalNs;
         QueuedAu(byte[] d, long ns) { this.data = d; this.arrivalNs = ns; }
     }
+    private volatile String diagRunId = "";
+    private volatile String diagAttemptId = "";
+    private volatile int diagChunkSeq = 0;
+    private volatile int diagSecFramesCounter = 0;
+    private volatile long diagLastChunkFlushMs = 0L;
+    private static final double[] HIST_EDGES_MS = new double[]{
+        0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0,
+        6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+        16.0, 17.0, 18.0, 19.0, 20.0, 22.0, 25.0,
+        27.0, 29.0, 31.0, 33.0, 35.0, 37.0, 39.0, 41.0, 43.0, 45.0,
+        47.0, 49.0, 51.0, 55.0, 60.0, 65.0,
+        70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 110.0, 120.0, 130.0, 140.0, 150.0,
+        175.0, 200.0, 225.0, 250.0, 300.0, 350.0, 400.0, 450.0, 500.0,
+        600.0, 700.0, 800.0, 900.0, 1000.0, 1200.0, 1400.0, 1600.0, 1800.0, 2000.0,
+        2500.0, 3000.0, 4000.0, 5000.0, 7500.0, 10000.0
+    };
+    private static final class BoundedHist {
+        final int[] counts = new int[HIST_EDGES_MS.length + 1];
+        long count = 0L;
+        double sum = 0.0;
+        double min = Double.MAX_VALUE;
+        double max = 0.0;
+        synchronized void reset() {
+            java.util.Arrays.fill(counts, 0);
+            count = 0L; sum = 0.0; min = Double.MAX_VALUE; max = 0.0;
+        }
+        synchronized void observe(double v) {
+            if (Double.isNaN(v) || Double.isInfinite(v) || v < 0.0) return;
+            int lo = 0, hi = HIST_EDGES_MS.length;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (v <= HIST_EDGES_MS[mid]) hi = mid; else lo = mid + 1;
+            }
+            counts[lo]++;
+            count++;
+            sum += v;
+            if (v < min) min = v;
+            if (v > max) max = v;
+        }
+        synchronized double mean() { return count > 0 ? (sum / count) : 0.0; }
+        synchronized double percentile(double pct) {
+            if (count <= 0) return 0.0;
+            double rank = (Math.max(0.0, Math.min(100.0, pct)) / 100.0) * count;
+            long cum = 0L;
+            for (int i = 0; i < counts.length; i++) {
+                int c = counts[i];
+                if (c <= 0) continue;
+                long prev = cum;
+                cum += c;
+                if (cum >= rank) {
+                    double loE = (i == 0) ? Math.min(min, 0.0) : HIST_EDGES_MS[i - 1];
+                    double hiE = (i < HIST_EDGES_MS.length) ? Math.min(HIST_EDGES_MS[i], max) : max;
+                    double frac = (rank - prev) / Math.max(1, c);
+                    return loE + (hiE - loE) * frac;
+                }
+            }
+            return max;
+        }
+        synchronized JSONObject toSummaryJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("count", count);
+                if (count > 0) {
+                    o.put("mean_ms", Math.round(mean() * 100.0) / 100.0);
+                    o.put("p50_ms", Math.round(percentile(50.0) * 100.0) / 100.0);
+                    o.put("p95_ms", Math.round(percentile(95.0) * 100.0) / 100.0);
+                    o.put("p99_ms", Math.round(percentile(99.0) * 100.0) / 100.0);
+                    o.put("max_ms", Math.round(max * 100.0) / 100.0);
+                }
+                o.put("precision", "Bounded histogram: 0.5ms <=5ms, 1ms <=25ms, 2-5ms <=150ms, 25-100ms <=2000ms, +Inf");
+            } catch (Exception ignored) {}
+            return o;
+        }
+    }
+    private final BoundedHist diagQueueAgeHist = new BoundedHist();
+    private final BoundedHist diagFrameIntHist = new BoundedHist();
+    private final BoundedHist diagRenderIntHist = new BoundedHist();
+    private final java.util.List<JSONObject> diagChunkPending =
+        java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    private final Runnable diagSecSamplerTask = new Runnable() {
+        @Override public void run() {
+            if (!running) return;
+            long now = System.currentTimeMillis();
+            int fCnt = diagSecFramesCounter;
+            diagSecFramesCounter = 0;
+            diagLastFps = fCnt;
+            try {
+                JSONObject tlEntry = new JSONObject();
+                double elSec = diagStartMs > 0 ? ((now - diagStartMs) / 1000.0) : 0.0;
+                tlEntry.put("t", Math.round(elSec * 10.0) / 10.0);
+                tlEntry.put("fps", fCnt);
+                tlEntry.put("pkt_max_ms", Math.round(secPktMaxGapMs * 10.0) / 10.0);
+                tlEntry.put("dec_max_ms", Math.round(secDecMaxGapMs * 10.0) / 10.0);
+                tlEntry.put("ren_max_ms", Math.round(secRenderMaxGapMs * 10.0) / 10.0);
+                tlEntry.put("skip", secSkipped);
+                tlEntry.put("frz", secFreezes);
+                if (fCnt == 0) tlEntry.put("zero_frame_window", true);
+                synchronized (diagTimeline) {
+                    diagTimeline.add(tlEntry);
+                    if (diagTimeline.size() > 1800) diagTimeline.remove(0);
+                }
+                diagChunkPending.add(tlEntry);
+            } catch (Exception ignored) {}
+            secPktMaxGapMs = 0.0;
+            secDecMaxGapMs = 0.0;
+            secRenderMaxGapMs = 0.0;
+            secSkipped = 0;
+            secFreezes = 0;
+            updateDiagOverlayUi();
+            // Flush compact telemetry chunks continuously every 15s (survives >10min runs & disconnects)
+            if (diagChunkPending.size() >= 15 && (now - diagLastChunkFlushMs) >= 14000L) {
+                diagLastChunkFlushMs = now;
+                flushTelemetryChunkAsync();
+            }
+            uiHandler.postDelayed(this, 1000L);
+        }
+    };
     private volatile boolean diagHasFrameRenderedCb = false;
     private volatile long diagLastHwRenderNs = 0L;
     private volatile double diagQueueAgeMaxMs = 0.0;
@@ -1600,6 +1717,19 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagQueueAgeMaxMs = 0.0;
         diagQueueAgeSumMs = 0.0;
         diagQueueAgeCount = 0L;
+        diagQueueAgeHist.reset();
+        diagFrameIntHist.reset();
+        diagRenderIntHist.reset();
+        diagSecFramesCounter = 0;
+        diagChunkSeq = 0;
+        diagLastChunkFlushMs = System.currentTimeMillis();
+        diagChunkPending.clear();
+        byte[] rb = new byte[6];
+        rng.nextBytes(rb);
+        StringBuilder rsb = new StringBuilder("run_");
+        for (byte b : rb) rsb.append(String.format(Locale.US, "%02x", b & 0xFF));
+        diagRunId = rsb.toString();
+        diagAttemptId = "att_" + String.format(Locale.US, "%04x", rng.nextInt(0x10000));
         diagClockOffsetMs = 0.0;
         diagClockBestRttMs = 99999.0;
         diagClockSyncSamples = 0L;
@@ -1699,13 +1829,19 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             double jit = fc > 0 ? (diagJitterSumMs / fc) : 0.0;
             double rttAvg = diagInputRttCount > 0 ? (diagInputRttSumMs / diagInputRttCount) : 0.0;
 
-            root.put("session_id", streamSessionId != null ? streamSessionId : "");
+            root.put("schema_version", 3);
+            root.put("run_id", diagRunId);
+            root.put("attempt_id", diagAttemptId);
+            root.put("session_id", (streamSessionId != null && !streamSessionId.isEmpty()) ? streamSessionId : diagRunId);
+            root.put("sampling_mode", "1s_independent_timer");
             root.put("source", "android");
             root.put("device_name", Build.MANUFACTURER + " " + Build.MODEL);
             root.put("duration_sec", Math.round(durSec * 10.0) / 10.0);
+            root.put("outcome", fc == 0 ? "failed" : "completed");
 
             JSONObject intended = new JSONObject();
             intended.put("target", currentTarget);
+            if ("vm:gaming".equals(currentTarget)) intended.put("guest_target", "monitor:0");
             intended.put("quality", currentQuality);
             intended.put("width", iw);
             intended.put("height", ih);
@@ -1734,8 +1870,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             actual.put("timing_source", diagHasFrameRenderedCb ? "mediacodec_on_frame_rendered" : "legacy_release_vsync_proxy");
             actual.put("display_refresh_hz", Math.round(diagDisplayRefreshHz * 10.0) / 10.0);
             double qAgeAvg = diagQueueAgeCount > 0 ? (diagQueueAgeSumMs / diagQueueAgeCount) : 0.0;
-            actual.put("queue_age_p95_ms", Math.round(qAgeAvg * 10.0) / 10.0);
-            actual.put("queue_age_max_ms", Math.round(diagQueueAgeMaxMs * 10.0) / 10.0);
+            actual.put("queue_age_mean_ms", Math.round(qAgeAvg * 100.0) / 100.0);
+            actual.put("queue_age_samples", diagQueueAgeCount);
+            actual.put("queue_age_p95_ms", Math.round(diagQueueAgeHist.percentile(95.0) * 100.0) / 100.0);
+            actual.put("queue_age_max_ms", Math.round(diagQueueAgeMaxMs * 100.0) / 100.0);
+            JSONObject histsObj = new JSONObject();
+            histsObj.put("queue_age", diagQueueAgeHist.toSummaryJson());
+            histsObj.put("frame_interval", diagFrameIntHist.toSummaryJson());
+            histsObj.put("render_interval", diagRenderIntHist.toSummaryJson());
+            root.put("histograms", histsObj);
             if (diagClockSyncSamples > 0L && diagClockBestRttMs < 5000.0) {
                 JSONObject cs = new JSONObject();
                 double uncMs = Math.max(0.5, diagClockBestRttMs * 0.5);
@@ -1777,25 +1920,108 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         return root;
     }
 
+    private void flushTelemetryChunkAsync() {
+        final java.util.List<JSONObject> batch;
+        synchronized (diagChunkPending) {
+            if (diagChunkPending.isEmpty()) return;
+            batch = new java.util.ArrayList<>(diagChunkPending);
+            diagChunkPending.clear();
+        }
+        final int seq = ++diagChunkSeq;
+        final String rid = !diagRunId.isEmpty() ? diagRunId : (streamSessionId != null ? streamSessionId : "");
+        final String att = diagAttemptId;
+        final String tgt = currentTarget;
+        new Thread(() -> {
+            try {
+                JSONObject body = new JSONObject();
+                body.put("run_id", rid);
+                body.put("source", "android");
+                body.put("attempt_id", att);
+                body.put("seq", seq);
+                JSONObject data = new JSONObject();
+                data.put("target", tgt);
+                JSONArray arr = new JSONArray();
+                for (JSONObject item : batch) arr.put(item);
+                data.put("client_timeline", arr);
+                body.put("data", data);
+                FarmBotApi.postJson(NativeConsoleActivity.this, "/api/session-reports/chunk", body);
+            } catch (Exception ignored) {}
+        }, "FarmBot6-ChunkFlush").start();
+    }
+
+    private java.io.File getPendingReportsDir() {
+        java.io.File d = new java.io.File(getFilesDir(), "pending_reports");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
+    private void retryPendingReportsAsync() {
+        new Thread(() -> {
+            java.io.File[] files = getPendingReportsDir().listFiles();
+            if (files == null || files.length == 0) return;
+            for (java.io.File f : files) {
+                if (!f.isFile() || !f.getName().endsWith(".json")) continue;
+                try {
+                    byte[] raw = new byte[(int) Math.min(f.length(), 1024 * 1024)];
+                    try (java.io.FileInputStream fis = new java.io.FileInputStream(f)) {
+                        int n = fis.read(raw);
+                        if (n <= 0) continue;
+                        JSONObject payload = new JSONObject(new String(raw, 0, n, StandardCharsets.UTF_8));
+                        JSONObject res = FarmBotApi.postJson(NativeConsoleActivity.this, "/api/session-report", payload);
+                        if (res != null && res.optBoolean("ok", false)) {
+                            f.delete();
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        }, "FarmBot6-PendingReportRetry").start();
+    }
+
     private void exportSessionReport(boolean copyAndToast) {
         if (diagStartMs <= 0L) return;
         double durSec = (System.currentTimeMillis() - diagStartMs) / 1000.0;
-        if (!copyAndToast && durSec < 3.0) return;
+        // Retain failed/0-frame/anomaly attempts even under 3 seconds; skip only healthy <3s peeks!
+        if (!copyAndToast && durSec < 3.0 && diagFrames > 0L && diagFreezes == 0 && diagAnomaliesTotal == 0) return;
         final JSONObject payload = buildSessionReportJson();
+        final String runTag = !diagRunId.isEmpty() ? diagRunId : String.valueOf(System.currentTimeMillis());
         new Thread(() -> {
+            // Persist locally BEFORE POST; delete only after durable server storage ack!
+            java.io.File pendingFile = new java.io.File(getPendingReportsDir(), "rep_" + runTag + ".json");
+            try (java.io.FileOutputStream fos = new java.io.FileOutputStream(pendingFile)) {
+                fos.write(payload.toString().getBytes(StandardCharsets.UTF_8));
+                fos.flush();
+            } catch (Exception ignored) {}
+
             String reportText = "";
             String savedFile = "";
-            try {
-                JSONObject res = FarmBotApi.postJson(NativeConsoleActivity.this, "/api/session-report", payload);
-                reportText = res.optString("text", "");
-                savedFile = res.optString("file", "");
-            } catch (Exception ignored) {}
+            String uploadStatus = "pending";
+            long[] backoffs = new long[]{0L, 1200L, 3000L};
+            for (int attempt = 0; attempt < backoffs.length; attempt++) {
+                if (backoffs[attempt] > 0L) {
+                    try { Thread.sleep(backoffs[attempt]); } catch (InterruptedException ignored) { break; }
+                }
+                try {
+                    JSONObject res = FarmBotApi.postJson(NativeConsoleActivity.this, "/api/session-report", payload);
+                    if (res != null && res.optBoolean("ok", false)) {
+                        reportText = res.optString("text", "");
+                        savedFile = res.optString("file", "");
+                        uploadStatus = res.optString("upload_status", "saved");
+                        pendingFile.delete();
+                        break;
+                    } else {
+                        uploadStatus = "failed";
+                    }
+                } catch (Exception e) {
+                    uploadStatus = "pending";
+                }
+            }
             if (reportText.isEmpty()) {
                 reportText = payload.toString();
             }
             if (copyAndToast) {
                 final String finalTxt = reportText;
                 final String finalFile = savedFile;
+                final String finalStatus = uploadStatus;
                 uiHandler.post(() -> {
                     try {
                         android.content.ClipboardManager cm =
@@ -1804,11 +2030,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             cm.setPrimaryClip(android.content.ClipData.newPlainText("FarmBot5 Session Report", finalTxt));
                         }
                     } catch (Exception ignored) {}
-                    Toast.makeText(NativeConsoleActivity.this,
-                        finalFile.isEmpty()
-                            ? "Session report copied to clipboard!"
-                            : ("Report copied & saved on PC (" + finalFile + ")!"),
-                        Toast.LENGTH_LONG).show();
+                    String toastMsg = !finalFile.isEmpty()
+                        ? ("Report " + finalStatus + " (" + finalFile + ") & copied!")
+                        : ("Report " + finalStatus + " (saved locally for retry) & copied!");
+                    Toast.makeText(NativeConsoleActivity.this, toastMsg, Toast.LENGTH_LONG).show();
                 });
             }
         }, "FarmBot6-SessionReport").start();
@@ -1883,6 +2108,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
         stopVsyncTracker();
         uiHandler.removeCallbacks(diagPingTask);
+        uiHandler.removeCallbacks(diagSecSamplerTask);
         if (running && diagStartMs > 0L) {
             exportSessionReport(false);
         }
@@ -2068,8 +2294,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         if (activeSurface == null) return;
         acquireLowLatencyWifiLock();
         resetSessionDiag();
+        retryPendingReportsAsync();
         startVsyncTracker();
         uiHandler.postDelayed(diagPingTask, 1500L);
+        uiHandler.postDelayed(diagSecSamplerTask, 1000L);
         final int myGen = ++sessionGen;
         running = true;
         startControlChannel();
@@ -2419,6 +2647,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 String wsPath = "/ws/stream?target=" + URLEncoder.encode(currentTarget, "UTF-8")
                     + "&quality=" + URLEncoder.encode(effQuality, "UTF-8")
                     + "&fps=" + currentFps + "&codec=" + preferredCodec
+                    + "&run_id=" + URLEncoder.encode(diagRunId, "UTF-8")
+                    + "&attempt_id=" + URLEncoder.encode(diagAttemptId, "UTF-8")
                     + (gamingMode ? "&gaming=1" : "");
 
                 if (tls) {
@@ -2641,6 +2871,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         if (rdt < 500.0) {
                                             diagRenderFrames++;
                                             diagRenderIntervalSumMs += rdt;
+                                            diagRenderIntHist.observe(rdt);
                                             if (rdt > diagRenderIntervalMaxMs) diagRenderIntervalMaxMs = rdt;
                                             if (rdt > secRenderMaxGapMs) secRenderMaxGapMs = rdt;
                                         }
@@ -2680,6 +2911,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                     double ageMs = Math.max(0.0, (System.nanoTime() - qau.arrivalNs) / 1_000_000.0);
                                     diagQueueAgeSumMs += ageMs;
                                     diagQueueAgeCount++;
+                                    diagQueueAgeHist.observe(ageMs);
                                     if (ageMs > diagQueueAgeMaxMs) diagQueueAgeMaxMs = ageMs;
                                     if (isLanFeed && !pKey && ageMs > 65.0 && packetQueue.size() >= 3) {
                                         packetQueue.clear();
@@ -2899,6 +3131,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                             double dtMs = (frameDoneNs - diagLastFrameNs) / 1_000_000.0;
                                             if (dtMs > 0.0) {
                                                 diagFrames++;
+                                                diagSecFramesCounter++;
+                                                diagFrameIntHist.observe(dtMs);
                                                 diagIntervalSumMs += dtMs;
                                                 if (dtMs > diagIntervalMaxMs) diagIntervalMaxMs = dtMs;
                                                 if (dtMs > secDecMaxGapMs) secDecMaxGapMs = dtMs;
@@ -2917,26 +3151,6 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         long now = System.currentTimeMillis();
                                         if (now - stamp >= 1000L) {
                                             final int fps = Math.round(frames * 1000f / (now - stamp));
-                                            diagLastFps = fps;
-                                            if (diagTimeline.size() < 600) {
-                                                try {
-                                                    JSONObject tlEntry = new JSONObject();
-                                                    double elSec = diagStartMs > 0 ? ((now - diagStartMs) / 1000.0) : 0.0;
-                                                    tlEntry.put("t", Math.round(elSec * 10.0) / 10.0);
-                                                    tlEntry.put("fps", fps);
-                                                    tlEntry.put("pkt_max_ms", Math.round(secPktMaxGapMs * 10.0) / 10.0);
-                                                    tlEntry.put("dec_max_ms", Math.round(secDecMaxGapMs * 10.0) / 10.0);
-                                                    tlEntry.put("ren_max_ms", Math.round(secRenderMaxGapMs * 10.0) / 10.0);
-                                                    tlEntry.put("skip", secSkipped);
-                                                    tlEntry.put("frz", secFreezes);
-                                                    diagTimeline.add(tlEntry);
-                                                } catch (Exception ignored) {}
-                                            }
-                                            secPktMaxGapMs = 0.0;
-                                            secDecMaxGapMs = 0.0;
-                                            secRenderMaxGapMs = 0.0;
-                                            secSkipped = 0;
-                                            secFreezes = 0;
                                             final int cw = videoWidth;
                                             final int ch = videoHeight;
                                             final String seatPrefix = gamingMode

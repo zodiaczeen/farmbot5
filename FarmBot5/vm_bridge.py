@@ -46,12 +46,17 @@ def _ps_no_window_kwargs():
 class VmGamingBridge:
     """Thread-safe controller & transparent proxy for FarmBotGamingVM."""
 
-    def __init__(self, vm_name=DEFAULT_VM_NAME, vm_port=DEFAULT_VM_PORT, host_token_fn=None):
+    def __init__(self, vm_name=DEFAULT_VM_NAME, vm_port=DEFAULT_VM_PORT, host_token_fn=None, event_cb=None, telemetry_sink=None):
         self.vm_name = str(vm_name or DEFAULT_VM_NAME)
         self.vm_port = int(vm_port or DEFAULT_VM_PORT)
         self.vm_user = os.environ.get('FARMBOT_VM_USER', 'gamibg')
         self.vm_pass = os.environ.get('FARMBOT_VM_PASS', '123456')
         self._host_token_fn = host_token_fn
+        self._event_cb = event_cb
+        self._telemetry_sink = telemetry_sink
+        self._active_run_id = ''
+        self._last_backup_ref = ''
+        self._proxy_stats = {'tx_bytes': 0, 'rx_bytes': 0, 'write_stalls': 0, 'max_write_stall_ms': 0.0}
         self._lock = threading.RLock()
         self._boot_cond = threading.Condition(self._lock)
         self._boot_waiter_active = False
@@ -76,6 +81,38 @@ class VmGamingBridge:
             self._orchestrator = _vmg.DualOsResourceOrchestrator(vm_name=self.vm_name)
         except Exception:
             self._orchestrator = None
+
+    def set_active_run_id(self, run_id):
+        with self._lock:
+            self._active_run_id = str(run_id or '').strip()
+
+    def _emit_event(self, operation, event_code, severity='info', outcome='', expected=None, actual=None,
+                    duration_ms=None, details=None, error=None, run_id='', sync_fsync=False):
+        cb = self._event_cb
+        if not callable(cb):
+            return
+        rid = str(run_id or self._active_run_id or '').strip()
+        if not rid:
+            return
+        try:
+            cb(
+                rid,
+                operation=operation,
+                event_code=event_code,
+                severity=severity,
+                outcome=outcome,
+                expected=expected,
+                actual=actual,
+                duration_ms=duration_ms,
+                target=VM_TARGET_ID,
+                guest_target='monitor:0',
+                details=details,
+                error=error,
+                sync_fsync=sync_fsync,
+            )
+        except Exception:
+            # Keep diagnostic failures completely separate from save safety checks!
+            pass
 
     def _run_ps(self, cmd, timeout=15):
         if os.name != 'nt':
@@ -413,6 +450,10 @@ class VmGamingBridge:
 
     def _ensure_saves_imported(self, game_hint='', require_save_sync=False, force_host_overwrite=False):
         """Ensure scoped game saves are content-verified in the VM for this boot generation."""
+        # Room pre-warm and media connections have no selected game. Importing every
+        # profile here races the subsequent scoped import and can cache stale data.
+        if not game_hint and not require_save_sync and not force_host_overwrite:
+            return {'ok': True, 'synced': 0, 'deferred': True}
         specs = self._save_sync_specs(game_hint=game_hint)
         want_ids = {s['id'] for s in specs}
         with self._lock:
@@ -422,7 +463,7 @@ class VmGamingBridge:
                 and want_ids.issubset(self._synced_root_ids)
                 and (not require_save_sync or bool(want_ids))
             )
-            if game_hint:
+            if game_hint and already_done and not force_host_overwrite:
                 self._active_game_hint = str(game_hint)
         if already_done and not force_host_overwrite:
             return {'ok': True, 'synced': 0, 'cached': True}
@@ -431,6 +472,8 @@ class VmGamingBridge:
             with self._lock:
                 self._saves_synced_gen = cur_gen
                 self._synced_root_ids.update(want_ids)
+                if game_hint:
+                    self._active_game_hint = str(game_hint)
         return sr
 
     @staticmethod
@@ -560,12 +603,29 @@ class VmGamingBridge:
             return all_specs
         if 'elden' in hint:
             return [s for s in all_specs if s['id'] == 'elden_ring']
-        if 'wukong' in hint or '\\b1\\' in hint or '/b1/' in hint or 'black myth' in hint:
+        basename = hint.replace('\\', '/').rsplit('/', 1)[-1]
+        if ('wukong' in hint or '\\b1\\' in hint or '/b1/' in hint or 'black myth' in hint
+                or basename in ('b1', 'b1.exe', 'b1-win64-shipping.exe')):
             return [s for s in all_specs if s['id'] == 'b1']
+        if 'resident evil requiem' in hint or basename in ('re9', 're9.exe'):
+            # Use the installation's existing app-specific save directory. Keep
+            # other layouts on the generic mapping when this one isn't present.
+            sub = os.path.join('GSE Saves', '3764200')
+            host_root = os.path.join(roam, sub)
+            if os.path.isdir(host_root):
+                return [{'id': 're9', 'host': host_root, 'env': 'APPDATA',
+                         'sub': sub, 'scope': 're9'}]
         if 'kingdomcome' in hint or 'kingdom come' in hint or 'kcd' in hint:
             return [s for s in all_specs if s['id'] == 'kcd2']
         # Unrecognized game: only touch generic emulator save dirs, never unrelated dedicated games!
         return [s for s in all_specs if s['scope'] == 'emu']
+
+    @staticmethod
+    def _save_manifest_key(rid, rel):
+        # Preserve the original three-way sync baseline across the RE9 scope change.
+        if rid == 're9':
+            return 'gse_saves/' + os.path.join('3764200', rel.lower())
+        return f'{rid}/{rel.lower()}'
 
     @staticmethod
     def _save_sync_pairs():
@@ -813,7 +873,7 @@ class VmGamingBridge:
                         continue
                     rel = os.path.relpath(h_full, h_root)
                     key = (rid, rel.lower())
-                    mkey = f'{rid}/{rel.lower()}'
+                    mkey = self._save_manifest_key(rid, rel)
                     try:
                         h_sha = self._file_sha256(h_full)
                     except OSError as exc:
@@ -868,8 +928,28 @@ class VmGamingBridge:
         err_msg = ''
         if conflicts:
             err_msg = f"Guest has newer/diverged save ({conflicts[0]['id']}/{conflicts[0]['rel']}); backed up to {conflicts[0]['guest_backup']}"
+            self._last_backup_ref = str(conflicts[0].get('guest_backup') or '')
         elif failed:
             err_msg = f"Save import failed for {failed[0]['file']}: {failed[0]['error']}"
+        self._emit_event(
+            'save_import',
+            'host_to_vm_sync',
+            severity='info' if ok_all else ('warn' if conflicts else 'error'),
+            outcome='verified' if ok_all else ('conflict' if conflicts else 'failed'),
+            expected='all_scoped_saves_verified',
+            actual=f'synced={synced},failed={len(failed)},conflicts={len(conflicts)}',
+            details={
+                'direction': 'host_to_vm',
+                'game_hint': str(game_hint or ''),
+                'synced_files': synced,
+                'failed_count': len(failed),
+                'conflict_count': len(conflicts),
+                'last_backup_ref': self._last_backup_ref,
+                'note': 'file_equality_verified_not_game_load',
+            },
+            error={'chain': [err_msg], 'final_outcome': 'blocked'} if err_msg else None,
+            sync_fsync=True,
+        )
         return {
             'ok': ok_all,
             'synced': synced,
@@ -923,7 +1003,7 @@ class VmGamingBridge:
             if not sp or not rel or not v_full or not v_sha:
                 continue
 
-            mkey = f'{rid}/{rel.lower()}'
+            mkey = self._save_manifest_key(rid, rel)
             dst = os.path.join(sp['host'], rel)
             h_exists = os.path.isfile(dst)
             h_sha = ''
@@ -979,7 +1059,7 @@ class VmGamingBridge:
 
                 # Write collision-free, hash-verified immutable backup of Host file BEFORE moving!
                 if h_exists:
-                    self._make_immutable_backup(dst, run_tag, 'host_pre_export', rid, rel, h_sha)
+                    self._last_backup_ref = self._make_immutable_backup(dst, run_tag, 'host_pre_export', rid, rel, h_sha)
 
                 os.replace(tmp_dst, dst)
                 final_sha = self._file_sha256(dst)
@@ -1005,6 +1085,24 @@ class VmGamingBridge:
             err_msg = f"Save export failed for {failed[0]['file']}: {failed[0]['error']}"
         elif conflicts:
             err_msg = f"Save export conflict for {conflicts[0]['id']}/{conflicts[0]['rel']}: {conflicts[0]['reason']}"
+        self._emit_event(
+            'save_export',
+            'vm_to_host_sync',
+            severity='info' if ok_all else ('warn' if conflicts else 'error'),
+            outcome='verified' if ok_all else ('conflict' if conflicts else 'failed'),
+            expected='modified_guest_saves_exported',
+            actual=f'synced={synced},failed={len(failed)},conflicts={len(conflicts)}',
+            details={
+                'direction': 'vm_to_host',
+                'game_hint': str(hint or ''),
+                'synced_files': synced,
+                'failed_count': len(failed),
+                'conflict_count': len(conflicts),
+                'last_backup_ref': self._last_backup_ref,
+            },
+            error={'chain': [err_msg], 'final_outcome': 'kept_vm_safe'} if err_msg else None,
+            sync_fsync=True,
+        )
         return {
             'ok': ok_all,
             'synced': synced,
@@ -1033,6 +1131,16 @@ class VmGamingBridge:
             except Exception as exc:
                 save_export = {'ok': False, 'synced': 0, 'error': str(exc)}
             if not save_export.get('ok') and not force_poweroff:
+                self._emit_event(
+                    'vm_shutdown',
+                    'shutdown_blocked_save_export',
+                    severity='error',
+                    outcome='blocked',
+                    expected='save_export_verified',
+                    actual=save_export.get('error') or 'export_failed',
+                    details={'reason': reason, 'force_poweroff': False},
+                    sync_fsync=True,
+                )
                 return {
                     'ok': False,
                     'reason': reason,
@@ -1153,13 +1261,19 @@ class VmGamingBridge:
         # Rewrite target=vm:gaming -> target=monitor:0 and strip client-specific token (auth via Authorization header!)
         qs = urllib.parse.parse_qsl(raw_query or '', keep_blank_values=True)
         new_qs = []
+        ws_run_id = ''
+        is_video_ws = (path == '/ws/stream' and not any(k == 'mode' and v.lower() == 'control' for k, v in qs))
         for k, v in qs:
             if k == 'token':
                 continue
+            if k == 'run_id' and v:
+                ws_run_id = str(v).strip()
             if k == 'target' and v == VM_TARGET_ID:
                 new_qs.append((k, 'monitor:0'))
             else:
                 new_qs.append((k, v))
+        if ws_run_id:
+            self.set_active_run_id(ws_run_id)
         tok = self._auth_token()
         vm_path = path + ('?' + urllib.parse.urlencode(new_qs) if new_qs else '')
 
@@ -1191,7 +1305,8 @@ class VmGamingBridge:
 
             stop_ev = threading.Event()
 
-            def _pump(src, dst):
+            def _pump(src, dst, is_rx=False):
+                local_bytes = 0
                 try:
                     while not stop_ev.is_set():
                         try:
@@ -1206,10 +1321,28 @@ class VmGamingBridge:
                             continue
                         if not chunk:
                             break
+                        t_w0 = time.monotonic()
                         dst.sendall(chunk)
+                        w_ms = (time.monotonic() - t_w0) * 1000.0
+                        local_bytes += len(chunk)
+                        if w_ms >= 150.0:
+                            with self._lock:
+                                self._proxy_stats['write_stalls'] += 1
+                                if w_ms > self._proxy_stats['max_write_stall_ms']:
+                                    self._proxy_stats['max_write_stall_ms'] = round(w_ms, 2)
+                            self._emit_event(
+                                'proxy_forward',
+                                'ws_write_stall',
+                                severity='warn',
+                                outcome='delayed',
+                                duration_ms=w_ms,
+                                details={'direction': 'vm_to_client' if is_rx else 'client_to_vm', 'chunk_bytes': len(chunk)},
+                            )
                 except OSError:
                     pass
                 finally:
+                    with self._lock:
+                        self._proxy_stats['rx_bytes' if is_rx else 'tx_bytes'] += local_bytes
                     stop_ev.set()
                     for s in (src, dst):
                         try:
@@ -1217,15 +1350,58 @@ class VmGamingBridge:
                         except OSError:
                             pass
 
-            t1 = threading.Thread(target=_pump, args=(client_sock, vm_sock), daemon=True)
-            t2 = threading.Thread(target=_pump, args=(vm_sock, client_sock), daemon=True)
+            t1 = threading.Thread(target=_pump, args=(client_sock, vm_sock, False), daemon=True)
+            t2 = threading.Thread(target=_pump, args=(vm_sock, client_sock, True), daemon=True)
             t1.start()
             t2.start()
+
+            # Periodically checkpoint guest host_metrics/host_timeline while the VM stream is live
+            t_ckpt = None
+            if is_video_ws and ws_run_id and self._telemetry_sink is not None:
+                def _checkpoint_loop():
+                    while not stop_ev.wait(10.0):
+                        self._pull_guest_telemetry_checkpoint(ws_run_id)
+                    # Final checkpoint right when the stream closes while VM is still up
+                    self._pull_guest_telemetry_checkpoint(ws_run_id)
+                t_ckpt = threading.Thread(target=_checkpoint_loop, daemon=True, name='VM-TelemetryCheckpoint')
+                t_ckpt.start()
+
             t1.join(timeout=3.0) if stop_ev.is_set() else t1.join()
             t2.join(timeout=2.0)
+            if t_ckpt is not None:
+                t_ckpt.join(timeout=2.5)
             return True, ''
         finally:
             try:
                 vm_sock.close()
             except OSError:
                 pass
+
+    def _pull_guest_telemetry_checkpoint(self, run_id):
+        """Fetch guest host_metrics + host_timeline for exact run_id while VM is alive & store on Host."""
+        sink = self._telemetry_sink
+        if sink is None or not run_id:
+            return False
+        try:
+            qs_vm = urllib.parse.urlencode({'sid': run_id, 'target': 'monitor:0'})
+            code, raw, _ = self.proxy_http('GET', f'/api/session-reports/host-telemetry?{qs_vm}', timeout=2.5, auto_boot=False)
+            if code == 200 and raw:
+                tel = json.loads(raw.decode('utf-8', errors='replace'))
+                if isinstance(tel, dict) and tel.get('matched_exact'):
+                    hm = tel.get('host_metrics') or {}
+                    htl = tel.get('host_timeline') or []
+                    if hm or htl:
+                        with self._lock:
+                            hm_copy = dict(hm)
+                            hm_copy['proxy_stats'] = dict(self._proxy_stats)
+                        sink.record_host_metrics(VM_TARGET_ID, hm_copy, session_id=run_id, timeline=htl)
+                        sink.set_guest_telemetry_status(run_id, 'matched', 'live_checkpoint')
+                        return True
+                sink.set_guest_telemetry_status(run_id, 'mismatched', 'guest_sid_not_found')
+            else:
+                sink.set_guest_telemetry_status(run_id, 'rejected', f'guest_http_{code}')
+        except socket.timeout:
+            sink.set_guest_telemetry_status(run_id, 'timed_out', 'checkpoint_timeout')
+        except Exception as exc:
+            sink.set_guest_telemetry_status(run_id, 'unavailable', type(exc).__name__)
+        return False

@@ -224,6 +224,29 @@ class Bot:
         self.state = state
         payload = dict(time=datetime.now().isoformat(), serial=self.instance['serial'], state=state, **details)
         self.log.info('STATE %s', json.dumps(payload))
+        # Record structured farming lifecycle/guard events to v3 telemetry journal (non-blocking, zero crash impact)
+        try:
+            fb5_dir = str(ROOT.parent / 'FarmBot5')
+            if fb5_dir not in sys.path:
+                sys.path.insert(0, fb5_dir)
+            import telemetry_journal as _tj
+            j = getattr(self, '_diag_journal', None)
+            if j is None:
+                j = _tj.TelemetryJournal(ROOT / 'session_reports' / 'journals', component='farm_worker')
+                self._diag_journal = j
+                self._farm_run_id = _tj.make_run_id('farm')
+            sev = 'error' if any(tok in str(state).lower() for tok in ('error', 'fail', 'stopped_full', 'stuck')) else 'info'
+            j.record_event(
+                run_id=getattr(self, '_farm_run_id', 'farm_run'),
+                operation='farming',
+                event_code=str(state),
+                severity=sev,
+                outcome=str(state),
+                target=f'emu:{self.instance.get("serial", "")}',
+                details={k: v for k, v in details.items() if isinstance(v, (str, int, float, bool))},
+            )
+        except Exception:
+            pass
         path = ROOT / 'logs' / (device_file_id(self.instance['serial']) + '_status.json')
         temporary = path.with_name(f'{path.stem}.{os.getpid()}.tmp')
         try:

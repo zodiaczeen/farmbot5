@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 654
-APK_VERSION_NAME = '6.0.0-alpha55'
+APK_VERSION_CODE = 655
+APK_VERSION_NAME = '6.0.0-alpha56'
 _WOL_CACHE = None
 
 
@@ -658,7 +658,11 @@ class Controller:
                     if str(HERE) not in sys.path:
                         sys.path.insert(0, str(HERE))
                     import vm_bridge
-                    self._vm_bridge = vm_bridge.VmGamingBridge(host_token_fn=lambda: self.token)
+                    self._vm_bridge = vm_bridge.VmGamingBridge(
+                    host_token_fn=lambda: self.token,
+                    event_cb=self.session_reports().record_run_event,
+                    telemetry_sink=self.session_reports(),
+                )
         return self._vm_bridge
 
     def p2p(self):
@@ -2015,7 +2019,7 @@ class Controller:
             'host.py', 'desktop.py', 'fast_capture.py', 'wgc_capture.py', 'fast_touch.py',
             'stream_runtime.py', 'h264_streamer.py', 'native_nvenc_encoder.py', 'audio_streamer.py',
             'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
-            'gaming_room.py', 'game_catalog.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py',
+            'gaming_room.py', 'game_catalog.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py', 'telemetry_journal.py',
             'udp_p2p.py', 'remote_gpu_profile.py', 'benchmark_gaming.py', 'vm_bridge.py', 'vm_governor.py',
             'webrtc_media.py', 'webrtc_source.py',
             'bin/farmbot7_nvenc.exe',
@@ -3779,6 +3783,40 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def _vm_launch_step(self, vm, run_id, stage, payload):
+        """Require explicit guest confirmation before advancing the room state."""
+        started = time.monotonic()
+        code, raw, _ = vm.proxy_http(
+            'POST', '/api/gaming/' + stage, json.dumps(payload).encode('utf-8'),
+            timeout=35.0, auto_boot=False,
+        )
+        try:
+            result = json.loads(raw) if isinstance(raw, (bytes, bytearray, str)) else raw
+        except ValueError:
+            result = None
+        if not isinstance(result, dict):
+            result = {}
+        needs_process = stage == 'start' and bool(payload.get('game_path'))
+        confirmed = (code == 200 and result.get('ok') is True
+                     and (not needs_process or result.get('launched') is True))
+        detail = result.get('error') or (
+            'No game process was launched' if needs_process and result.get('ok') is True
+            else 'Guest did not confirm the request (HTTP %s)' % code
+        )
+        vm._emit_event('game_' + stage, 'VM_GAME_' + stage.upper(),
+                       severity='info' if confirmed else 'error',
+                       outcome='success' if confirmed else 'failed',
+                       duration_ms=round((time.monotonic() - started) * 1000),
+                       actual={'http_status': code, 'confirmed': confirmed},
+                       error=None if confirmed else str(detail), run_id=run_id)
+        if confirmed:
+            return result
+        self.send(code if 400 <= code < 600 else 502, {
+            'ok': False, 'stage': stage, 'run_id': run_id,
+            'error': 'Gaming VM %s failed. %s' % (stage, detail),
+        })
+        return None
+
     def send(self, status, body=b'', typ='application/json', headers=None):
         if not isinstance(body, bytes):
             body = json.dumps(body).encode('utf-8')
@@ -4084,7 +4122,8 @@ class Handler(BaseHTTPRequestHandler):
                 view_allowed = (
                     '/api/status', '/api/screens', '/api/preview', '/api/emulator-stream',
                     '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
-                    '/api/session-reports', '/api/session-reports/latest', '/api/session-reports/file', '/api/session-reports/bundle',
+                    '/api/session-reports', '/api/session-reports/latest', '/api/session-reports/file',
+                    '/api/session-reports/diagnostic', '/api/session-reports/bundle',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
                     '/api/gaming/room', '/api/gaming/icon', '/api/gaming/vdd-status', '/api/gaming/vm-status',
                 )
@@ -4165,6 +4204,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/session-reports/bundle':
                 bname, zbytes = c.session_reports().export_support_bundle(q.get('name', [''])[0])
                 self.send(200, zbytes, 'application/zip', headers={'Content-Disposition': f'attachment; filename="{bname}"'})
+                return
+            if path == '/api/session-reports/diagnostic':
+                dname, dtext = c.session_reports().export_diagnostic_report(q.get('name', [''])[0])
+                if q.get('preview', [''])[0] == '1':
+                    self.send(200, {'ok': True, 'file': dname, 'text': dtext, 'redacted': True})
+                else:
+                    self.send(200, dtext.encode('utf-8'), 'text/plain; charset=utf-8',
+                              headers={'Content-Disposition': f'attachment; filename="{dname}"'})
                 return
             if path == '/api/session-reports/host-telemetry':
                 sid_q = q.get('sid', [''])[0]
@@ -4616,7 +4663,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(401, {'error': 'Pair with PC'})
                 return
             if not self.has_perm('admin'):
-                if path in ('/api/webrtc/offer', '/api/session-report'):
+                if path in ('/api/webrtc/offer', '/api/session-report', '/api/session-reports/chunk'):
                     pass  # Viewing screens and uploading session diagnostics allowed for any authenticated guest
                 elif path in ('/api/p2p/offer', '/api/p2p/close'):
                     if not (self.has_perm('pc_control') or self.has_perm('gaming_buddy')):
@@ -4753,6 +4800,9 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if path == '/api/gaming/start':
                     if getattr(rm, 'monitor', '') == 'vm:gaming':
+                        import telemetry_journal as _tj
+                        run_id = str(b.get('run_id') or '').strip() or _tj.make_run_id('game')
+                        c.vm().set_active_run_id(run_id)
                         raw_gp = str(b.get('game_path') or rm.game_path or '').strip()
                         raw_gn = str(b.get('game_name') or rm.game_name or '').strip()
                         resolved_gp = raw_gp
@@ -4789,40 +4839,39 @@ class Handler(BaseHTTPRequestHandler):
                         vm_gp = c.vm().translate_for_live_vm(resolved_gp)
                         vm_cwd = c.vm().translate_for_live_vm(resolved_cwd) if resolved_cwd else ''
                         # Open & launch directly inside VM (monitor:0 = VM's RTX 3050 1080p60 Virtual Display!)
-                        c.vm().proxy_http('POST', '/api/gaming/open', json.dumps({
+                        opened = self._vm_launch_step(c.vm(), run_id, 'open', {
                             'mode': rm.mode,
                             'max_slots': rm.max_slots,
                             'monitor': 'monitor:0',
                             'game_path': vm_gp,
                             'game_name': raw_gn,
-                        }).encode('utf-8'))
-                        code_vm, raw_vm, _ = c.vm().proxy_http('POST', '/api/gaming/start', json.dumps({
+                        })
+                        if opened is None:
+                            return
+                        out_obj = self._vm_launch_step(c.vm(), run_id, 'start', {
                             'game_path': vm_gp,
                             'game_name': raw_gn,
                             'arguments': resolved_args,
                             'working_dir': vm_cwd,
-                        }).encode('utf-8'), timeout=35.0)
+                        })
+                        if out_obj is None:
+                            return
                         with rm.lock:
                             rm.game_path = raw_gp or rm.game_path
                             rm.game_name = raw_gn or rm.game_name
-                            if code_vm == 200:
-                                rm.state = 'playing'
-                        try:
-                            out_obj = json.loads(raw_vm.decode('utf-8', errors='replace')) if isinstance(raw_vm, (bytes, bytearray)) else (raw_vm or {})
-                        except Exception:
-                            out_obj = {'ok': code_vm == 200}
-                        if isinstance(out_obj, dict):
-                            out_obj['vm_game_path'] = vm_gp
-                            out_obj['save_sync'] = boot.get('save_sync')
-                            vm_st = c.vm().status()
-                            if float(vm_st.get('ram_gb') or 0.0) <= 2.6:
-                                out_obj['ram_warning'] = (
-                                    f"Gaming VM has only {vm_st.get('ram_gb', 2.0):.1f} GB RAM; "
-                                    "AAA games may stutter from pagefile thrashing. Free >= 6 GB Host RAM or switch to Monitor 2."
-                                )
-                            out_obj['room'] = rm.snapshot(for_device_id=dev_key)
-                            out_obj['vm'] = vm_st
-                        self.send(code_vm, out_obj)
+                            rm.state = 'playing'
+                        out_obj['run_id'] = run_id
+                        out_obj['vm_game_path'] = vm_gp
+                        out_obj['save_sync'] = boot.get('save_sync')
+                        vm_st = c.vm().status()
+                        if float(vm_st.get('ram_gb') or 0.0) <= 2.6:
+                            out_obj['ram_warning'] = (
+                                f"Gaming VM has only {vm_st.get('ram_gb', 2.0):.1f} GB RAM; "
+                                "AAA games may stutter from pagefile thrashing. Free >= 6 GB Host RAM or switch to Monitor 2."
+                            )
+                        out_obj['room'] = rm.snapshot(for_device_id=dev_key)
+                        out_obj['vm'] = vm_st
+                        self.send(200, out_obj)
                         return
                     self.send(200, rm.launch_and_start(
                         game_path=b.get('game_path', ''),
@@ -5129,20 +5178,46 @@ class Handler(BaseHTTPRequestHandler):
                     try:
                         vm_st = c.vm().status()
                         if vm_st.get('state') == 'Running' and vm_st.get('farmbot_ready'):
-                            sid_rep = str(rec_payload.get('session_id') or '').strip()
+                            sid_rep = str(rec_payload.get('run_id') or rec_payload.get('session_id') or '').strip()
                             qs_vm = urllib.parse.urlencode({'sid': sid_rep, 'target': 'monitor:0'})
                             code_t, raw_t, _ = c.vm().proxy_http('GET', f'/api/session-reports/host-telemetry?{qs_vm}', timeout=3.0, auto_boot=False)
                             if code_t == 200 and raw_t:
                                 vm_tel = json.loads(raw_t.decode('utf-8', errors='replace'))
-                                if isinstance(vm_tel, dict):
+                                if isinstance(vm_tel, dict) and vm_tel.get('matched_exact'):
                                     if vm_tel.get('host_metrics') and not rec_payload.get('host_metrics'):
                                         rec_payload['host_metrics'] = vm_tel['host_metrics']
                                     if vm_tel.get('host_timeline') and not rec_payload.get('host_timeline'):
                                         rec_payload['host_timeline'] = vm_tel['host_timeline']
-                    except Exception:
-                        pass
+                                    rec_payload['guest_telemetry_status'] = {'status': 'matched', 'reason': 'exact_session_match'}
+                                else:
+                                    rec_payload['guest_telemetry_status'] = {'status': 'mismatched', 'reason': f'no_exact_guest_match_for_{sid_rep or "empty"}'}
+                            else:
+                                rec_payload['guest_telemetry_status'] = {'status': 'rejected', 'reason': f'guest_http_{code_t}'}
+                        else:
+                            rec_payload['guest_telemetry_status'] = {'status': 'unavailable', 'reason': f'vm_state_{vm_st.get("state", "Off")}'}
+                    except socket.timeout:
+                        rec_payload['guest_telemetry_status'] = {'status': 'timed_out', 'reason': 'guest_telemetry_fetch_timeout'}
+                    except Exception as exc_gt:
+                        rec_payload['guest_telemetry_status'] = {'status': 'unavailable', 'reason': f'guest_fetch_error:{type(exc_gt).__name__}'}
                 res = c.session_reports().save(rec_payload, build=APK_VERSION_NAME)
                 self.send(200, res)
+                return
+            if path == '/api/session-reports/chunk':
+                res = c.session_reports().ingest_chunk(
+                    run_id=str(b.get('run_id') or b.get('session_id') or ''),
+                    source=str(b.get('source') or 'unknown'),
+                    attempt_id=str(b.get('attempt_id') or ''),
+                    seq=int(b.get('seq') or 0),
+                    chunk_data=b.get('data') if isinstance(b.get('data'), dict) else {},
+                )
+                self.send(200 if res.get('ok') else 400, res)
+                return
+            if path == '/api/session-reports/rebuild':
+                res = c.session_reports().rebuild_partial_from_journal(
+                    run_id=str(b.get('run_id') or ''),
+                    build=APK_VERSION_NAME,
+                )
+                self.send(200 if res.get('ok') else 404, res)
                 return
             if path == '/api/session-reports/bookmark':
                 res = c.session_reports().record_bookmark(
@@ -5677,8 +5752,11 @@ class Handler(BaseHTTPRequestHandler):
 
         # Monitor streams share ONE 1-to-N NVENC broadcast hub (3-4 players share a single 0.78ms GPU encode!).
         ws_started_at = time.monotonic()
-        stream_sid = secrets.token_hex(4)
+        req_run_id = str(q.get('run_id', [''])[0] or '').strip()[:64]
+        stream_sid = req_run_id or secrets.token_hex(4)
         state['session_id'] = stream_sid
+        state['run_id'] = stream_sid
+        state['attempt_id'] = str(q.get('attempt_id', [''])[0] or '').strip()[:48]
         host_last_st = {}
         host_timeline = []
         host_agg = {

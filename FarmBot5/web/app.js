@@ -179,12 +179,17 @@ async function api(path, body) {
     throw new Error('Pair with PC');
   }
   if (!res.ok) {
-    let errMsg = 'Request failed';
+    const route = path.split('?')[0];
+    const action = route === '/api/gaming/start' ? 'Start game'
+      : route === '/api/gaming/open' ? 'Open gaming room' : route;
+    let errMsg = '';
     try {
       const parsed = await res.json();
-      errMsg = parsed.error || errMsg;
+      if (typeof parsed?.error === 'string') errMsg = parsed.error.trim();
+      if (!errMsg && typeof parsed?.message === 'string') errMsg = parsed.message.trim();
     } catch (_) {}
-    throw new Error(errMsg);
+    const failure = action + ' failed (HTTP ' + res.status + ')';
+    throw new Error(errMsg ? failure + '. ' + errMsg : failure);
   }
   return res.json();
 }
@@ -3221,7 +3226,8 @@ async function refreshSessionReportsPanel() {
     const items = res?.reports || [];
     const controlsHtml = `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
       <select id="repFilterTarget" style="width:auto;padding:4px 8px;font-size:12px;">
-        <option value="" ${_reportFilterTarget === '' ? 'selected' : ''}>All Monitors</option>
+        <option value="" ${_reportFilterTarget === '' ? 'selected' : ''}>All Targets</option>
+        <option value="vm:gaming" ${_reportFilterTarget === 'vm:gaming' ? 'selected' : ''}>Gaming VM</option>
         <option value="monitor:0" ${_reportFilterTarget === 'monitor:0' ? 'selected' : ''}>Monitor 1 (RTX)</option>
         <option value="monitor:1" ${_reportFilterTarget === 'monitor:1' ? 'selected' : ''}>Monitor 2</option>
       </select>
@@ -3249,6 +3255,7 @@ async function refreshSessionReportsPanel() {
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
               <button type="button" class="secondary small-btn" data-view-report="${esc(it.file)}">View</button>
               <button type="button" class="secondary small-btn" data-copy-report="${esc(it.file)}">Copy</button>
+              <button type="button" class="secondary small-btn" data-share-diag="${esc(it.file)}">Share diagnostic report</button>
               <button type="button" class="secondary small-btn" data-zip-report="${esc(it.file)}">ZIP</button>
               <button type="button" class="secondary small-btn" data-pin-report="${esc(it.file)}" data-pinned="${it.pinned ? '1' : '0'}">${pinLbl}</button>
               <button type="button" class="secondary small-btn" data-del-report="${esc(it.file)}">Del</button>
@@ -3298,6 +3305,35 @@ async function refreshSessionReportsPanel() {
           }
         } catch (e) {
           msg('Could not load report: ' + e.message);
+        }
+      });
+    });
+    listEl.querySelectorAll('[data-share-diag]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const fname = btn.getAttribute('data-share-diag');
+        const pre = listEl.querySelector(`[data-preview-for="${CSS.escape(fname)}"]`);
+        try {
+          const r = await api('/api/session-reports/diagnostic?name=' + encodeURIComponent(fname) + '&preview=1');
+          const dtext = r?.text || '';
+          if (pre && dtext) {
+            pre.textContent = dtext;
+            pre.hidden = false;
+          }
+          if (navigator.share && dtext) {
+            try {
+              const file = new File([dtext], r.file || (fname.replace(/\.txt$/, '_diagnostic.txt')), { type: 'text/plain;charset=utf-8' });
+              if (navigator.canShare && navigator.canShare({ files: [file] })) {
+                await navigator.share({ title: 'FarmBot Diagnostic Report', files: [file] });
+                msg('Shared redacted diagnostic report!');
+                return;
+              }
+            } catch (_) {}
+          }
+          window.location.href = '/api/session-reports/diagnostic?name=' + encodeURIComponent(fname);
+          try { if (dtext) await navigator.clipboard.writeText(dtext); } catch (_) {}
+          msg(`Downloaded & copied redacted diagnostic report (${r?.file || fname})!`);
+        } catch (e) {
+          msg('Share diagnostic failed: ' + e.message);
         }
       });
     });

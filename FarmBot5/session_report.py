@@ -17,28 +17,17 @@ from datetime import datetime
 from pathlib import Path
 
 
+import telemetry_journal as tj
+
 _SENSITIVE_KEY_RE = re.compile(r'(token|secret|password|cookie|authorization|pair_key|api_key|webhook)', re.I)
 _USER_PATH_RE = re.compile(r'[A-Za-z]:\\Users\\[^\\/\s"\']+', re.I)
 _IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
 
 
-def _redact_value(val):
-    """Redact credentials, local user paths, and raw IP addresses from support-bundle exports."""
-    if isinstance(val, dict):
-        out = {}
-        for k, v in val.items():
-            if _SENSITIVE_KEY_RE.search(str(k)):
-                out[k] = '<REDACTED>'
-            else:
-                out[k] = _redact_value(v)
-        return out
-    if isinstance(val, list):
-        return [_redact_value(x) for x in val]
-    if isinstance(val, str):
-        s = _USER_PATH_RE.sub(r'C:\\Users\\<USER>', val)
-        s = _IPV4_RE.sub('<IP>', s)
-        return s
-    return val
+def _redact_value(val, redactor=None):
+    """Redact credentials, local user paths, raw IPs & pseudonymize identifiers consistently."""
+    r = redactor if redactor is not None else tj.ReportRedactor()
+    return r.sanitize(val)
 
 
 def _percentile(vals, pct):
@@ -402,11 +391,198 @@ def format_report_text(record):
     if anomalies:
         anomalies_total = int(record.get('anomalies_total') or len(anomalies))
         anomalies_omitted = int(record.get('anomalies_omitted') or max(0, anomalies_total - len(anomalies)))
+        grouped = record.get('grouped_anomalies') or tj.group_repeating_anomalies(anomalies)
         lines.append('')
         hdr = f'--- Anomalies / Events ({len(anomalies)} shown' + (f', {anomalies_omitted} omitted of {anomalies_total} total' if anomalies_omitted > 0 else '') + ') ---'
         lines.append(hdr)
         for ev in anomalies[:30]:
             lines.append(f'  * {ev}')
+        if grouped:
+            lines.append('  Grouped summary (exact counts + first / worst / last):')
+            for g in grouped[:10]:
+                lines.append(f'    - {g["pattern"]} x{g["count"]} | first: {g["first"]} | worst: {g["worst"]} | last: {g["last"]}')
+    return '\n'.join(lines) + '\n'
+
+
+def render_diagnostic_report_v3(record, redactor=None):
+    """Render the single-file, redacted UTF-8 Diagnostic Report from canonical JSON (Page 1 findings + full evidence)."""
+    red = redactor if redactor is not None else tj.ReportRedactor()
+    safe = red.sanitize(dict(record or {}))
+    schema_v = int(safe.get('schema_version') or 2)
+    rev = int(safe.get('report_revision') or 1)
+    intended = safe.get('intended') or {}
+    actual = safe.get('actual') or {}
+    host = safe.get('host_metrics') or {}
+    cov = safe.get('source_coverage') or tj.compute_source_coverage(safe)
+    incidents = safe.get('incidents') or tj.analyze_incidents_v3(safe)
+    hists = safe.get('histograms') or {}
+    legacy_unverified = list(safe.get('legacy_fields_unverified') or [])
+    if schema_v <= 2 and actual.get('queue_age_p95_ms') is not None and actual.get('queue_age_mean_ms') is None:
+        if 'actual.queue_age_p95_ms (legacy mean written into p95 field)' not in legacy_unverified:
+            legacy_unverified.append('actual.queue_age_p95_ms (legacy mean written into p95 field)')
+
+    run_id = safe.get('run_id') or safe.get('session_id') or '?'
+    sid = safe.get('session_id') or run_id
+    attempt_id = safe.get('attempt_id') or ''
+    src = safe.get('source') or '?'
+    tgt = intended.get('target') or '?'
+    gtgt = intended.get('guest_target') or ''
+    link = actual.get('link') or host.get('link') or actual.get('transport') or '?'
+    dur = safe.get('duration_sec', 0)
+    build = safe.get('build') or '?'
+    codec = actual.get('codec') or intended.get('codec') or '?'
+    iw, ih, ifps = intended.get('width', '?'), intended.get('height', '?'), intended.get('fps', '?')
+
+    lines = []
+    # ---- PAGE 1: Executive Summary & Top-8 Incidents ----
+    lines.append(f'Session {sid}    run={run_id}' + (f' attempt={attempt_id}' if attempt_id else '') + f'    {build}    {src} to {tgt}' + (f' (guest:{gtgt})' if gtgt else '') + f' over {link}    {dur} s')
+    lines.append(
+        f'Requested {iw}x{ih}@{ifps} {codec}    '
+        f'Received {actual.get("fps_avg", 0)} FPS average    '
+        f'Final sample {actual.get("fps_last", 0)} FPS    '
+        f'Frames {actual.get("frames", 0)}'
+    )
+    lines.append(
+        f'{actual.get("freezes", 0)} frame gaps >= 50 ms    '
+        f'Longest {actual.get("frame_interval_max_ms", 0)} ms    '
+        f'Peak control RTT {actual.get("input_ack_max_ms", 0)} ms'
+        + (f' (discarded>=5s: {actual.get("input_ack_discarded", 0)})' if int(actual.get('input_ack_discarded') or 0) > 0 else '')
+    )
+    missing = cov.get('missing_sources') or []
+    ev_status = 'Evidence complete' if not missing and not cov.get('torn_tail') else 'Evidence incomplete'
+    lines.append(
+        f'{ev_status}    Schema v{schema_v} rev {rev}    Status: {cov.get("upload_status", "saved")}    '
+        f'Connected: {", ".join(cov.get("connected_sources") or ["none"])}    '
+        f'Missing: {", ".join(missing) if missing else "none"}'
+        + ('    [TORN JOURNAL TAIL DETECTED]' if cov.get('torn_tail') else '')
+    )
+    if legacy_unverified:
+        lines.append('Legacy unverified fields: ' + '; '.join(legacy_unverified))
+    lines.append('')
+
+    if incidents:
+        lines.append('=== Top Incidents (Page 1) ===')
+        for inc in incidents[:8]:
+            lines.append(f'{inc["id"]}  {inc["severity"]}  {inc["title"]}    {inc["window"]}    [{inc.get("confidence", "suspected")}]')
+            lines.append(f'  Observed   {inc["observed"]}')
+            lines.append(f'  Recorded   {inc["recorded"]}')
+            lines.append(f'  Unknown    {inc["unknown"]}')
+            lines.append(f'  Needed     {inc["needed"]}')
+            lines.append(f'  Check      {inc["check"]}')
+            if inc.get('owner'):
+                lines.append(f'  Owner      {inc["owner"]}' + (f'  Evidence: {", ".join(inc["evidence_ids"])}' if inc.get('evidence_ids') else ''))
+            lines.append('')
+    else:
+        lines.append('No incidents recorded for this session.')
+        lines.append('')
+
+    # ---- Chronological Index of ALL Incidents ----
+    if incidents:
+        lines.append('=== Chronological Incident Index ===')
+        chrono = sorted(incidents, key=lambda x: (x.get('onset_s') if x.get('onset_s') is not None else 1e12, x['id']))
+        for inc in chrono:
+            amb = ' [AMBIGUOUS_TIME_MATCH]' if inc.get('ambiguous') else ''
+            lines.append(
+                f'  {inc["id"]} | {inc["severity"]} | {inc["window"]} | {inc["title"]} '
+                f'| confidence={inc.get("confidence")} | match={inc.get("match_method", "direct")}{amb}'
+            )
+        lines.append('')
+
+    # ---- True Latency Distributions & Window Maxima ----
+    lines.append('=== Latency Distributions & Stage Metrics ===')
+    if actual.get('queue_age_mean_ms') is not None or actual.get('queue_age_samples'):
+        lines.append(
+            f'Queue Age (frame-level): mean={actual.get("queue_age_mean_ms")}ms | '
+            f'p95={actual.get("queue_age_p95_ms")}ms | max={actual.get("queue_age_max_ms")}ms | '
+            f'samples={actual.get("queue_age_samples", 0)}'
+        )
+    elif actual.get('queue_age_p95_ms') is not None:
+        lines.append(
+            f'Queue Age (legacy v2, UNVERIFIED mean-as-p95): value={actual.get("queue_age_p95_ms")}ms | '
+            f'max={actual.get("queue_age_max_ms", "unavailable")}ms'
+        )
+    for hname, hsum in sorted(hists.items()):
+        if isinstance(hsum, dict) and hsum.get('count', 0) > 0:
+            lines.append(
+                f'Histogram[{hname}]: count={hsum["count"]} mean={hsum["mean_ms"]}ms '
+                f'p50={hsum["p50_ms"]}ms p95={hsum["p95_ms"]}ms p99={hsum["p99_ms"]}ms max={hsum["max_ms"]}ms'
+            )
+            if hsum.get('precision'):
+                lines.append(f'  Precision: {hsum["precision"]}')
+    st_stats = safe.get('stage_percentiles') or _compute_stage_stats(safe)
+    if st_stats and st_stats.get('ren_ms', {}).get('p95') is not None:
+        pm, dm, rm = st_stats['pkt_ms'], st_stats['dec_ms'], st_stats['ren_ms']
+        cm, wm = st_stats.get('cap_ms') or {}, st_stats.get('ws_ms') or {}
+        lines.append(
+            f'1s-Window Max p50/95/99 (NOT per-frame): '
+            f'pkt={pm["p50"]}/{pm["p95"]}/{pm["p99"]}ms | '
+            f'dec={dm["p50"]}/{dm["p95"]}/{dm["p99"]}ms | '
+            f'ren={rm["p50"]}/{rm["p95"]}/{rm["p99"]}ms | '
+            f'cap={cm.get("p50")}/{cm.get("p95")}/{cm.get("p99")}ms | '
+            f'ws={wm.get("p50")}/{wm.get("p95")}/{wm.get("p99")}ms'
+        )
+    lines.append('')
+
+    # ---- Collection Health & Source Coverage ----
+    lines.append('=== Collection Health & Source Coverage ===')
+    lines.append(f'Expected sources : {", ".join(cov.get("expected_sources") or []) or "none"}')
+    lines.append(f'Connected sources: {", ".join(cov.get("connected_sources") or []) or "none"}')
+    lines.append(f'Missing sources  : {", ".join(cov.get("missing_sources") or []) or "none"}')
+    gts = cov.get('guest_telemetry_status') or {}
+    lines.append(f'Guest telemetry  : {gts.get("status", "unknown")}' + (f' ({gts.get("reason")})' if gts.get('reason') else ''))
+    lines.append(
+        f'Sampling / Drops : mode={cov.get("sampling_mode")} | dropped_routine={cov.get("dropped_routine", 0)} | '
+        f'dropped_critical={cov.get("dropped_critical", 0)} | write_failures={cov.get("write_failures", 0)}'
+    )
+    if cov.get('build_mismatch'):
+        lines.append(f'Build mismatch   : YES ({cov.get("builds_by_source")})')
+    if cov.get('storage_warning'):
+        lines.append(f'Storage warning  : {cov.get("storage_warning")}')
+    seq_h = cov.get('sequence_health') or {}
+    for comp, sh in sorted(seq_h.items()):
+        lines.append(
+            f'  Source[{comp}]: seq {sh["first_seq"]}..{sh["last_seq"]} '
+            f'(count={sh["count"]}, missing_ranges={sh["missing_ranges"]})'
+        )
+    lines.append('')
+
+    # ---- Grouped Anomalies ----
+    grouped = safe.get('grouped_anomalies') or tj.group_repeating_anomalies(safe.get('anomalies') or [])
+    if grouped:
+        lines.append('=== Grouped Repeating Anomalies ===')
+        for g in grouped:
+            lines.append(f'  * {g["pattern"]} (count={g["count"]})')
+            lines.append(f'      first: {g["first"]}')
+            lines.append(f'      worst: {g["worst"]}')
+            lines.append(f'      last : {g["last"]}')
+        lines.append('')
+
+    # ---- Structured Subsystem Events & Operations ----
+    events = safe.get('events') or []
+    if events:
+        lines.append(f'=== Subsystem Operation Evidence ({len(events)} events) ===')
+        for ev in events[:120]:
+            det_s = ''
+            if isinstance(ev.get('details'), dict) and ev['details']:
+                det_s = ' | ' + ', '.join(f'{k}={v}' for k, v in list(ev['details'].items())[:10])
+            err_s = ''
+            if isinstance(ev.get('error'), dict) and ev['error']:
+                err_s = ' | err=' + json.dumps(ev['error'], separators=(',', ':'))
+            lines.append(
+                f'  [{ev.get("utc", "?")}] #{ev.get("seq", 0)} {ev.get("component")}/{ev.get("operation")} '
+                f'{ev.get("event_code")} ({ev.get("severity")}) -> {ev.get("outcome", "")}'
+                + (f' op={ev.get("operation_id")}' if ev.get('operation_id') else '')
+                + (f' parent={ev.get("parent_id")}' if ev.get('parent_id') else '')
+                + (f' dur={ev.get("duration_ms")}ms' if ev.get('duration_ms') is not None else '')
+                + det_s + err_s
+            )
+        if len(events) > 120:
+            lines.append(f'  ... ({len(events) - 120} additional events omitted from text preview; present in canonical JSON)')
+        lines.append('')
+
+    # ---- Classic Intended vs Actual Summary (redacted) ----
+    lines.append('=== Detailed Summary (Redacted) ===')
+    lines.append(format_report_text(safe).rstrip())
     return '\n'.join(lines) + '\n'
 
 
@@ -424,6 +600,10 @@ class SessionReportStore:
         self._bookmarks_by_session = {}
         self._client_sids = {}
         self._host_files_by_sid = {}
+        self._files_by_run_id = {}
+        self._events_by_run = {}
+        self._guest_status_by_run = {}
+        self.journal = tj.TelemetryJournal(self.dir / 'journals', component='host')
 
     def record_bookmark(self, session_id='', target='', note='Manual stutter mark'):
         """R2: Record a user-triggered stutter bookmark attached to the active session without pausing play."""
@@ -454,18 +634,26 @@ class SessionReportStore:
             return any(k[0] == full_sid for k in self._client_sids)
 
     def get_host_telemetry(self, session_id='', target=''):
-        """Return stored host_metrics + host_timeline for (session_id, target) so parent Host can join VM telemetry."""
+        """Return stored host_metrics + host_timeline strictly matching (session_id, target) — never substitutes another session."""
         sid = str(session_id or '').strip()
         tgt = str(target or '').strip()
         with self._lock:
-            hm = self._host_by_session.get((sid, tgt)) if (sid and tgt) else None
-            if hm is None and tgt:
-                hm = self._host_by_target.get(tgt)
-            htl = self._timeline_by_session.get((sid, tgt)) if (sid and tgt) else None
-            if htl is None and tgt:
-                htl = self._timeline_by_target.get(tgt)
+            if sid and tgt:
+                hm = self._host_by_session.get((sid, tgt))
+                htl = self._timeline_by_session.get((sid, tgt))
+                return {
+                    'ok': bool(hm or htl),
+                    'matched_exact': bool(hm or htl),
+                    'session_id': sid,
+                    'target': tgt,
+                    'host_metrics': dict(hm) if hm else None,
+                    'host_timeline': list(htl) if htl else None,
+                }
+            hm = self._host_by_target.get(tgt) if tgt else None
+            htl = self._timeline_by_target.get(tgt) if tgt else None
             return {
                 'ok': bool(hm or htl),
+                'matched_exact': False,
                 'session_id': sid,
                 'target': tgt,
                 'host_metrics': dict(hm) if hm else None,
@@ -486,28 +674,212 @@ class SessionReportStore:
                     old_k = next(iter(self._host_by_session))
                     self._host_by_session.pop(old_k, None)
                     self._timeline_by_session.pop(old_k, None)
-            if tgt:
+            elif tgt:
+                # Only populate legacy unscoped target cache when NO session_id was supplied
                 self._host_by_target[tgt] = snap
                 if tl is not None:
                     self._timeline_by_target[tgt] = tl
+
+    def record_run_event(self, run_id, **kwargs):
+        """Attach a structured v3 operation/decision event to run_id (journaled + in-memory bounded ring)."""
+        rid = str(run_id or '').strip()
+        if not rid:
+            return None
+        ev = self.journal.record_event(run_id=rid, **kwargs)
+        if ev is not None:
+            with self._lock:
+                lst = self._events_by_run.setdefault(rid, [])
+                lst.append(ev)
+                if len(lst) > 512:
+                    del lst[:-512]
+                if len(self._events_by_run) > 64:
+                    self._events_by_run.pop(next(iter(self._events_by_run)))
+        return ev
+
+    def set_guest_telemetry_status(self, run_id, status, reason='', detail=''):
+        rid = str(run_id or '').strip()
+        if not rid:
+            return
+        with self._lock:
+            self._guest_status_by_run[rid] = {
+                'status': str(status),
+                'reason': str(reason or ''),
+                'detail': str(detail or '')[:200],
+                'updated_utc': tj.utc_now_iso(),
+            }
+            if len(self._guest_status_by_run) > 64:
+                self._guest_status_by_run.pop(next(iter(self._guest_status_by_run)))
+
+    def ingest_chunk(self, run_id, source, attempt_id, seq, chunk_data):
+        """Idempotently ingest a streaming/late telemetry chunk; merges into existing report & bumps revision."""
+        rid = str(run_id or '').strip()
+        src = str(source or 'unknown').strip()
+        att = str(attempt_id or '').strip()
+        seq_i = int(seq or 0)
+        ack = self.journal.record_chunk(rid, src, att, seq_i, chunk_data, kind='chunk')
+        if not ack.get('ok') or ack.get('duplicate'):
+            return ack
+        data = chunk_data if isinstance(chunk_data, dict) else {}
+        with self._lock:
+            # Buffer events & host checkpoints for active or not-yet-finalized runs
+            evs = data.get('events')
+            if isinstance(evs, list) and evs:
+                lst = self._events_by_run.setdefault(rid, [])
+                lst.extend(evs)
+                if len(lst) > 512:
+                    del lst[:-512]
+            if data.get('host_metrics') and data.get('target'):
+                self._host_by_session[(rid, str(data['target']))] = dict(data['host_metrics'])
+            if data.get('host_timeline') and data.get('target'):
+                cur_htl = self._timeline_by_session.setdefault((rid, str(data['target'])), [])
+                cur_htl.extend(data['host_timeline'])
+                if len(cur_htl) > 1200:
+                    del cur_htl[:-1200]
+            # If report is already saved on disk, merge late chunk idempotently & bump report_revision!
+            existing_paths = self._files_by_run_id.get(rid)
+            if existing_paths:
+                txt_p, json_p = existing_paths
+                if json_p.is_file():
+                    try:
+                        rec = json.loads(json_p.read_text(encoding='utf-8'))
+                        if data.get('host_metrics'):
+                            rec['host_metrics'] = dict(data['host_metrics'])
+                            rec['guest_telemetry_status'] = {'status': 'matched', 'reason': 'late_chunk_merged'}
+                        if data.get('host_timeline'):
+                            htl = list(rec.get('host_timeline') or [])
+                            htl.extend(data['host_timeline'])
+                            rec['host_timeline'] = htl
+                            rec['raw_host_timeline'] = list(htl)
+                        if data.get('client_timeline'):
+                            ctl = list(rec.get('client_timeline') or [])
+                            ctl.extend(data['client_timeline'])
+                            rec['client_timeline'] = ctl
+                            rec['raw_client_timeline'] = list(ctl)
+                        if isinstance(evs, list) and evs:
+                            all_evs = list(rec.get('events') or [])
+                            all_evs.extend(evs)
+                            rec['events'] = all_evs
+                        rec['report_revision'] = int(rec.get('report_revision') or 1) + 1
+                        rec['stage_percentiles'] = _compute_stage_stats(rec)
+                        rec['source_coverage'] = tj.compute_source_coverage(rec)
+                        rec['incidents'] = tj.analyze_incidents_v3(rec)
+                        rec['verdicts'] = analyze_verdicts(rec)
+                        new_txt = format_report_text(rec)
+                        self._write_atomic_pair_unlocked(txt_p, json_p, rec, new_txt)
+                        ack['merged_late'] = True
+                        ack['report_revision'] = rec['report_revision']
+                    except Exception:
+                        pass
+        return ack
+
+    def rebuild_partial_from_journal(self, run_id, build='6.0.0'):
+        """Rebuild a partial v3 report from complete local journal entries after crash/restart; flags torn tails."""
+        rid = str(run_id or '').strip()
+        if not rid:
+            return {'ok': False, 'error': 'Missing run_id'}
+        jdata = self.journal.read_run_journal(rid)
+        if not jdata.get('exists') or not jdata.get('entries'):
+            return {'ok': False, 'error': 'No journal entries for run_id', 'torn_tail': bool(jdata.get('torn_tail'))}
+        events = []
+        client_tl = []
+        host_tl = []
+        host_metrics = None
+        source = 'supervisor'
+        target = ''
+        for entry in jdata['entries']:
+            kind = entry.get('kind')
+            d = entry.get('data')
+            if kind == 'event' and isinstance(d, dict):
+                events.append(d)
+                if d.get('target') and not target:
+                    target = str(d['target'])
+                if d.get('component') and source == 'supervisor':
+                    source = str(d['component'])
+            elif kind == 'chunk' and isinstance(d, dict):
+                if isinstance(d.get('events'), list):
+                    events.extend(d['events'])
+                if isinstance(d.get('client_timeline'), list):
+                    client_tl.extend(d['client_timeline'])
+                if isinstance(d.get('host_timeline'), list):
+                    host_tl.extend(d['host_timeline'])
+                if isinstance(d.get('host_metrics'), dict):
+                    host_metrics = dict(d['host_metrics'])
+                if d.get('target') and not target:
+                    target = str(d['target'])
+        payload = {
+            'run_id': rid,
+            'session_id': rid,
+            'source': source,
+            'device_name': 'Recovered Journal',
+            'duration_sec': 0.0,
+            'outcome': 'interrupted',
+            'upload_status': 'partial',
+            'torn_tail': bool(jdata.get('torn_tail')),
+            'corrupt_journal_lines': int(jdata.get('corrupt_lines') or 0),
+            'intended': {'target': target or 'unknown'},
+            'actual': {'frames': 0},
+            'events': events,
+            'client_timeline': client_tl,
+            'host_timeline': host_tl,
+        }
+        if host_metrics:
+            payload['host_metrics'] = host_metrics
+        return self.save(payload, build=build, force=True)
+
+    @staticmethod
+    def _write_atomic_pair_unlocked(txt_path, json_path, record, text):
+        json_payload = json.dumps(record, indent=2)
+        json_tmp = json_path.parent / ('.' + json_path.name + '.tmp')
+        txt_tmp = txt_path.parent / ('.' + txt_path.name + '.tmp')
+        try:
+            with open(json_tmp, 'w', encoding='utf-8') as jf:
+                jf.write(json_payload)
+                jf.flush()
+                try:
+                    os.fsync(jf.fileno())
+                except OSError:
+                    pass
+            os.replace(str(json_tmp), str(json_path))
+            with open(txt_tmp, 'w', encoding='utf-8') as tf:
+                tf.write(text)
+                tf.flush()
+                try:
+                    os.fsync(tf.fileno())
+                except OSError:
+                    pass
+            os.replace(str(txt_tmp), str(txt_path))
+        except Exception:
+            for tmp_p in (json_tmp, txt_tmp):
+                try:
+                    if tmp_p.exists():
+                        tmp_p.unlink()
+                except OSError:
+                    pass
+            raise
 
     def save(self, payload, build='6.0.0', force=False):
         record = dict(payload or {})
         src_val = str(record.get('source') or '').strip()
         dur_val = float(record.get('duration_sec') or 0)
         actual_d = record.get('actual') if isinstance(record.get('actual'), dict) else {}
+        outcome_val = str(record.get('outcome') or '').strip().lower()
+        has_events = bool(record.get('events') or record.get('anomalies'))
         has_any_metric = bool(actual_d.get('frames') or actual_d.get('fps_avg') or actual_d.get('fps_last'))
-        if not force and not src_val and dur_val < 1.0 and not has_any_metric:
+        # Retain zero-frame failed attempts & runs with structured events; skip only anonymous empty 0s noise!
+        if not force and not src_val and dur_val < 1.0 and not has_any_metric and not has_events and outcome_val not in ('failed', 'interrupted', 'blocked', 'conflict'):
             return {'ok': False, 'skipped': True, 'error': 'Skipped empty 0s session report', 'text': ''}
         is_pc_host = (src_val.lower() == 'pc-host')
-        if is_pc_host and not force and not has_any_metric:
+        if is_pc_host and not force and not has_any_metric and not has_events and outcome_val not in ('failed', 'interrupted'):
             return {'ok': False, 'skipped': True, 'error': 'Skipped empty pc-host report', 'text': ''}
         record['build'] = str(record.get('build') or build)
         record['timestamp'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
         record['saved_at'] = time.time()
+        raw_run_id = str(record.get('run_id') or '').strip()
         raw_sid = str(record.get('session_id') or '').strip()
-        full_sid = raw_sid if raw_sid else secrets.token_hex(4)
+        full_sid = raw_sid or raw_run_id or secrets.token_hex(4)
+        run_id = raw_run_id or full_sid
         record['session_id'] = full_sid
+        record['run_id'] = run_id
         sid_slug = _safe_slug(full_sid, 'sid')
         tgt = str((record.get('intended') or {}).get('target') or '').strip()
         key = (full_sid, tgt)
@@ -516,19 +888,46 @@ class SessionReportStore:
             if is_pc_host:
                 if key in self._client_sids or (not tgt and any(k[0] == full_sid for k in self._client_sids)):
                     return {'ok': False, 'skipped': True, 'error': 'Client report already recorded for session', 'text': ''}
+            lookup_id = raw_run_id or raw_sid
             if not record.get('host_metrics') and tgt:
-                # Strict match by (session_id, target) or exact target only — NEVER cross-blame another monitor!
-                hm = self._host_by_session.get((raw_sid, tgt)) if raw_sid else None
-                if hm is None and not raw_sid:
-                    hm = self._host_by_target.get(tgt)
+                # Strict match by (run_id/session_id, target); NEVER substitute another session's data!
+                hm = self._host_by_session.get((lookup_id, tgt)) if lookup_id else self._host_by_target.get(tgt)
                 if hm:
                     record['host_metrics'] = dict(hm)
             if not record.get('host_timeline') and tgt:
-                htl = self._timeline_by_session.get((raw_sid, tgt)) if raw_sid else None
-                if htl is None and not raw_sid:
-                    htl = self._timeline_by_target.get(tgt)
+                htl = self._timeline_by_session.get((lookup_id, tgt)) if lookup_id else self._timeline_by_target.get(tgt)
                 if htl:
                     record['host_timeline'] = list(htl)
+            # Attach buffered run events & deduplicate by (component, seq, operation_id) so journal rebuilds never duplicate!
+            run_evs = self._events_by_run.pop(run_id, None) or (self._events_by_run.pop(raw_sid, None) if raw_sid else None)
+            if run_evs or record.get('events'):
+                merged_evs = []
+                seen_ev = set()
+                for ev in (list(run_evs or []) + list(record.get('events') or [])):
+                    ek = (ev.get('component'), ev.get('seq'), ev.get('operation_id')) if isinstance(ev, dict) else id(ev)
+                    if ek in seen_ev:
+                        continue
+                    seen_ev.add(ek)
+                    merged_evs.append(ev)
+                record['events'] = merged_evs
+            gts = self._guest_status_by_run.pop(run_id, None) or (self._guest_status_by_run.pop(raw_sid, None) if raw_sid else None)
+            if gts and 'guest_telemetry_status' not in record:
+                record['guest_telemetry_status'] = gts
+            elif tgt == 'vm:gaming' and 'guest_telemetry_status' not in record:
+                if record.get('host_metrics') or record.get('host_timeline'):
+                    record['guest_telemetry_status'] = {'status': 'matched', 'reason': 'exact_session_match'}
+                else:
+                    record['guest_telemetry_status'] = {'status': 'unavailable', 'reason': 'no_matching_guest_sample'}
+            # Normalize any raw histogram dicts passed in into standardized summaries
+            raw_hists = record.get('histograms')
+            if isinstance(raw_hists, dict):
+                norm_h = {}
+                for hname, hval in raw_hists.items():
+                    if isinstance(hval, dict) and 'counts' in hval:
+                        norm_h[hname] = tj.BoundedHistogram.from_dict(hval).summary()
+                    elif isinstance(hval, dict):
+                        norm_h[hname] = hval
+                record['histograms'] = norm_h
             # R2: Preserve raw timelines separately and attach bookmarks + stage percentiles!
             if record.get('host_timeline') and 'raw_host_timeline' not in record:
                 record['raw_host_timeline'] = list(record['host_timeline'])
@@ -541,8 +940,15 @@ class SessionReportStore:
                 for bm in bms:
                     anoms.append(f'[{bm["wall_time"]}] BOOKMARK: {bm["note"]}')
                 record['anomalies'] = anoms
+            if record.get('anomalies') and 'grouped_anomalies' not in record:
+                record['grouped_anomalies'] = tj.group_repeating_anomalies(record['anomalies'])
             record['stage_percentiles'] = _compute_stage_stats(record)
-            record['schema_version'] = 2
+            record['collection_health'] = dict(self.journal.health_snapshot(), **(record.get('collection_health') or {}))
+            record['schema_version'] = tj.SCHEMA_VERSION
+            record['report_revision'] = int(record.get('report_revision') or 1)
+            record['upload_status'] = str(record.get('upload_status') or 'saved')
+            record['source_coverage'] = tj.compute_source_coverage(record)
+            record['incidents'] = tj.analyze_incidents_v3(record)
             record['verdicts'] = analyze_verdicts(record)
             text = format_report_text(record)
             self.dir.mkdir(parents=True, exist_ok=True)
@@ -552,35 +958,10 @@ class SessionReportStore:
             base = f'session_{stamp}_{slug}_{sid_slug}_{uniq}'
             txt_path = self.dir / f'{base}.txt'
             json_path = self.dir / f'{base}.json'
-            # R4: Atomic JSON-first commit (write tmp -> fsync -> replace) BEFORE marking _client_sids or removing superseded host files!
-            json_payload = json.dumps(record, indent=2)
-            json_tmp = self.dir / f'.{base}.json.tmp'
-            txt_tmp = self.dir / f'.{base}.txt.tmp'
-            try:
-                with open(json_tmp, 'w', encoding='utf-8') as jf:
-                    jf.write(json_payload)
-                    jf.flush()
-                    try:
-                        os.fsync(jf.fileno())
-                    except OSError:
-                        pass
-                os.replace(str(json_tmp), str(json_path))
-                with open(txt_tmp, 'w', encoding='utf-8') as tf:
-                    tf.write(text)
-                    tf.flush()
-                    try:
-                        os.fsync(tf.fileno())
-                    except OSError:
-                        pass
-                os.replace(str(txt_tmp), str(txt_path))
-            except Exception:
-                for tmp_p in (json_tmp, txt_tmp):
-                    try:
-                        if tmp_p.exists():
-                            tmp_p.unlink()
-                    except OSError:
-                        pass
-                raise
+            self._write_atomic_pair_unlocked(txt_path, json_path, record, text)
+            self._files_by_run_id[run_id] = (txt_path, json_path)
+            if len(self._files_by_run_id) > 128:
+                self._files_by_run_id.pop(next(iter(self._files_by_run_id)))
             if not is_pc_host:
                 self._client_sids[key] = True
                 if len(self._client_sids) > 128:
@@ -597,7 +978,17 @@ class SessionReportStore:
                 if len(self._host_files_by_sid) > 128:
                     self._host_files_by_sid.pop(next(iter(self._host_files_by_sid)))
             self._prune_unlocked()
-            return {'ok': True, 'file': txt_path.name, 'path': str(txt_path), 'session_id': full_sid, 'text': text, 'verdicts': record['verdicts']}
+            return {
+                'ok': True,
+                'file': txt_path.name,
+                'path': str(txt_path),
+                'session_id': full_sid,
+                'run_id': run_id,
+                'report_revision': record['report_revision'],
+                'upload_status': record['upload_status'],
+                'text': text,
+                'verdicts': record['verdicts'],
+            }
 
     def _pins_path(self):
         return self.dir / 'pins.json'
@@ -655,8 +1046,25 @@ class SessionReportStore:
                 self._save_pins_unlocked(pins)
             return {'ok': removed, 'file': name}
 
+    def export_diagnostic_report(self, filename):
+        """Export one redacted UTF-8 diagnostic text file generated from the canonical JSON (v2 & v3 compatible)."""
+        name = Path(str(filename or '')).name
+        if not name.startswith('session_') or not name.endswith('.txt'):
+            raise ValueError('Invalid session report filename')
+        with self._lock:
+            txt_p = self.dir / name
+            if not txt_p.is_file():
+                raise FileNotFoundError('Session report not found')
+            jp = txt_p.with_suffix('.json')
+            rec = json.loads(jp.read_text(encoding='utf-8')) if jp.is_file() else {}
+            raw_txt = txt_p.read_text(encoding='utf-8')
+        red = tj.ReportRedactor()
+        diag_text = render_diagnostic_report_v3(rec, redactor=red) if rec else red.sanitize_text(raw_txt)
+        diag_name = name[:-4] + '_diagnostic.txt'
+        return diag_name, diag_text
+
     def export_support_bundle(self, filename):
-        """Export a redacted support-bundle ZIP (manifest, summary, incidents, timelines, clock-sync, sha256sums)."""
+        """Export a redacted v3 support-bundle ZIP (manifest, diagnostic_report, summary, source_coverage, operations, crashes, timelines, sha256sums)."""
         name = Path(str(filename or '')).name
         if not name.startswith('session_') or not name.endswith('.txt'):
             raise ValueError('Invalid session report filename')
@@ -667,11 +1075,15 @@ class SessionReportStore:
             raw_txt = txt_p.read_text(encoding='utf-8')
             jp = txt_p.with_suffix('.json')
             rec = json.loads(jp.read_text(encoding='utf-8')) if jp.is_file() else {}
-        safe_rec = _redact_value(rec)
-        safe_txt = _redact_value(raw_txt)
+        red = tj.ReportRedactor()
+        safe_rec = _redact_value(rec, redactor=red)
+        safe_txt = _redact_value(raw_txt, redactor=red)
+        diag_txt = render_diagnostic_report_v3(rec, redactor=red) if rec else safe_txt
         c_tl = safe_rec.get('raw_client_timeline') or safe_rec.get('client_timeline') or []
         h_tl = safe_rec.get('raw_host_timeline') or safe_rec.get('host_timeline') or []
-        incidents = []
+        events = safe_rec.get('events') or []
+        crashes = [ev for ev in events if 'crash' in str(ev.get('event_code') or '').lower() or str(ev.get('severity') or '').lower() == 'critical']
+        incidents = list(safe_rec.get('incidents') or [])
         for w in c_tl:
             worst_ms = max(float(w.get('pkt_max_ms') or 0), float(w.get('dec_max_ms') or 0), float(w.get('ren_max_ms') or 0))
             if worst_ms >= 50.0 or int(w.get('frz') or 0) > 0:
@@ -681,15 +1093,19 @@ class SessionReportStore:
         for an in (safe_rec.get('anomalies') or []):
             incidents.append({'type': 'anomaly', 'message': an})
 
+        src_cov = safe_rec.get('source_coverage') or tj.compute_source_coverage(safe_rec)
         manifest = {
             'schema_version': int(safe_rec.get('schema_version') or 2),
+            'report_revision': int(safe_rec.get('report_revision') or 1),
             'exported_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
             'redacted': True,
+            'run_id': safe_rec.get('run_id', safe_rec.get('session_id', '')),
             'session_id': safe_rec.get('session_id', ''),
             'build': safe_rec.get('build', ''),
             'source': safe_rec.get('source', ''),
             'target': (safe_rec.get('intended') or {}).get('target', ''),
             'timing_source': (safe_rec.get('actual') or {}).get('timing_source', 'unknown'),
+            'upload_status': safe_rec.get('upload_status', 'saved'),
             'verdicts': safe_rec.get('verdicts') or [],
         }
         config_doc = {
@@ -697,12 +1113,17 @@ class SessionReportStore:
             'actual': safe_rec.get('actual') or {},
             'host_metrics': safe_rec.get('host_metrics') or {},
             'stage_percentiles': safe_rec.get('stage_percentiles') or {},
+            'histograms': safe_rec.get('histograms') or {},
         }
         csync = safe_rec.get('clock_sync')
         files = {
             'manifest.json': json.dumps(manifest, indent=2).encode('utf-8'),
+            'diagnostic_report.txt': diag_txt.encode('utf-8'),
             'summary.md': ('# FarmBot Support Bundle\n\n```\n' + safe_txt + '```\n').encode('utf-8'),
+            'source_coverage.json': json.dumps(src_cov, indent=2).encode('utf-8'),
             'incidents.jsonl': ('\n'.join(json.dumps(x) for x in incidents) + ('\n' if incidents else '')).encode('utf-8'),
+            'operations.jsonl': ('\n'.join(json.dumps(x) for x in events) + ('\n' if events else '')).encode('utf-8'),
+            'crash_records.jsonl': ('\n'.join(json.dumps(x) for x in crashes) + ('\n' if crashes else '')).encode('utf-8'),
             'pc.events.jsonl': ('\n'.join(json.dumps(x) for x in h_tl) + ('\n' if h_tl else '')).encode('utf-8'),
             'pixel.events.jsonl': ('\n'.join(json.dumps(x) for x in c_tl) + ('\n' if c_tl else '')).encode('utf-8'),
             'clock-sync.jsonl': ((json.dumps(csync) + '\n') if csync else '').encode('utf-8'),

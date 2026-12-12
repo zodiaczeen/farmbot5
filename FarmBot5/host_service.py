@@ -42,6 +42,26 @@ def _rotate_log(path: Path, max_bytes: int = 5 * 1024 * 1024):
         pass
 
 
+def _record_supervisor_event(root: Path, event_code: str, severity: str = 'info', outcome: str = '', details=None):
+    """Append a structured v3 supervisor event (working dir, data root, child exits, bind conflicts)."""
+    try:
+        if str(HERE) not in sys.path:
+            sys.path.insert(0, str(HERE))
+        import telemetry_journal as tj
+        j = tj.TelemetryJournal(root / 'session_reports' / 'journals', component='host_service')
+        j.record_event(
+            run_id='supervisor',
+            operation='service',
+            event_code=event_code,
+            severity=severity,
+            outcome=outcome,
+            details=details or {},
+            sync_fsync=True,
+        )
+    except Exception:
+        pass
+
+
 def main():
     p = argparse.ArgumentParser(description='FarmBot 6 Standalone Background Host Supervisor')
     p.add_argument('--root', default=str(HERE.parent / 'astra'))
@@ -55,6 +75,28 @@ def main():
     log_path = root / 'farmbot5_host.log'
     stop_flag = root / 'farmbot_service_stop'
     pid_file = root / 'farmbot_service.pid'
+
+    # Flag divergent requested vs launcher-configured root in supervisor journal
+    try:
+        l_cfg = Path(os.environ.get('LOCALAPPDATA', '')) / 'FarmBot5' / 'launcher.json'
+        cfg_root = ''
+        if l_cfg.is_file():
+            cfg_root = str(json.loads(l_cfg.read_text(encoding='utf-8')).get('engine_root') or '')
+        divergent = bool(cfg_root and Path(cfg_root).resolve() != root)
+        _record_supervisor_event(
+            root,
+            'service_start',
+            severity='warn' if divergent else 'info',
+            outcome='divergent_root' if divergent else 'ok',
+            details={
+                'service_mode': 'background_supervisor',
+                'port': int(args.port),
+                'divergent_root': divergent,
+                'cwd_matches_root': Path.cwd().resolve() == root,
+            },
+        )
+    except Exception:
+        pass
 
     # Only exit early if a verified FarmBot Host is ALREADY healthy on this port.
     # If an unrelated process occupies the port, stay alive and wait until the port clears!
@@ -109,7 +151,14 @@ def main():
                     creationflags=CREATE_NO_WINDOW,
                 )
                 # The host observes the same stop flag and waits for its workers.
-                proc.wait()
+                rc = proc.wait()
+                _record_supervisor_event(
+                    root,
+                    'child_exit',
+                    severity='info' if (rc == 0 or stop_flag.exists()) else 'error',
+                    outcome='clean_stop' if stop_flag.exists() else f'exit_code_{rc}',
+                    details={'exit_code': int(rc), 'port': int(args.port), 'restart_scheduled': not stop_flag.exists()},
+                )
             if stop_flag.exists():
                 break
             time.sleep(2.5)

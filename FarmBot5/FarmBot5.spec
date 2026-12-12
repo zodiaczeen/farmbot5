@@ -32,6 +32,7 @@ a = Analysis(
         ('vm_governor.py', '.'),
         ('game_catalog.py', '.'),
         ('session_report.py', '.'),
+        ('telemetry_journal.py', '.'),
         ('udp_p2p.py', '.'),
         ('remote_gpu_profile.py', '.'),
         ('benchmark_gaming.py', '.'),

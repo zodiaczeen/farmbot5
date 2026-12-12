@@ -1756,7 +1756,7 @@ class CaptureLifecycleTests(unittest.TestCase):
             self.assertIn('Clock Sync (monotonic_uptime_delta)', res['text'])
             self.assertIn('BOOKMARK: Boss fight hitch', res['text'])
             saved_json = json.loads(Path(res['path']).with_suffix('.json').read_text(encoding='utf-8'))
-            self.assertEqual(saved_json['schema_version'], 2)
+            self.assertGreaterEqual(saved_json['schema_version'], 3)
             self.assertEqual(len(saved_json['raw_client_timeline']), 2)
             self.assertEqual(len(saved_json['raw_host_timeline']), 1)
             self.assertEqual(len(store.list_reports(limit=10, offset=0, target='monitor:1', symptom='presentation gap')), 1)
