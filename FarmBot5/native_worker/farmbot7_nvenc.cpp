@@ -399,14 +399,24 @@ struct NvencSession {
         return fn.nvEncReconfigureEncoder(encoder, &rc) == NV_ENC_SUCCESS;
     }
 
+    std::string lastErr;
+    NVENCSTATUS lastStatus = NV_ENC_SUCCESS;
+
     bool encode_slot(int slotIdx, uint64_t ptsUs, bool forceIdr,
                      std::vector<uint8_t>& outBytes, bool& outIsKey) {
         outBytes.clear();
         outIsKey = false;
+        lastErr.clear();
+        lastStatus = NV_ENC_SUCCESS;
         NV_ENC_MAP_INPUT_RESOURCE mapRes{};
         mapRes.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         mapRes.registeredResource = ringReg[slotIdx];
-        if (fn.nvEncMapInputResource(encoder, &mapRes) != NV_ENC_SUCCESS) return false;
+        NVENCSTATUS mst = fn.nvEncMapInputResource(encoder, &mapRes);
+        if (mst != NV_ENC_SUCCESS) {
+            lastStatus = mst;
+            lastErr = "nvEncMapInputResource failed (status=" + std::to_string((int)mst) + ")";
+            return false;
+        }
 
         NV_ENC_PIC_PARAMS pic{};
         pic.version = NV_ENC_PIC_PARAMS_VER;
@@ -426,14 +436,23 @@ struct NvencSession {
             NV_ENC_LOCK_BITSTREAM lockBs{};
             lockBs.version = NV_ENC_LOCK_BITSTREAM_VER;
             lockBs.outputBitstream = bitstreamBuf;
-            if (fn.nvEncLockBitstream(encoder, &lockBs) == NV_ENC_SUCCESS) {
+            NVENCSTATUS lst = fn.nvEncLockBitstream(encoder, &lockBs);
+            if (lst == NV_ENC_SUCCESS) {
                 outIsKey = (lockBs.pictureType == NV_ENC_PIC_TYPE_IDR || lockBs.pictureType == NV_ENC_PIC_TYPE_I);
                 if (lockBs.bitstreamSizeInBytes > 0 && lockBs.bitstreamBufferPtr) {
                     const uint8_t* ptr = reinterpret_cast<const uint8_t*>(lockBs.bitstreamBufferPtr);
                     outBytes.assign(ptr, ptr + lockBs.bitstreamSizeInBytes);
+                } else {
+                    lastErr = "nvEncLockBitstream returned 0 bytes";
                 }
                 fn.nvEncUnlockBitstream(encoder, bitstreamBuf);
+            } else {
+                lastStatus = lst;
+                lastErr = "nvEncLockBitstream failed (status=" + std::to_string((int)lst) + ")";
             }
+        } else {
+            lastStatus = st;
+            lastErr = "nvEncEncodePicture failed (status=" + std::to_string((int)st) + ")";
         }
         fn.nvEncUnmapInputResource(encoder, mapRes.mappedResource);
         return st == NV_ENC_SUCCESS && !outBytes.empty();
@@ -999,10 +1018,12 @@ int main(int argc, char** argv) {
     uint32_t lastPtsMs = 0;
     int ringIdx = 0;
     int reattachFails = 0;
+    int consecEncodeFails = 0;
     bool firstFrame = true;
 
     int64_t statStartUs = tStartUs;
-    int statFresh = 0, statRep = 0, statEnc = 0;
+    int statFresh = 0, statRep = 0, statEnc = 0, statEncFails = 0;
+    std::string statLastEncErr;
     double statCapMaxMs = 0.0, statEncMaxMs = 0.0, lastIdrMs = 0.0;
     std::vector<uint8_t> auBuf;
     auBuf.reserve(262144);
@@ -1058,6 +1079,7 @@ int main(int argc, char** argv) {
         ringIdx = (ringIdx + 1) % NvencSession::kRingSize;
 
         if (okEnc) {
+            consecEncodeFails = 0;
             ++statEnc;
             double encMs = (double)(te1 - te0) / 1000.0;
             if (encMs > statEncMaxMs) statEncMaxMs = encMs;
@@ -1073,23 +1095,35 @@ int main(int argc, char** argv) {
             if (!write_au_packet(auBuf.data(), (uint32_t)auBuf.size(), flags, ptsMs, cap10, enc10)) {
                 break;
             }
+        } else {
+            ++consecEncodeFails;
+            ++statEncFails;
+            if (!enc.lastErr.empty()) statLastEncErr = enc.lastErr;
+            if (consecEncodeFails >= 30) {
+                emit_error(std::string("NVENC encode failed 30 consecutive frames: ") + (statLastEncErr.empty() ? "unknown" : statLastEncErr));
+                break;
+            }
         }
 
         int64_t now = now_us();
         if (now - statStartUs >= 1000000LL) {
             double dt = (double)(now - statStartUs) / 1000000.0;
-            char buf[384];
+            char buf[512];
             std::snprintf(
                 buf, sizeof(buf),
                 "{\"type\":\"stats\",\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
-                "\"cap_ms_max\":%.2f,\"enc_ms_max\":%.2f,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s}",
+                "\"cap_ms_max\":%.2f,\"enc_ms_max\":%.2f,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s,"
+                "\"enc_fails\":%d,\"last_enc_err\":\"%s\"}",
                 statFresh / dt, statRep / dt, statEnc / dt,
                 statCapMaxMs, statEncMaxMs, lastIdrMs,
-                isZeroCopy ? "true" : "false"
+                isZeroCopy ? "true" : "false",
+                statEncFails,
+                json_escape(statLastEncErr).c_str()
             );
             emit_json(buf);
             statStartUs = now;
-            statFresh = statRep = statEnc = 0;
+            statFresh = statRep = statEnc = statEncFails = 0;
+            statLastEncErr.clear();
             statCapMaxMs = statEncMaxMs = 0.0;
         }
 

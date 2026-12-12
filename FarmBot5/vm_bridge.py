@@ -8,10 +8,14 @@ Manages the Hyper-V GPU-P Gaming VM ('FarmBotGamingVM') on demand:
   - Automatic host -> VM game path translation (D:\... -> Z:\...) over the 10 Gbps internal vSwitch
   - Clean VM shutdown on session end so 100% of Pool B RAM + RTX 3050 returns to the host immediately
 """
+import base64
+import hashlib
 import json
 import os
 import select
+import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -19,6 +23,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
+from datetime import datetime
 from pathlib import Path
 
 VM_TARGET_ID = 'vm:gaming'
@@ -43,12 +49,17 @@ class VmGamingBridge:
     def __init__(self, vm_name=DEFAULT_VM_NAME, vm_port=DEFAULT_VM_PORT, host_token_fn=None):
         self.vm_name = str(vm_name or DEFAULT_VM_NAME)
         self.vm_port = int(vm_port or DEFAULT_VM_PORT)
+        self.vm_user = os.environ.get('FARMBOT_VM_USER', 'gamibg')
+        self.vm_pass = os.environ.get('FARMBOT_VM_PASS', '123456')
         self._host_token_fn = host_token_fn
         self._lock = threading.RLock()
         self._boot_cond = threading.Condition(self._lock)
         self._boot_waiter_active = False
         self._boot_gen = 0
         self._saves_synced_gen = -1
+        self._synced_root_ids = set()
+        self._boot_save_baseline = {}
+        self._active_game_hint = ''
         self._cache = {}
         self._cache_ts = 0.0
         self._booting = False
@@ -214,23 +225,36 @@ class VmGamingBridge:
         except Exception:
             return 8.0
 
-    def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=2.0, max_gb=5.0, reserve_host_gb=5.5):
-        """Boot FarmBotGamingVM safely with strict host-RAM protection (never starves VS Code/Windows)."""
+    def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=2.0, max_gb=5.0,
+                       reserve_host_gb=5.5, require_save_sync=False, game_hint='',
+                       force_host_save_overwrite=False):
+        """Boot FarmBotGamingVM safely with strict host-RAM protection (never starves VS Code/Windows).
+
+        When require_save_sync=True (used before launching a game), save import MUST succeed
+        with verified SHA-256 content before returning ok=True so a game never boots into a
+        fresh/stale playthrough.
+        """
         self.cancel_auto_shutdown()
         st = self.status(force=True)
         if not st.get('available'):
             return {'ok': False, 'error': f"Hyper-V VM '{self.vm_name}' is not installed", 'status': st}
         if st.get('state') == 'Running' and st.get('farmbot_ready'):
             self._start_memory_governor()
-            with self._lock:
-                need_sync = (self._saves_synced_gen != self._boot_gen)
-                cur_gen = self._boot_gen
-            if need_sync:
-                sr = self.sync_saves_host_to_vm()
-                if sr.get('ok'):
-                    with self._lock:
-                        self._saves_synced_gen = cur_gen
-            return {'ok': True, 'already_running': True, 'ip': st['ip'], 'status': st}
+            sr = self._ensure_saves_imported(
+                game_hint=game_hint,
+                require_save_sync=require_save_sync,
+                force_host_overwrite=force_host_save_overwrite,
+            )
+            if require_save_sync and not sr.get('ok'):
+                return {
+                    'ok': False,
+                    'already_running': True,
+                    'ip': st['ip'],
+                    'error': sr.get('error') or 'Game save sync failed before launch',
+                    'save_sync': sr,
+                    'status': st,
+                }
+            return {'ok': True, 'already_running': True, 'ip': st['ip'], 'save_sync': sr, 'status': st}
 
         # Single-flight boot coordination: concurrent Video/Control/Audio WS requests share ONE boot/repair pass!
         with self._boot_cond:
@@ -242,16 +266,45 @@ class VmGamingBridge:
                         break
                     self._boot_cond.wait(timeout=min(1.0, rem))
                 cur = self.status(force=True)
-                return {
-                    'ok': bool(cur.get('farmbot_ready')),
-                    'ip': cur.get('ip', ''),
-                    'error': '' if cur.get('farmbot_ready') else (self._last_error or 'Gaming VM not ready'),
-                    'status': cur,
-                }
+                if not cur.get('farmbot_ready'):
+                    return {
+                        'ok': False,
+                        'ip': cur.get('ip', ''),
+                        'error': self._last_error or 'Gaming VM not ready',
+                        'status': cur,
+                    }
+                sr = self._ensure_saves_imported(
+                    game_hint=game_hint,
+                    require_save_sync=require_save_sync,
+                    force_host_overwrite=force_host_save_overwrite,
+                )
+                if require_save_sync and not sr.get('ok'):
+                    return {
+                        'ok': False,
+                        'ip': cur.get('ip', ''),
+                        'error': sr.get('error') or 'Game save sync failed before launch',
+                        'save_sync': sr,
+                        'status': cur,
+                    }
+                return {'ok': True, 'ip': cur.get('ip', ''), 'save_sync': sr, 'status': cur}
             st = self.status(force=True)
             if st.get('state') == 'Running' and st.get('farmbot_ready'):
                 self._start_memory_governor()
-                return {'ok': True, 'already_running': True, 'ip': st['ip'], 'status': st}
+                sr = self._ensure_saves_imported(
+                    game_hint=game_hint,
+                    require_save_sync=require_save_sync,
+                    force_host_overwrite=force_host_save_overwrite,
+                )
+                if require_save_sync and not sr.get('ok'):
+                    return {
+                        'ok': False,
+                        'already_running': True,
+                        'ip': st['ip'],
+                        'error': sr.get('error') or 'Game save sync failed before launch',
+                        'save_sync': sr,
+                        'status': st,
+                    }
+                return {'ok': True, 'already_running': True, 'ip': st['ip'], 'save_sync': sr, 'status': st}
             if st.get('state') == 'Off':
                 free_gb = self._host_free_ram_gb()
                 # Strictly preserve >= 1.5-2.5 GB free physical RAM for Host Windows + VS Code + DWM + Audio/Wi-Fi DPCs!
@@ -261,6 +314,8 @@ class VmGamingBridge:
                 self._booting = True
                 self._boot_started = time.monotonic()
                 self._boot_gen += 1
+                self._synced_root_ids.clear()
+                self._boot_save_baseline.clear()
                 self._last_error = ''
                 # Microsoft GPU-P requires STATIC RAM (DynamicMemoryEnabled=$false).
                 # Scale static VM RAM smoothly to available host headroom (VM uses its 12 GB NVMe pagefile for game overflow).
@@ -299,23 +354,30 @@ class VmGamingBridge:
                 cur = self.status(force=True)
                 if cur.get('state') == 'Running' and cur.get('farmbot_ready'):
                     self._booting = False
-                    with self._lock:
-                        need_sync = (self._saves_synced_gen != self._boot_gen)
-                        cur_gen = self._boot_gen
-                    if need_sync:
-                        sr = self.sync_saves_host_to_vm()
-                        if sr.get('ok'):
-                            with self._lock:
-                                self._saves_synced_gen = cur_gen
-                    return {'ok': True, 'ip': cur['ip'], 'status': cur}
+                    sr = self._ensure_saves_imported(
+                        game_hint=game_hint,
+                        require_save_sync=require_save_sync,
+                        force_host_overwrite=force_host_save_overwrite,
+                    )
+                    if require_save_sync and not sr.get('ok'):
+                        return {
+                            'ok': False,
+                            'ip': cur['ip'],
+                            'error': sr.get('error') or 'Game save sync failed before launch',
+                            'save_sync': sr,
+                            'status': cur,
+                        }
+                    return {'ok': True, 'ip': cur['ip'], 'save_sync': sr, 'status': cur}
                 # Self-heal VM config.json ('instances': []), Private firewall profile, and latest gaming_room.py once IP appears
                 if cur.get('state') == 'Running' and cur.get('ip') and not repaired_cfg:
                     repaired_cfg = True
                     gr_local = str(Path(__file__).resolve().parent / 'gaming_room.py')
                     tok_esc = self._auth_token().replace("'", "''")
+                    u_esc = self.vm_user.replace("'", "''")
+                    p_esc = self.vm_pass.replace("'", "''")
                     fix_ps = (
-                        "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
-                        "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
+                        f"$sec = ConvertTo-SecureString '{p_esc}' -AsPlainText -Force; "
+                        f"$cred = New-Object System.Management.Automation.PSCredential('{u_esc}', $sec); "
                         f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
                         "if ($s) { "
                         f"if (Test-Path '{gr_local}') {{ Copy-Item -Path '{gr_local}' -Destination 'C:\\FarmBot5\\gaming_room.py' -ToSession $s -Force -ErrorAction SilentlyContinue }}; "
@@ -349,166 +411,648 @@ class VmGamingBridge:
                 self._boot_waiter_active = False
                 self._boot_cond.notify_all()
 
+    def _ensure_saves_imported(self, game_hint='', require_save_sync=False, force_host_overwrite=False):
+        """Ensure scoped game saves are content-verified in the VM for this boot generation."""
+        specs = self._save_sync_specs(game_hint=game_hint)
+        want_ids = {s['id'] for s in specs}
+        with self._lock:
+            cur_gen = self._boot_gen
+            already_done = (
+                self._saves_synced_gen == cur_gen
+                and want_ids.issubset(self._synced_root_ids)
+                and (not require_save_sync or bool(want_ids))
+            )
+            if game_hint:
+                self._active_game_hint = str(game_hint)
+        if already_done and not force_host_overwrite:
+            return {'ok': True, 'synced': 0, 'cached': True}
+        sr = self.sync_saves_host_to_vm(game_hint=game_hint, force_host_overwrite=force_host_overwrite)
+        if sr.get('ok'):
+            with self._lock:
+                self._saves_synced_gen = cur_gen
+                self._synced_root_ids.update(want_ids)
+        return sr
+
     @staticmethod
-    def _save_sync_pairs():
-        """Host <-> VM game save profile directory mappings (saves ONLY — excludes 600MB+ shader caches!)."""
+    def _backup_root_dir():
+        hp = os.environ.get('USERPROFILE') or str(Path.home())
+        return Path(hp) / 'FarmBotSaveBackups'
+
+    @classmethod
+    def _manifest_path(cls):
+        return cls._backup_root_dir() / 'sync_manifest.json'
+
+    @classmethod
+    def _load_sync_manifest(cls):
+        p = cls._manifest_path()
+        try:
+            if p.is_file():
+                data = json.loads(p.read_text(encoding='utf-8'))
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            pass
+        return {}
+
+    @classmethod
+    def _save_sync_manifest(cls, manifest):
+        p = cls._manifest_path()
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            tmp = p.with_suffix(f'.tmp_{uuid.uuid4().hex[:8]}')
+            tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding='utf-8')
+            os.replace(str(tmp), str(p))
+        except Exception:
+            pass
+
+    @staticmethod
+    def _file_sha256(path):
+        h = hashlib.sha256()
+        with open(path, 'rb') as f:
+            while True:
+                chunk = f.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        return h.hexdigest().upper()
+
+    @staticmethod
+    def parse_elden_ring_sl2_summary(path):
+        """Parse Elden Ring BND4 .sl2 USER_DATA_10 character slot summary (active slots, levels, playtime)."""
+        try:
+            p = Path(path)
+            size = p.stat().st_size
+            if size < 0x1903400:
+                return {'valid': False, 'active_slots': 0, 'total_seconds': 0, 'max_level': 0, 'names': []}
+            with open(p, 'rb') as f:
+                magic = f.read(4)
+                if magic != b'BND4':
+                    return {'valid': False, 'active_slots': 0, 'total_seconds': 0, 'max_level': 0, 'names': []}
+                f.seek(0x1901D04)
+                flags = f.read(10)
+                if len(flags) < 10:
+                    return {'valid': False, 'active_slots': 0, 'total_seconds': 0, 'max_level': 0, 'names': []}
+                active_slots = 0
+                total_seconds = 0
+                max_level = 0
+                names = []
+                for idx in range(10):
+                    if flags[idx] != 1:
+                        continue
+                    active_slots += 1
+                    f.seek(0x1901D0E + idx * 0x24C)
+                    entry = f.read(0x30)
+                    if len(entry) >= 0x2A:
+                        raw_name = entry[:0x20]
+                        try:
+                            nm = raw_name.decode('utf-16le', errors='ignore').split('\x00', 1)[0].strip()
+                        except Exception:
+                            nm = ''
+                        lvl = struct.unpack_from('<I', entry, 0x22)[0]
+                        secs = struct.unpack_from('<I', entry, 0x26)[0]
+                        if lvl < 1000:
+                            max_level = max(max_level, int(lvl))
+                        if secs < 100_000_000:
+                            total_seconds += int(secs)
+                        if nm:
+                            names.append(nm)
+                return {
+                    'valid': True,
+                    'active_slots': active_slots,
+                    'total_seconds': total_seconds,
+                    'max_level': max_level,
+                    'names': names,
+                }
+        except Exception:
+            return {'valid': False, 'active_slots': 0, 'total_seconds': 0, 'max_level': 0, 'names': []}
+
+    @staticmethod
+    def _is_save_file_included(filename, size_bytes):
+        """Include real save files AND matching .bak recovery files; exclude internal temp/log/backup files."""
+        low = str(filename or '').lower()
+        if size_bytes >= 41943040:
+            return False
+        if low.endswith('.farmbot_backup') or low.endswith('.log') or low.endswith('.tmp'):
+            return False
+        if '.fb_tmp_' in low or '.fb_in_' in low or '.vm_incoming' in low:
+            return False
+        return True
+
+    @staticmethod
+    def _save_sync_specs(game_hint=''):
+        """Game-scoped Host <-> Guest save mappings using dynamic guest profile env resolution (no hardcoded user)."""
         hp = os.environ.get('USERPROFILE') or str(Path.home())
         roam = os.environ.get('APPDATA') or str(Path(hp) / 'AppData' / 'Roaming')
         loc = os.environ.get('LOCALAPPDATA') or str(Path(hp) / 'AppData' / 'Local')
-        vm_u = r'C:\Users\gamibg'
-        return [
-            (os.path.join(roam, 'EldenRing'), os.path.join(vm_u, r'AppData\Roaming\EldenRing')),
-            (os.path.join(roam, 'Goldberg SteamEmu Saves'), os.path.join(vm_u, r'AppData\Roaming\Goldberg SteamEmu Saves')),
-            (os.path.join(roam, 'Goldberg SocialClub Emu Saves'), os.path.join(vm_u, r'AppData\Roaming\Goldberg SocialClub Emu Saves')),
-            (os.path.join(roam, 'Goldberg UplayEmu Saves'), os.path.join(vm_u, r'AppData\Roaming\Goldberg UplayEmu Saves')),
-            (os.path.join(roam, 'GSE Saves'), os.path.join(vm_u, r'AppData\Roaming\GSE Saves')),
-            (os.path.join(loc, 'b1', 'Saved', 'SaveGames'), os.path.join(vm_u, r'AppData\Local\b1\Saved\SaveGames')),
-            (os.path.join(hp, 'Saved Games', 'kingdomcome2', 'saves'), os.path.join(vm_u, r'Saved Games\kingdomcome2\saves')),
-            (r'C:\Users\Public\Documents\OnlineFix', r'C:\Users\Public\Documents\OnlineFix'),
-            (r'C:\Users\Public\Documents\EMPRESS', r'C:\Users\Public\Documents\EMPRESS'),
+        all_specs = [
+            {'id': 'elden_ring', 'host': os.path.join(roam, 'EldenRing'), 'env': 'APPDATA', 'sub': 'EldenRing', 'scope': 'elden'},
+            {'id': 'b1', 'host': os.path.join(loc, 'b1', 'Saved', 'SaveGames'), 'env': 'LOCALAPPDATA', 'sub': r'b1\Saved\SaveGames', 'scope': 'wukong'},
+            {'id': 'kcd2', 'host': os.path.join(hp, 'Saved Games', 'kingdomcome2', 'saves'), 'env': 'USERPROFILE', 'sub': r'Saved Games\kingdomcome2\saves', 'scope': 'kcd2'},
+            {'id': 'goldberg_steam', 'host': os.path.join(roam, 'Goldberg SteamEmu Saves'), 'env': 'APPDATA', 'sub': 'Goldberg SteamEmu Saves', 'scope': 'emu'},
+            {'id': 'goldberg_socialclub', 'host': os.path.join(roam, 'Goldberg SocialClub Emu Saves'), 'env': 'APPDATA', 'sub': 'Goldberg SocialClub Emu Saves', 'scope': 'emu'},
+            {'id': 'goldberg_uplay', 'host': os.path.join(roam, 'Goldberg UplayEmu Saves'), 'env': 'APPDATA', 'sub': 'Goldberg UplayEmu Saves', 'scope': 'emu'},
+            {'id': 'gse_saves', 'host': os.path.join(roam, 'GSE Saves'), 'env': 'APPDATA', 'sub': 'GSE Saves', 'scope': 'emu'},
+            {'id': 'onlinefix', 'host': r'C:\Users\Public\Documents\OnlineFix', 'env': 'PUBLIC_DOCS', 'sub': 'OnlineFix', 'scope': 'emu'},
+            {'id': 'empress', 'host': r'C:\Users\Public\Documents\EMPRESS', 'env': 'PUBLIC_DOCS', 'sub': 'EMPRESS', 'scope': 'emu'},
         ]
+        hint = str(game_hint or '').lower()
+        if not hint:
+            return all_specs
+        if 'elden' in hint:
+            return [s for s in all_specs if s['id'] == 'elden_ring']
+        if 'wukong' in hint or '\\b1\\' in hint or '/b1/' in hint or 'black myth' in hint:
+            return [s for s in all_specs if s['id'] == 'b1']
+        if 'kingdomcome' in hint or 'kingdom come' in hint or 'kcd' in hint:
+            return [s for s in all_specs if s['id'] == 'kcd2']
+        # Unrecognized game: only touch generic emulator save dirs, never unrelated dedicated games!
+        return [s for s in all_specs if s['scope'] == 'emu']
 
-    def sync_saves_host_to_vm(self):
-        """Sync Host game save profiles into VM local NVMe before gaming (newer-only, zero admin, 5 GB/s local NVMe!)."""
-        if os.name != 'nt':
-            return {'ok': False, 'synced': 0}
-        pairs = [(h, v) for h, v in self._save_sync_pairs() if os.path.isdir(h)]
-        if not pairs:
-            return {'ok': True, 'synced': 0}
-        arr_lit = ','.join(f"@('{h.replace(chr(39), chr(39)*2)}','{v.replace(chr(39), chr(39)*2)}')" for h, v in pairs)
-        ps = (
-            "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
-            "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
-            f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
-            "if (-not $s) { Write-Output 'NO_SESSION'; exit 1 }; "
-            "$cnt = 0; $toCopy = @(); $dirs = New-Object System.Collections.Generic.HashSet[string]; "
-            f"$pairs = @({arr_lit}); "
-            "$vRoots = @($pairs | ForEach-Object { $_[1] }); "
-            "$allVmTimes = Invoke-Command -Session $s -ArgumentList (,$vRoots) -ScriptBlock { param($roots) "
-            "  $m = @{}; foreach ($vd in $roots) { if (Test-Path $vd) { Get-ChildItem -Path $vd -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object { $m[$_.FullName.ToLower()] = $_.LastWriteTimeUtc.Ticks } } }; $m }; "
-            "foreach ($pair in $pairs) { "
-            "  $hDir = $pair[0]; $vDir = $pair[1]; "
-            "  $files = Get-ChildItem -Path $hDir -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -notin @('.bak','.farmbot_backup','.log','.tmp') -and $_.Name -notlike '*.farmbot_backup' -and $_.Length -lt 41943040 }; "
-            "  foreach ($f in $files) { "
-            "    $rel = $f.FullName.Substring($hDir.Length).TrimStart('\\'); "
-            "    $dst = Join-Path $vDir $rel; "
-            "    $vTick = if ($allVmTimes -and $allVmTimes.ContainsKey($dst.ToLower())) { [long]$allVmTimes[$dst.ToLower()] } else { 0 }; "
-            "    # Always push Host save to VM when VM file is missing or timestamps differ (Host is authoritative at boot!) "
-            "    if ($vTick -eq 0 -or [math]::Abs($f.LastWriteTimeUtc.Ticks - $vTick) -gt 20000000) { "
-            "      [void]$dirs.Add((Split-Path $dst -Parent)); "
-            "      $toCopy += ,@($f.FullName, $dst) "
-            "    } "
+    @staticmethod
+    def _save_sync_pairs():
+        """Legacy helper returning (host_dir, guest_default_dir) pairs for compatibility."""
+        vm_u = os.environ.get('FARMBOT_VM_PROFILE') or os.path.join(r'C:\Users', os.environ.get('FARMBOT_VM_USER', 'gamibg'))
+        env_map = {
+            'APPDATA': os.path.join(vm_u, r'AppData\Roaming'),
+            'LOCALAPPDATA': os.path.join(vm_u, r'AppData\Local'),
+            'USERPROFILE': vm_u,
+            'PUBLIC_DOCS': r'C:\Users\Public\Documents',
+        }
+        return [(s['host'], os.path.join(env_map[s['env']], s['sub'])) for s in VmGamingBridge._save_sync_specs()]
+
+    def _ps_cred_preamble(self):
+        u_esc = self.vm_user.replace("'", "''")
+        p_esc = self.vm_pass.replace("'", "''")
+        prof_override = os.environ.get('FARMBOT_VM_PROFILE', '').replace("'", "''")
+        return (
+            f"$sec = ConvertTo-SecureString '{p_esc}' -AsPlainText -Force; "
+            f"$cred = New-Object System.Management.Automation.PSCredential('{u_esc}', $sec); "
+            f"$profOverride = '{prof_override}'; "
+        )
+
+    @staticmethod
+    def _guest_resolve_roots_ps_snippet():
+        """PowerShell snippet run inside the guest session to resolve dynamic profile paths for every spec."""
+        return (
+            "function Resolve-GuestRoot($spec, $profOverride) { "
+            "  $up = if ($profOverride) { $profOverride } else { $env:USERPROFILE }; "
+            "  $ap = if ($profOverride) { Join-Path $profOverride 'AppData\\Roaming' } else { $env:APPDATA }; "
+            "  $lp = if ($profOverride) { Join-Path $profOverride 'AppData\\Local' } else { $env:LOCALAPPDATA }; "
+            "  switch ($spec.env) { "
+            "    'APPDATA' { return Join-Path $ap $spec.sub } "
+            "    'LOCALAPPDATA' { return Join-Path $lp $spec.sub } "
+            "    'USERPROFILE' { return Join-Path $up $spec.sub } "
+            "    'PUBLIC_DOCS' { return Join-Path 'C:\\Users\\Public\\Documents' $spec.sub } "
+            "    default { return Join-Path $up $spec.sub } "
             "  } "
             "}; "
-            "if ($dirs.Count -gt 0) { "
-            "  $dArr = @($dirs); "
-            "  Invoke-Command -Session $s -ArgumentList (,$dArr) -ScriptBlock { param($dl) foreach ($d in $dl) { New-Item -ItemType Directory -Path $d -Force | Out-Null } } "
-            "}; "
-            "foreach ($item in $toCopy) { "
-            "  Copy-Item -Path $item[0] -Destination $item[1] -ToSession $s -Force -ErrorAction SilentlyContinue; "
-            "  $cnt++ "
-            "}; "
-            "Remove-PSSession $s -ErrorAction SilentlyContinue; "
-            "Write-Output \"SYNCED=$cnt\""
+        )
+
+    def _inventory_guest_saves(self, specs, settle_check=False):
+        """Query guest VM over PowerShell Direct for SHA-256 inventory of scoped save roots.
+        Uses Base64 JSON (never PowerShell nested array literals) so 1-element specs never flatten.
+        """
+        specs_b64 = base64.b64encode(json.dumps(specs).encode('utf-8')).decode('ascii')
+        settle_flag = '$true' if settle_check else '$false'
+        ps = (
+            self._ps_cred_preamble()
+            + f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
+            + "if (-not $s) { Write-Output '{\"ok\":false,\"error\":\"NO_SESSION\"}'; exit 1 }; "
+            + "try { "
+            + f"  $res = Invoke-Command -Session $s -ErrorAction Stop -ArgumentList '{specs_b64}','{os.environ.get('FARMBOT_VM_PROFILE', '').replace(chr(39), chr(39)*2)}',{settle_flag} -ScriptBlock {{ "
+            + "    param($b64, $profOverride, $doSettle) "
+            + self._guest_resolve_roots_ps_snippet()
+            + "    $raw = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)); "
+            + "    $specArr = @($raw | ConvertFrom-Json); "
+            + "    $rootsMap = @{}; "
+            + "    foreach ($sp in $specArr) { $rootsMap[$sp.id] = (Resolve-GuestRoot $sp $profOverride) }; "
+            + "    function Scan-Once { "
+            + "      $snap = @{}; "
+            + "      foreach ($sp in $specArr) { "
+            + "        $vd = $rootsMap[$sp.id]; "
+            + "        if (Test-Path $vd) { "
+            + "          foreach ($f in @(Get-ChildItem -Path $vd -Recurse -File -ErrorAction SilentlyContinue)) { "
+            + "            $low = $f.Name.ToLower(); "
+            + "            if ($f.Length -ge 41943040 -or $low.EndsWith('.farmbot_backup') -or $low.EndsWith('.log') -or $low.EndsWith('.tmp') -or $low.Contains('.fb_tmp_') -or $low.Contains('.fb_in_') -or $low.Contains('.vm_incoming')) { continue }; "
+            + "            $rel = $f.FullName.Substring($vd.Length).TrimStart('\\'); "
+            + "            $k = $sp.id + '/' + $rel.ToLower(); "
+            + "            $snap[$k] = [string]$f.Length + ':' + [string]$f.LastWriteTimeUtc.Ticks "
+            + "          } "
+            + "        } "
+            + "      }; return $snap "
+            + "    }; "
+            + "    if ($doSettle) { "
+            + "      $prev = Scan-Once; "
+            + "      for ($attempt = 0; $attempt -lt 5; $attempt++) { "
+            + "        Start-Sleep -Milliseconds 600; "
+            + "        $cur = Scan-Once; "
+            + "        $same = ($prev.Count -eq $cur.Count); "
+            + "        if ($same) { foreach ($k in $cur.Keys) { if (-not $prev.ContainsKey($k) -or $prev[$k] -ne $cur[$k]) { $same = $false; break } } }; "
+            + "        if ($same) { break }; "
+            + "        $prev = $cur "
+            + "      } "
+            + "    }; "
+            + "    $files = @(); "
+            + "    foreach ($sp in $specArr) { "
+            + "      $vd = $rootsMap[$sp.id]; "
+            + "      if (Test-Path $vd) { "
+            + "        foreach ($f in @(Get-ChildItem -Path $vd -Recurse -File -ErrorAction SilentlyContinue)) { "
+            + "          $low = $f.Name.ToLower(); "
+            + "          if ($f.Length -ge 41943040 -or $low.EndsWith('.farmbot_backup') -or $low.EndsWith('.log') -or $low.EndsWith('.tmp') -or $low.Contains('.fb_tmp_') -or $low.Contains('.fb_in_') -or $low.Contains('.vm_incoming')) { continue }; "
+            + "          $rel = $f.FullName.Substring($vd.Length).TrimStart('\\'); "
+            + "          $hash = (Get-FileHash -Path $f.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpper(); "
+            + "          $files += [PSCustomObject]@{ id=$sp.id; rel=$rel; full=$f.FullName; size=[long]$f.Length; ticks=[long]$f.LastWriteTimeUtc.Ticks; sha256=$hash } "
+            + "        } "
+            + "      } "
+            + "    }; "
+            + "    @{ ok=$true; profile=$env:USERPROFILE; roots=$rootsMap; files=@($files) } | ConvertTo-Json -Depth 5 -Compress "
+            + "  }; "
+            + "  Write-Output $res "
+            + "} catch { "
+            + "  @{ ok=$false; error=$_.Exception.Message } | ConvertTo-Json -Compress; exit 1 "
+            + "} finally { Remove-PSSession $s -ErrorAction SilentlyContinue }"
         )
         ok, out = self._run_ps(ps, timeout=45)
-        cnt = 0
-        if 'SYNCED=' in out:
-            try:
-                cnt = int(out.split('SYNCED=')[-1].splitlines()[0].strip())
-            except Exception:
-                cnt = 0
-        return {'ok': ok, 'synced': cnt, 'detail': out}
+        try:
+            # Parse last JSON line in case PowerShell emitted warnings earlier
+            for line in reversed((out or '').splitlines()):
+                line = line.strip()
+                if line.startswith('{') and line.endswith('}'):
+                    data = json.loads(line)
+                    if isinstance(data, dict):
+                        if isinstance(data.get('files'), dict):
+                            data['files'] = [data['files']]
+                        elif data.get('files') is None:
+                            data['files'] = []
+                        return bool(ok and data.get('ok')), data
+        except Exception:
+            pass
+        return False, {'ok': False, 'error': out or 'Guest inventory failed'}
 
-    def sync_saves_vm_to_host(self):
-        """Safely sync newer game save progress from VM back to Host PC before shutdown.
+    def _copy_file_host_to_guest_verified(self, host_src, guest_dst, expected_sha256):
+        """Copy one file Host -> Guest via unique temp path + guest SHA-256 verification + atomic rename."""
+        h_esc = str(host_src).replace("'", "''")
+        g_esc = str(guest_dst).replace("'", "''")
+        sha_esc = str(expected_sha256).upper().replace("'", "''")
+        ps = (
+            self._ps_cred_preamble()
+            + f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
+            + "if (-not $s) { Write-Output 'NO_SESSION'; exit 1 }; "
+            + "try { "
+            + f"  $dst = '{g_esc}'; $tmp = $dst + '.fb_tmp_' + [guid]::NewGuid().ToString('N'); "
+            + "  $dstDir = Split-Path $dst -Parent; "
+            + "  Invoke-Command -Session $s -ErrorAction Stop -ArgumentList $dstDir -ScriptBlock { param($d) New-Item -ItemType Directory -Path $d -Force | Out-Null }; "
+            + f"  Copy-Item -Path '{h_esc}' -Destination $tmp -ToSession $s -Force -ErrorAction Stop; "
+            + f"  $okHash = Invoke-Command -Session $s -ErrorAction Stop -ArgumentList $tmp,$dst,'{sha_esc}' -ScriptBlock {{ "
+            + "    param($t, $d, $want) "
+            + "    if (-not (Test-Path $t)) { throw 'TEMP_MISSING' }; "
+            + "    $got = (Get-FileHash -Path $t -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpper(); "
+            + "    if ($got -ne $want) { Remove-Item -Path $t -Force -ErrorAction SilentlyContinue; throw \"HASH_MISMATCH:$got!=$want\" }; "
+            + "    Move-Item -Path $t -Destination $d -Force -ErrorAction Stop; "
+            + "    $finalHash = (Get-FileHash -Path $d -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpper(); "
+            + "    if ($finalHash -ne $want) { throw \"FINAL_HASH_MISMATCH:$finalHash!=$want\" }; "
+            + "    return 'OK' "
+            + "  }; "
+            + "  Write-Output $okHash "
+            + "} catch { Write-Output ('ERR:' + $_.Exception.Message); exit 1 } "
+            + "finally { Remove-PSSession $s -ErrorAction SilentlyContinue }"
+        )
+        ok, out = self._run_ps(ps, timeout=30)
+        return bool(ok and 'OK' in (out or '').splitlines()[-1:]), out
+
+    def _copy_file_guest_to_host_verified(self, guest_src, host_tmp_dst, expected_sha256):
+        """Copy one file Guest -> unique Host temp path with strict ErrorAction Stop + SHA-256 verification."""
+        g_esc = str(guest_src).replace("'", "''")
+        t_esc = str(host_tmp_dst).replace("'", "''")
+        ps = (
+            self._ps_cred_preamble()
+            + f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
+            + "if (-not $s) { Write-Output 'NO_SESSION'; exit 1 }; "
+            + "try { "
+            + f"  Copy-Item -Path '{g_esc}' -Destination '{t_esc}' -FromSession $s -ErrorAction Stop; "
+            + "  Write-Output 'OK' "
+            + "} catch { Write-Output ('ERR:' + $_.Exception.Message); exit 1 } "
+            + "finally { Remove-PSSession $s -ErrorAction SilentlyContinue }"
+        )
+        ok, out = self._run_ps(ps, timeout=30)
+        if not ok or not os.path.isfile(host_tmp_dst):
+            try:
+                if os.path.exists(host_tmp_dst):
+                    os.remove(host_tmp_dst)
+            except OSError:
+                pass
+            return False, out or 'COPY_FAILED'
+        try:
+            got = self._file_sha256(host_tmp_dst)
+        except Exception as exc:
+            try:
+                os.remove(host_tmp_dst)
+            except OSError:
+                pass
+            return False, str(exc)
+        if got != str(expected_sha256).upper():
+            try:
+                os.remove(host_tmp_dst)
+            except OSError:
+                pass
+            return False, f'HASH_MISMATCH:{got}!={expected_sha256}'
+        return True, 'OK'
+
+    def _make_immutable_backup(self, src_path, run_tag, category, root_id, rel_path, expected_sha256):
+        """Write a collision-free, hash-verified immutable backup copy. Never overwrites an existing backup."""
+        bak_dst = self._backup_root_dir() / run_tag / category / root_id / rel_path
+        bak_dst.parent.mkdir(parents=True, exist_ok=True)
+        if bak_dst.exists():
+            bak_dst = bak_dst.with_name(f'{bak_dst.name}.{uuid.uuid4().hex[:6]}')
+        shutil.copy2(str(src_path), str(bak_dst))
+        got = self._file_sha256(str(bak_dst))
+        if got != str(expected_sha256).upper():
+            raise IOError(f'Backup hash mismatch for {bak_dst}: {got} != {expected_sha256}')
+        return str(bak_dst)
+
+    def sync_saves_host_to_vm(self, game_hint='', force_host_overwrite=False):
+        """Content-verified, game-scoped Host -> VM save import with 3-way conflict protection."""
+        if os.name != 'nt':
+            return {'ok': False, 'synced': 0, 'error': 'Non-Windows host'}
+        specs = self._save_sync_specs(game_hint=game_hint)
+        if not specs:
+            return {'ok': True, 'synced': 0}
+
+        ok_inv, inv = self._inventory_guest_saves(specs, settle_check=False)
+        if not ok_inv:
+            return {'ok': False, 'synced': 0, 'error': inv.get('error') or 'Guest save inventory failed', 'detail': inv}
+
+        guest_roots = inv.get('roots') or {}
+        guest_files = {}
+        for gf in inv.get('files') or []:
+            key = (str(gf.get('id') or ''), str(gf.get('rel') or '').lower())
+            guest_files[key] = gf
+
+        manifest = self._load_sync_manifest()
+        run_tag = datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3] + '_' + uuid.uuid4().hex[:6]
+        synced = 0
+        failed = []
+        conflicts = []
+        new_baseline = {}
+
+        for sp in specs:
+            rid = sp['id']
+            h_root = sp['host']
+            v_root = guest_roots.get(rid, '')
+            if not os.path.isdir(h_root) or not v_root:
+                continue
+            for dirpath, _, filenames in os.walk(h_root):
+                for fn in filenames:
+                    h_full = os.path.join(dirpath, fn)
+                    try:
+                        st = os.stat(h_full)
+                    except OSError as exc:
+                        failed.append({'file': h_full, 'error': str(exc)})
+                        continue
+                    if not self._is_save_file_included(fn, st.st_size):
+                        continue
+                    rel = os.path.relpath(h_full, h_root)
+                    key = (rid, rel.lower())
+                    mkey = f'{rid}/{rel.lower()}'
+                    try:
+                        h_sha = self._file_sha256(h_full)
+                    except OSError as exc:
+                        failed.append({'file': h_full, 'error': str(exc)})
+                        continue
+                    h_ticks = int(st.st_mtime_ns // 100) + 116444736000000000
+                    gf = guest_files.get(key)
+                    if gf and str(gf.get('sha256') or '').upper() == h_sha:
+                        new_baseline[mkey] = {'sha256': h_sha, 'size': st.st_size, 'host_ticks': h_ticks}
+                        manifest[mkey] = new_baseline[mkey]
+                        continue
+
+                    dst_guest = os.path.join(v_root, rel)
+                    if gf is not None:
+                        g_sha = str(gf.get('sha256') or '').upper()
+                        g_ticks = int(gf.get('ticks') or 0)
+                        prev_sha = str((manifest.get(mkey) or {}).get('sha256') or '').upper()
+                        guest_diverged = bool(prev_sha and g_sha != prev_sha)
+                        guest_newer = (g_ticks > h_ticks + 20_000_000)
+
+                        # ALWAYS take a verified immutable backup of the guest copy before replacing it!
+                        bak_tmp = str(self._backup_root_dir() / run_tag / 'guest_pre_import' / rid / rel)
+                        Path(bak_tmp).parent.mkdir(parents=True, exist_ok=True)
+                        ok_bk, bk_err = self._copy_file_guest_to_host_verified(gf['full'], bak_tmp, g_sha)
+                        if not ok_bk:
+                            failed.append({'file': dst_guest, 'error': f'Guest pre-import backup failed: {bk_err}'})
+                            continue
+
+                        if not force_host_overwrite and (guest_diverged or guest_newer):
+                            conflicts.append({
+                                'id': rid,
+                                'rel': rel,
+                                'reason': 'GUEST_SAVE_NEWER_OR_DIVERGED',
+                                'guest_backup': bak_tmp,
+                            })
+                            continue
+
+                    ok_cp, cp_err = self._copy_file_host_to_guest_verified(h_full, dst_guest, h_sha)
+                    if not ok_cp:
+                        failed.append({'file': dst_guest, 'error': cp_err})
+                        continue
+                    synced += 1
+                    new_baseline[mkey] = {'sha256': h_sha, 'size': st.st_size, 'host_ticks': h_ticks}
+                    manifest[mkey] = new_baseline[mkey]
+
+        if not failed and not conflicts:
+            with self._lock:
+                self._boot_save_baseline.update(new_baseline)
+            self._save_sync_manifest(manifest)
+
+        ok_all = (len(failed) == 0 and len(conflicts) == 0)
+        err_msg = ''
+        if conflicts:
+            err_msg = f"Guest has newer/diverged save ({conflicts[0]['id']}/{conflicts[0]['rel']}); backed up to {conflicts[0]['guest_backup']}"
+        elif failed:
+            err_msg = f"Save import failed for {failed[0]['file']}: {failed[0]['error']}"
+        return {
+            'ok': ok_all,
+            'synced': synced,
+            'failed': failed,
+            'conflicts': conflicts,
+            'error': err_msg,
+        }
+
+    def sync_saves_vm_to_host(self, game_hint=''):
+        """Safely export modified game save progress from VM back to Host PC before shutdown.
 
         Ironclad data-safety invariants:
           1. NEVER runs if Host->VM boot sync did not succeed for this boot generation.
-          2. NEVER overwrites an existing backup: writes immutable timestamped snapshots to
-             %USERPROFILE%\\FarmBotSaveBackups\\<timestamp>\\ before replacing any Host save.
-          3. NEVER overwrites a populated Elden Ring .sl2 save with an empty/new-game .sl2.
+          2. Only exports roots scoped to the current session, AFTER verifying guest files settled.
+          3. 3-way SHA-256 provenance: only exports files actually modified in VM while Host remained unchanged.
+          4. Parses Elden Ring BND4 .sl2 character slots + playtime and refuses progress regressions.
+          5. Writes collision-free, hash-verified immutable backups BEFORE replacing any Host file.
         """
         if os.name != 'nt':
-            return {'ok': False, 'synced': 0}
+            return {'ok': False, 'synced': 0, 'error': 'Non-Windows host'}
         with self._lock:
             if self._saves_synced_gen != self._boot_gen:
-                return {'ok': False, 'synced': 0, 'detail': 'SKIPPED_HOST_SYNC_NOT_VERIFIED'}
-        pairs = self._save_sync_pairs()
-        arr_lit = ','.join(f"@('{h.replace(chr(39), chr(39)*2)}','{v.replace(chr(39), chr(39)*2)}')" for h, v in pairs)
-        ps = (
-            "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
-            "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
-            f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
-            "if (-not $s) { Write-Output 'NO_SESSION'; exit 1 }; "
-            "$cnt = 0; $tsTag = (Get-Date -Format 'yyyyMMdd_HHmmss'); "
-            "$bakBase = Join-Path $env:USERPROFILE ('FarmBotSaveBackups\\' + $tsTag); "
-            f"$pairs = @({arr_lit}); "
-            "$vRoots = @($pairs | ForEach-Object { $_[1] }); "
-            "$allVmFiles = Invoke-Command -Session $s -ArgumentList (,$vRoots) -ScriptBlock { param($roots) "
-            "  $out = @(); foreach ($vd in $roots) { if (Test-Path $vd) { Get-ChildItem -Path $vd -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -notin @('.bak','.farmbot_backup','.log','.tmp') -and $_.Name -notlike '*.farmbot_backup' -and $_.Length -lt 41943040 } | ForEach-Object { $out += [PSCustomObject]@{ Root=$vd; Rel=$_.FullName.Substring($vd.Length).TrimStart('\\'); Full=$_.FullName; Ticks=$_.LastWriteTimeUtc.Ticks } } } }; $out }; "
-            "$rootMap = @{}; foreach ($pair in $pairs) { $rootMap[$pair[1]] = $pair[0] }; "
-            "foreach ($vf in $allVmFiles) { "
-            "  if (-not $vf -or -not $vf.Rel) { continue }; "
-            "  $hDir = $rootMap[$vf.Root]; if (-not $hDir) { continue }; "
-            "  $dst = Join-Path $hDir $vf.Rel; "
-            "  $hTick = if (Test-Path $dst) { (Get-Item $dst).LastWriteTimeUtc.Ticks } else { 0 }; "
-            "  if ([long]$vf.Ticks -gt ($hTick + 20000000)) { "
-            "    $dstDir = Split-Path $dst -Parent; New-Item -ItemType Directory -Path $dstDir -Force | Out-Null; "
-            "    $tmp = $dst + '.vm_incoming.tmp'; "
-            "    Copy-Item -Path $vf.Full -Destination $tmp -FromSession $s -Force -ErrorAction SilentlyContinue; "
-            "    if (-not (Test-Path $tmp)) { continue }; "
-            "    # Refuse to overwrite a populated Elden Ring .sl2 save with an empty/new-game .sl2! "
-            "    if (($dst -like '*.sl2') -and (Test-Path $dst)) { "
-            "      $hBytes = [System.IO.File]::ReadAllBytes($dst); $vBytes = [System.IO.File]::ReadAllBytes($tmp); "
-            "      $hNz = 0; for ($i=0x310; $i -lt [math]::Min($hBytes.Length, 0x18FFFFF); $i+=64) { if ($hBytes[$i] -ne 0) { $hNz++ } }; "
-            "      $vNz = 0; for ($i=0x310; $i -lt [math]::Min($vBytes.Length, 0x18FFFFF); $i+=64) { if ($vBytes[$i] -ne 0) { $vNz++ } }; "
-            "      if ($hNz -gt 50 -and $vNz -lt 50) { Remove-Item $tmp -Force -ErrorAction SilentlyContinue; continue } "
-            "    }; "
-            "    if (Test-Path $dst) { "
-            "      $bakDst = Join-Path $bakBase $vf.Rel; New-Item -ItemType Directory -Path (Split-Path $bakDst -Parent) -Force | Out-Null; "
-            "      Copy-Item -Path $dst -Destination $bakDst -Force -ErrorAction SilentlyContinue "
-            "    }; "
-            "    Move-Item -Path $tmp -Destination $dst -Force -ErrorAction SilentlyContinue; "
-            "    $cnt++ "
-            "  } "
-            "}; "
-            "Remove-PSSession $s -ErrorAction SilentlyContinue; "
-            "Write-Output \"SYNCED_BACK=$cnt\""
-        )
-        ok, out = self._run_ps(ps, timeout=45)
-        cnt = 0
-        if 'SYNCED_BACK=' in out:
-            try:
-                cnt = int(out.split('SYNCED_BACK=')[-1].splitlines()[0].strip())
-            except Exception:
-                cnt = 0
-        return {'ok': ok, 'synced': cnt, 'detail': out}
+                return {'ok': False, 'synced': 0, 'detail': 'SKIPPED_HOST_SYNC_NOT_VERIFIED', 'error': 'Host->VM sync not verified for this boot'}
+            scoped_ids = set(self._synced_root_ids)
+            baseline = dict(self._boot_save_baseline)
+            hint = game_hint or self._active_game_hint
 
-    def shutdown_vm(self, reason='manual'):
-        """Sync game saves back to Host, then cleanly shut down FarmBotGamingVM so 100% RAM + RTX 3050 returns to Host."""
+        specs = self._save_sync_specs(game_hint=hint)
+        if scoped_ids:
+            specs = [s for s in specs if s['id'] in scoped_ids]
+        if not specs:
+            return {'ok': True, 'synced': 0, 'detail': 'NO_GAMES_SYNCED'}
+
+        ok_inv, inv = self._inventory_guest_saves(specs, settle_check=True)
+        if not ok_inv:
+            return {'ok': False, 'synced': 0, 'error': inv.get('error') or 'Guest save inventory failed', 'detail': inv}
+
+        spec_by_id = {s['id']: s for s in specs}
+        manifest = self._load_sync_manifest()
+        run_tag = datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3] + '_' + uuid.uuid4().hex[:6]
+        synced = 0
+        failed = []
+        conflicts = []
+
+        for gf in inv.get('files') or []:
+            rid = str(gf.get('id') or '')
+            rel = str(gf.get('rel') or '')
+            v_full = str(gf.get('full') or '')
+            v_sha = str(gf.get('sha256') or '').upper()
+            sp = spec_by_id.get(rid)
+            if not sp or not rel or not v_full or not v_sha:
+                continue
+
+            mkey = f'{rid}/{rel.lower()}'
+            dst = os.path.join(sp['host'], rel)
+            h_exists = os.path.isfile(dst)
+            h_sha = ''
+            if h_exists:
+                try:
+                    h_sha = self._file_sha256(dst)
+                except OSError as exc:
+                    failed.append({'file': dst, 'error': str(exc)})
+                    continue
+                if h_sha == v_sha:
+                    continue
+
+            base_sha = str((baseline.get(mkey) or {}).get('sha256') or '').upper()
+            # If Guest did NOT change the file since boot import, do NOT touch Host!
+            if base_sha and v_sha == base_sha:
+                continue
+
+            # Ensure destination dir exists and pull Guest file to a UNIQUE temp path first
+            Path(dst).parent.mkdir(parents=True, exist_ok=True)
+            tmp_dst = f'{dst}.fb_in_{uuid.uuid4().hex}'
+            ok_cp, cp_err = self._copy_file_guest_to_host_verified(v_full, tmp_dst, v_sha)
+            if not ok_cp:
+                failed.append({'file': dst, 'error': f'Guest->Host copy failed: {cp_err}'})
+                continue
+
+            try:
+                # 3-way conflict check: did Host ALSO change while the VM was running?
+                if h_exists and base_sha and h_sha != base_sha:
+                    conf_path = self._make_immutable_backup(tmp_dst, run_tag, 'conflicts', rid, rel, v_sha)
+                    os.remove(tmp_dst)
+                    conflicts.append({'id': rid, 'rel': rel, 'reason': 'HOST_MODIFIED_CONCURRENTLY', 'guest_copy': conf_path})
+                    continue
+
+                # Structured Elden Ring .sl2 progress regression guard (character slots + playtime)
+                if h_exists and dst.lower().endswith('.sl2'):
+                    h_sl2 = self.parse_elden_ring_sl2_summary(dst)
+                    v_sl2 = self.parse_elden_ring_sl2_summary(tmp_dst)
+                    if h_sl2.get('valid') and v_sl2.get('valid'):
+                        h_slots = h_sl2['active_slots']
+                        v_slots = v_sl2['active_slots']
+                        h_secs = h_sl2['total_seconds']
+                        v_secs = v_sl2['total_seconds']
+                        if (h_slots > 0 and v_slots == 0) or (h_slots > v_slots) or (h_secs > 60 and v_secs + 30 < h_secs):
+                            blk_path = self._make_immutable_backup(tmp_dst, run_tag, 'blocked_regression', rid, rel, v_sha)
+                            os.remove(tmp_dst)
+                            conflicts.append({
+                                'id': rid,
+                                'rel': rel,
+                                'reason': f'SL2_REGRESSION_BLOCKED(host_slots={h_slots}/secs={h_secs}, vm_slots={v_slots}/secs={v_secs})',
+                                'guest_copy': blk_path,
+                            })
+                            continue
+
+                # Write collision-free, hash-verified immutable backup of Host file BEFORE moving!
+                if h_exists:
+                    self._make_immutable_backup(dst, run_tag, 'host_pre_export', rid, rel, h_sha)
+
+                os.replace(tmp_dst, dst)
+                final_sha = self._file_sha256(dst)
+                if final_sha != v_sha:
+                    raise IOError(f'Final destination hash mismatch: {final_sha} != {v_sha}')
+                synced += 1
+                entry = {'sha256': v_sha, 'size': os.path.getsize(dst), 'host_ticks': int(os.stat(dst).st_mtime_ns // 100) + 116444736000000000}
+                manifest[mkey] = entry
+                with self._lock:
+                    self._boot_save_baseline[mkey] = entry
+            except Exception as exc:
+                try:
+                    if os.path.exists(tmp_dst):
+                        os.remove(tmp_dst)
+                except OSError:
+                    pass
+                failed.append({'file': dst, 'error': str(exc)})
+
+        self._save_sync_manifest(manifest)
+        ok_all = (len(failed) == 0 and len(conflicts) == 0)
+        err_msg = ''
+        if failed:
+            err_msg = f"Save export failed for {failed[0]['file']}: {failed[0]['error']}"
+        elif conflicts:
+            err_msg = f"Save export conflict for {conflicts[0]['id']}/{conflicts[0]['rel']}: {conflicts[0]['reason']}"
+        return {
+            'ok': ok_all,
+            'synced': synced,
+            'failed': failed,
+            'conflicts': conflicts,
+            'error': err_msg,
+        }
+
+    def shutdown_vm(self, reason='manual', force_poweroff=False):
+        """Sync game saves back to Host, then cleanly shut down FarmBotGamingVM so 100% RAM + RTX 3050 returns to Host.
+
+        If save export fails for a session that imported saves, refuses to hard power-off unless force_poweroff=True.
+        """
         self.cancel_auto_shutdown()
-        self._stop_memory_governor()
         st = self.status(force=True)
         if not st.get('available') or st.get('state') == 'Off':
+            self._stop_memory_governor()
             return {'ok': True, 'already_off': True, 'status': st}
-        # Always pull back any newer VM save progress BEFORE powering off!
-        try:
-            self.sync_saves_vm_to_host()
-        except Exception:
-            pass
+
+        save_export = None
+        with self._lock:
+            had_synced_saves = (self._saves_synced_gen == self._boot_gen and bool(self._synced_root_ids))
+        if had_synced_saves:
+            try:
+                save_export = self.sync_saves_vm_to_host()
+            except Exception as exc:
+                save_export = {'ok': False, 'synced': 0, 'error': str(exc)}
+            if not save_export.get('ok') and not force_poweroff:
+                return {
+                    'ok': False,
+                    'reason': reason,
+                    'error': f"Refusing to power off VM because save export did not complete cleanly: {save_export.get('error') or 'unknown error'}",
+                    'save_export': save_export,
+                    'status': self.status(force=True),
+                }
+
+        self._stop_memory_governor()
         ok, out = self._run_ps(
             f"Stop-VM -Name '{self.vm_name}' -ErrorAction SilentlyContinue; "
-            f"$dl = (Get-Date).AddSeconds(25); "
+            f"$dl = (Get-Date).AddSeconds(30); "
             f"while ((Get-Date) -lt $dl) {{ "
             f"  if ((Get-VM -Name '{self.vm_name}' -ErrorAction SilentlyContinue).State -eq 'Off') {{ break }}; "
             f"  Start-Sleep -Seconds 1 "
             f"}}; "
             f"if ((Get-VM -Name '{self.vm_name}' -ErrorAction SilentlyContinue).State -ne 'Off') {{ Stop-VM -Name '{self.vm_name}' -TurnOff -Force }}",
-            timeout=35,
+            timeout=40,
         )
         self._booting = False
-        return {'ok': ok, 'reason': reason, 'output': out, 'status': self.status(force=True)}
+        return {'ok': ok, 'reason': reason, 'save_export': save_export, 'output': out, 'status': self.status(force=True)}
 
     def _host_vswitch_ip(self):
         """Return Host's IPv4 on vEthernet (Default Switch) (30s cached) so VM can open UNC \\\\<ip>\\FarmBotGames directly."""

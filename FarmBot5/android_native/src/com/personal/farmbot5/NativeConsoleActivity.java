@@ -155,6 +155,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile double diagInputRttSumMs = 0.0;
     private volatile int diagInputRttCount = 0;
     private volatile double diagInputRttMaxMs = 0.0;
+    private volatile int diagInputRttDiscarded = 0;
+    private volatile double diagInputRttDiscardedMaxMs = 0.0;
+    private volatile int diagInputPingsSent = 0;
+    private volatile int diagInputPongsRecv = 0;
+    private volatile int diagAnomaliesTotal = 0;
+    private volatile int diagAnomaliesOmitted = 0;
     private volatile int diagCoalescedMoves = 0;
     private volatile int diagQueueOverflows = 0;
     private volatile int diagDecoderTimeouts = 0;
@@ -195,7 +201,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             try {
                 JSONObject p = new JSONObject();
                 p.put("type", "room_ping");
-                p.put("t", System.nanoTime() / 1_000_000L);
+                p.put("t", System.nanoTime() / 1_000_000.0);
+                diagInputPingsSent++;
                 sendJson(p);
             } catch (Exception ignored) {}
             uiHandler.postDelayed(this, 2000L);
@@ -303,6 +310,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile java.util.List<String> lanCandidateUrls = new java.util.ArrayList<>();
     private volatile String resolvedLanBase = "";
     private volatile long resolvedLanCheckedMs = 0L;
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> badLanUntilMs =
+        new java.util.concurrent.ConcurrentHashMap<>();
     private volatile boolean activeStreamIsLan = false;
     private final java.util.concurrent.ExecutorService sendExecutor = java.util.concurrent.Executors.newSingleThreadExecutor();
 
@@ -1569,6 +1578,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagInputRttSumMs = 0.0;
         diagInputRttCount = 0;
         diagInputRttMaxMs = 0.0;
+        diagInputRttDiscarded = 0;
+        diagInputRttDiscardedMaxMs = 0.0;
+        diagInputPingsSent = 0;
+        diagInputPongsRecv = 0;
+        diagAnomaliesTotal = 0;
+        diagAnomaliesOmitted = 0;
         diagCoalescedMoves = 0;
         diagQueueOverflows = 0;
         diagDecoderTimeouts = 0;
@@ -1607,10 +1622,47 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         } catch (Exception ignored) {}
     }
 
+    private static double extractAnomalySeverityMs(String entry) {
+        if (entry == null) return 0.0;
+        try {
+            int msIdx = entry.lastIndexOf("ms");
+            if (msIdx > 0) {
+                int s = msIdx - 1;
+                while (s >= 0 && (Character.isDigit(entry.charAt(s)) || entry.charAt(s) == '.')) s--;
+                String num = entry.substring(s + 1, msIdx);
+                if (!num.isEmpty()) return Double.parseDouble(num);
+            }
+        } catch (Exception ignored) {}
+        return 0.0;
+    }
+
     private void recordDiagAnomaly(String msg) {
-        if (diagAnomalies.size() >= 15 || msg == null || msg.isEmpty()) return;
+        if (msg == null || msg.isEmpty()) return;
         double sec = diagStartMs > 0 ? ((System.currentTimeMillis() - diagStartMs) / 1000.0) : 0.0;
-        diagAnomalies.add(String.format(Locale.US, "[+%.1fs] %s", sec, msg));
+        String formatted = String.format(Locale.US, "[+%.1fs] %s", sec, msg);
+        synchronized (diagAnomalies) {
+            diagAnomaliesTotal++;
+            if (diagAnomalies.size() < 30) {
+                diagAnomalies.add(formatted);
+            } else {
+                // Keep the most severe freezes instead of dropping everything after the first N events
+                diagAnomaliesOmitted++;
+                double newSev = extractAnomalySeverityMs(formatted);
+                int worstIdx = -1;
+                double minSev = newSev;
+                for (int i = 0; i < diagAnomalies.size(); i++) {
+                    double curSev = extractAnomalySeverityMs(diagAnomalies.get(i));
+                    if (curSev < minSev) {
+                        minSev = curSev;
+                        worstIdx = i;
+                    }
+                }
+                if (worstIdx >= 0) {
+                    diagAnomalies.remove(worstIdx);
+                    diagAnomalies.add(formatted);
+                }
+            }
+        }
     }
 
     private void updateDiagOverlayUi() {
@@ -1686,9 +1738,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             actual.put("queue_age_max_ms", Math.round(diagQueueAgeMaxMs * 10.0) / 10.0);
             if (diagClockSyncSamples > 0L && diagClockBestRttMs < 5000.0) {
                 JSONObject cs = new JSONObject();
-                cs.put("offset_ms", Math.round(diagClockOffsetMs * 10.0) / 10.0);
-                cs.put("rtt_ms", Math.round(diagClockBestRttMs * 10.0) / 10.0);
-                cs.put("uncertainty_ms", Math.round((diagClockBestRttMs * 0.5) * 10.0) / 10.0);
+                double uncMs = Math.max(0.5, diagClockBestRttMs * 0.5);
+                cs.put("offset_ms", Math.round(diagClockOffsetMs * 100.0) / 100.0);
+                cs.put("rtt_ms", Math.round(diagClockBestRttMs * 100.0) / 100.0);
+                cs.put("uncertainty_ms", Math.round(uncMs * 100.0) / 100.0);
+                cs.put("clock_basis", "monotonic_uptime_delta");
                 cs.put("samples", diagClockSyncSamples);
                 root.put("clock_sync", cs);
             }
@@ -1699,6 +1753,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             actual.put("recovery_max_ms", Math.round(diagRecoveryMaxMs * 10.0) / 10.0);
             actual.put("input_ack_avg_ms", Math.round(rttAvg * 10.0) / 10.0);
             actual.put("input_ack_max_ms", Math.round(diagInputRttMaxMs * 10.0) / 10.0);
+            actual.put("input_ack_discarded", diagInputRttDiscarded);
+            actual.put("input_ack_discarded_max_ms", Math.round(diagInputRttDiscardedMaxMs * 10.0) / 10.0);
+            actual.put("input_pings_sent", diagInputPingsSent);
+            actual.put("input_pongs_received", diagInputPongsRecv);
             actual.put("coalesced_moves", diagCoalescedMoves);
             root.put("actual", actual);
 
@@ -1713,6 +1771,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 for (String s : diagAnomalies) anom.put(s);
             }
             root.put("anomalies", anom);
+            root.put("anomalies_total", diagAnomaliesTotal);
+            root.put("anomalies_omitted", diagAnomaliesOmitted);
         } catch (Exception ignored) {}
         return root;
     }
@@ -1873,8 +1933,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         if (primaryBase.isEmpty() || !cookie.contains("fb_session=")) return;
         while (running && myCGen == controlGen) {
             Socket csock = null;
+            String ctrlBase = "";
             try {
                 String base = resolveFastStreamBase(primaryBase);
+                ctrlBase = base;
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
                 String host = u.getHost();
@@ -1941,6 +2003,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     }
                 }
             } catch (Exception ignored) {
+                if (isPrivateLanUrl(ctrlBase)) {
+                    markLanEndpointBad(ctrlBase);
+                }
             } finally {
                 if (controlSocket == csock) {
                     controlSocket = null;
@@ -1958,19 +2023,20 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         if (j == null) return;
         String t = j.optString("type", "");
         if ("room_pong".equals(t)) {
-            long sentMs = j.optLong("t", 0L);
-            if (sentMs > 0L) {
-                long t3Ms = System.nanoTime() / 1_000_000L;
-                long rtt = Math.max(0L, t3Ms - sentMs);
-                if (rtt < 5000L) {
+            double sentMs = j.optDouble("t", 0.0);
+            if (sentMs > 0.0) {
+                double t3Ms = System.nanoTime() / 1_000_000.0;
+                double rtt = Math.max(0.0, t3Ms - sentMs);
+                diagInputPongsRecv++;
+                if (rtt < 5000.0) {
                     diagInputRttSumMs += rtt;
                     diagInputRttCount += 1;
                     if (rtt > diagInputRttMaxMs) diagInputRttMaxMs = rtt;
-                    // R2: 4-timestamp NTP clock offset & uncertainty estimate!
-                    long t1Ms = j.optLong("t1", 0L);
-                    long t2Ms = j.optLong("t2", 0L);
-                    if (t1Ms > 0L && t2Ms > 0L) {
-                        double ntpRtt = Math.max(0.0, (double) ((t3Ms - sentMs) - (t2Ms - t1Ms)));
+                    // R2: 4-timestamp NTP clock offset & uncertainty estimate with sub-ms precision!
+                    double t1Ms = j.optDouble("t1", 0.0);
+                    double t2Ms = j.optDouble("t2", 0.0);
+                    if (t1Ms > 0.0 && t2Ms > 0.0) {
+                        double ntpRtt = Math.max(0.0, (t3Ms - sentMs) - (t2Ms - t1Ms));
                         double ntpOff = ((t1Ms - sentMs) + (t2Ms - t3Ms)) * 0.5;
                         diagClockSyncSamples++;
                         if (ntpRtt <= diagClockBestRttMs) {
@@ -1978,6 +2044,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             diagClockOffsetMs = ntpOff;
                         }
                     }
+                } else {
+                    diagInputRttDiscarded++;
+                    if (rtt > diagInputRttDiscardedMaxMs) diagInputRttDiscardedMaxMs = rtt;
                 }
             }
         } else if ("rumble".equals(t)) {
@@ -2043,17 +2112,34 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
+    private void markLanEndpointBad(String base) {
+        if (base != null && !base.isEmpty() && isPrivateLanUrl(base)) {
+            badLanUntilMs.put(base, System.currentTimeMillis() + 60_000L);
+        }
+        resolvedLanBase = "";
+        resolvedLanCheckedMs = 0L;
+        activeStreamIsLan = false;
+        FarmBotApi.setActiveLanBase("");
+    }
+
     private String resolveFastStreamBase(String primaryBase) {
         if (primaryBase == null || primaryBase.isEmpty()) return "";
         if (isPrivateLanUrl(primaryBase)) return primaryBase;
         long now = System.currentTimeMillis();
         String cached = resolvedLanBase;
         if (!cached.isEmpty() && (now - resolvedLanCheckedMs) < 25000L) {
-            return cached;
+            Long badUntil = badLanUntilMs.get(cached);
+            if (badUntil == null || now >= badUntil) {
+                return cached;
+            }
+            resolvedLanBase = "";
         }
         java.util.List<String> cands = lanCandidateUrls;
         if (cands != null && !cands.isEmpty()) {
             for (String cand : cands) {
+                if (cand == null || cand.isEmpty()) continue;
+                Long badUntil = badLanUntilMs.get(cand);
+                if (badUntil != null && now < badUntil) continue;
                 try {
                     Uri cu = Uri.parse(cand);
                     String ch = cu.getHost();
@@ -2062,11 +2148,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (cp <= 0) cp = 8765;
                     try (Socket probe = new Socket()) {
                         probe.connect(new InetSocketAddress(ch, cp), 500);
-                        resolvedLanBase = cand;
-                        resolvedLanCheckedMs = System.currentTimeMillis();
-                        FarmBotApi.setActiveLanBase(cand);
-                        return cand;
                     }
+                    // Strictly verify FarmBot host identity (zero cookies sent!) before ever using this LAN IP
+                    if (!FarmBotApi.verifySamePcHost(this, cand)) {
+                        badLanUntilMs.put(cand, System.currentTimeMillis() + 60_000L);
+                        continue;
+                    }
+                    resolvedLanBase = cand;
+                    resolvedLanCheckedMs = System.currentTimeMillis();
+                    FarmBotApi.setActiveLanBase(cand);
+                    return cand;
                 } catch (Exception ignored) {}
             }
         }
@@ -2086,8 +2177,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             AudioTrack track = null;
             Thread drain = null;
             final java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
+            String audioBase = "";
             try {
                 String base = resolveFastStreamBase(primaryBase);
+                audioBase = base;
                 final boolean audioIsLan = isPrivateLanUrl(base);
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
@@ -2259,6 +2352,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 }
             } catch (Exception ignored) {
                 alive.set(false);
+                if (isPrivateLanUrl(audioBase)) {
+                    markLanEndpointBad(audioBase);
+                }
             } finally {
                 // Stop AudioTrack + MediaCodec BEFORE joining drain so trk.write() unblocks immediately (no race!)
                 if (track != null) {
@@ -2304,8 +2400,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 new java.util.concurrent.ArrayBlockingQueue<>(24);
             final java.util.concurrent.atomic.AtomicBoolean decoderAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
             boolean usedLan = false;
+            String attemptedBase = "";
             try {
                 String base = resolveFastStreamBase(primaryBase);
+                attemptedBase = base;
                 usedLan = isPrivateLanUrl(base);
                 activeStreamIsLan = usedLan;
                 // Compute effective quality locally so LAN ALWAYS stays native 1920x1080 (zero resize!)
@@ -2891,10 +2989,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 decoderAlive.set(false);
             } catch (Exception e) {
                 if (usedLan) {
-                    // Invalidate cached LAN IP on socket failure so next retry seamlessly falls back to WAN
-                    resolvedLanBase = "";
-                    resolvedLanCheckedMs = 0L;
-                    activeStreamIsLan = false;
+                    // Put bad LAN endpoint on 60s cooldown so next retry immediately falls back to WAN!
+                    markLanEndpointBad(attemptedBase);
                 }
                 if (running && myGen == sessionGen) {
                     final String em = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();

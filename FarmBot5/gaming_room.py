@@ -1416,20 +1416,40 @@ class GamingRoomManager:
                     continue
                 verified_pids.append(int(pid))
 
-            # Step 1: Request graceful WM_CLOSE on verified game windows first
+            # Step 1: Request graceful WM_CLOSE on verified game windows first and allow save flush
             WM_CLOSE = 0x0010
+            graceful_exits = 0
             if tracked_hwnds:
                 try:
                     u32 = ctypes.windll.user32
                     for hw in list(tracked_hwnds):
                         if u32.IsWindow(wt.HWND(int(hw))):
                             u32.PostMessageW(wt.HWND(int(hw)), WM_CLOSE, 0, 0)
-                    time.sleep(0.5)
                 except Exception:
                     pass
 
-            # Step 2: Force-terminate ONLY verified tracked game PIDs that did not exit gracefully
-            for pid in verified_pids:
+            # Wait up to 8.0s for tracked game processes to flush saves and exit cleanly
+            remaining_pids = list(verified_pids)
+            if remaining_pids:
+                grace_deadline = time.monotonic() + 8.0
+                while remaining_pids and time.monotonic() < grace_deadline:
+                    still = []
+                    for pid in remaining_pids:
+                        cur_exe, cur_ct = _get_process_identity(pid)
+                        expected = tracked_procs.get(pid)
+                        alive = bool(cur_exe)
+                        if alive and expected and expected[1] and cur_ct and cur_ct != expected[1]:
+                            alive = False
+                        if alive:
+                            still.append(pid)
+                        else:
+                            graceful_exits += 1
+                    remaining_pids = still
+                    if remaining_pids:
+                        time.sleep(0.25)
+
+            # Step 2: Force-terminate ONLY verified tracked game PIDs still alive after graceful timeout
+            for pid in remaining_pids:
                 try:
                     r = subprocess.run(
                         ['taskkill', '/F', '/T', '/PID', str(pid)],

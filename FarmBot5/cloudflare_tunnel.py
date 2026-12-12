@@ -182,6 +182,8 @@ class CloudflareTunnelManager:
         self._started_at = 0.0
         self._health_fail_streak = 0
         self._last_probe_at = 0.0
+        self._last_publish_at = 0.0
+        self._publish_refresh_sec = 15 * 60.0  # Refresh directory heartbeat every 15 min (< 30 min TTL)
         atexit.register(self.stop)
 
     def available(self):
@@ -224,7 +226,11 @@ class CloudflareTunnelManager:
             self._started_at = time.time()
             self._health_fail_streak = 0
             self._last_probe_at = time.monotonic()
+            self._last_publish_at = 0.0
             self._spawn_unlocked(exe)
+            if self._mode == 'named' and self._url and self.on_url:
+                self._last_publish_at = time.monotonic()
+                threading.Thread(target=self.on_url, args=(self._url,), daemon=True).start()
             if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
                 self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True, name='CF-TunnelWatchdog')
                 self._watchdog_thread.start()
@@ -275,6 +281,7 @@ class CloudflareTunnelManager:
                         with self._lock:
                             self._url = new_url
                             self._error = ''
+                            self._last_publish_at = time.monotonic()
                         cb = self.on_url
                         if cb:
                             threading.Thread(target=cb, args=(new_url,), daemon=True).start()
@@ -326,6 +333,7 @@ class CloudflareTunnelManager:
             return False
         # 1. Process crashed/exited unexpectedly -> respawn immediately!
         if proc is None or proc.poll() is not None:
+            named_url = ''
             with self._lock:
                 if self._stop_ev.is_set():
                     return False
@@ -334,10 +342,20 @@ class CloudflareTunnelManager:
                 self._health_fail_streak = 0
                 self._started_at = time.time()
                 self._spawn_unlocked(exe)
+                if self._mode == 'named' and self._url:
+                    named_url = self._url
+                    self._last_publish_at = time.monotonic()
+            if named_url and self.on_url:
+                threading.Thread(target=self.on_url, args=(named_url,), daemon=True).start()
             return True
+        # 1b. Periodic directory heartbeat refresh (< 30 min TTL) so stable tunnels never appear offline!
+        now_m = time.monotonic()
+        if url and self.on_url and (now_m - self._last_publish_at) >= self._publish_refresh_sec:
+            with self._lock:
+                self._last_publish_at = now_m
+            threading.Thread(target=self.on_url, args=(url,), daemon=True).start()
         # 2. Quick tunnel edge route check (every ~20s when healthy, 5s fast re-check after 1st failure)
         #    so Cloudflare 530/502 Origin DNS errors rotate in ~25-30s instead of 2+ minutes!
-        now_m = time.monotonic()
         probe_interval = 5.0 if self._health_fail_streak >= 1 else 20.0
         if mode == 'quick' and url and (time.time() - started_at) >= 20.0 and (now_m - self._last_probe_at) >= probe_interval:
             self._last_probe_at = now_m

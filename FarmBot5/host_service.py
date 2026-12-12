@@ -5,23 +5,29 @@ stays connected 24/7 even when the desktop GUI window is completely closed.
 Automatically restarts host.py if it exits unexpectedly, and writes a PID file for clean shutdown.
 """
 import argparse
+import json
 import os
 import socket
 import subprocess
 import sys
 import time
+import urllib.request
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
-def _port_open(port: int) -> bool:
+def _is_farmbot_running_on_port(port: int) -> bool:
+    """Return True ONLY if a genuine FarmBot Host is answering /api/health on this port."""
     try:
-        with socket.socket() as sock:
-            sock.settimeout(0.4)
-            return sock.connect_ex(('127.0.0.1', int(port))) == 0
-    except OSError:
+        req = urllib.request.Request(f'http://127.0.0.1:{int(port)}/api/health', method='GET')
+        with urllib.request.urlopen(req, timeout=1.0) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read().decode('utf-8', errors='replace'))
+            return isinstance(data, dict) and bool(data.get('ok')) and bool(data.get('host_id') or data.get('version'))
+    except Exception:
         return False
 
 
@@ -50,8 +56,9 @@ def main():
     stop_flag = root / 'farmbot_service_stop'
     pid_file = root / 'farmbot_service.pid'
 
-    # If a host is already healthy on this port, do not spawn a duplicate instance.
-    if _port_open(args.port):
+    # Only exit early if a verified FarmBot Host is ALREADY healthy on this port.
+    # If an unrelated process occupies the port, stay alive and wait until the port clears!
+    if _is_farmbot_running_on_port(args.port):
         return 0
 
     try:
@@ -72,6 +79,23 @@ def main():
 
     try:
         while not stop_flag.exists():
+            # If an unrelated process holds the port, wait cleanly and retry instead of exiting permanently.
+            try:
+                with socket.socket() as _s:
+                    _s.settimeout(0.4)
+                    busy = (_s.connect_ex(('127.0.0.1', int(args.port))) == 0)
+            except OSError:
+                busy = False
+            if busy:
+                if _is_farmbot_running_on_port(args.port):
+                    return 0
+                try:
+                    with open(log_path, 'a', encoding='utf-8') as log_fh:
+                        log_fh.write(f'[{time.strftime("%Y-%m-%d %H:%M:%S")}] Port {args.port} occupied by non-FarmBot process; retrying in 5s...\n')
+                except OSError:
+                    pass
+                time.sleep(5.0)
+                continue
             _rotate_log(log_path)
             with open(log_path, 'a', encoding='utf-8') as log_fh:
                 log_fh.write(f'\n--- FarmBot Background Host Service starting ({time.strftime("%Y-%m-%d %H:%M:%S")}) ---\n')

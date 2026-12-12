@@ -78,7 +78,6 @@ def _get_endpoint_volume():
                       (['in'], c_int, 'dataFlow'), (['in'], c_int, 'role'), (['out'], POINTER(POINTER(IMMDevice)), 'ppEndpoint')),
         ]
 
-    comtypes.CoInitialize()
     clsid_enum = GUID('{BCDE0395-E52F-467C-8E3D-C4579291692E}')
     enum = comtypes.CoCreateInstance(clsid_enum, interface=IMMDeviceEnumerator, clsctx=CLSCTX_ALL)
     dev = enum.GetDefaultAudioEndpoint(0, 1)  # eRender=0, eMultimedia=1
@@ -110,15 +109,15 @@ def _get_default_endpoint_id():
             ]
 
         comtypes.CoInitialize()
+        enum = dev = None
         try:
             enum = comtypes.CoCreateInstance(GUID('{BCDE0395-E52F-467C-8E3D-C4579291692E}'), interface=_IMMEnum, clsctx=CLSCTX_ALL)
             dev = enum.GetDefaultAudioEndpoint(0, 1)
             return str(dev.GetId() or '')
         finally:
-            try:
-                comtypes.CoUninitialize()
-            except Exception:
-                pass
+            dev = None
+            enum = None
+            comtypes.CoUninitialize()
     except Exception:
         return ''
 
@@ -446,6 +445,12 @@ def set_pc_audio_route(mode):
     with _AUDIO_ROUTE_LOCK:
         try:
             cur_ep_id = _get_default_endpoint_id()
+            import comtypes
+            comtypes.CoInitialize()
+        except Exception:
+            return False
+        ep = None
+        try:
             ep = _get_endpoint_volume()
             cur_vol = float(ep.GetMasterVolumeLevelScalar())
             try:
@@ -492,11 +497,8 @@ def set_pc_audio_route(mode):
         except Exception:
             return False
         finally:
-            try:
-                import comtypes
-                comtypes.CoUninitialize()
-            except Exception:
-                pass
+            ep = None
+            comtypes.CoUninitialize()
 
 
 def restore_pc_speaker():

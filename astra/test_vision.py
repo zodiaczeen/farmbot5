@@ -17,7 +17,10 @@ class CaptureTests(unittest.TestCase):
         cls.vision = Vision(settings['tesseract'])
 
     def frame(self, filename):
-        data = (ROOT / 'captures' / filename).read_bytes()
+        path = ROOT / 'captures' / filename
+        if not path.is_file():
+            self.skipTest(f'Archived capture not present: {filename}')
+        data = path.read_bytes()
         return self.vision.frame(data)
 
     def test_home_resource_readings(self):

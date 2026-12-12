@@ -92,6 +92,44 @@ class HostStep2Tests(unittest.TestCase):
         self.assertTrue(info['ok'], info)
         self.assertTrue(info['packages']['cv2'])
 
+    @unittest.skipUnless(sys.platform == 'win32', 'LDPlayer deployment uses Win32')
+    def test_run_worker_rejects_python_without_pywin32(self):
+        (self.root / 'farmbot_worker.py').write_text('import astra_bot\n', encoding='utf-8')
+        with patch('host.probe_python', return_value={'ok': True, 'packages': {}}), \
+                patch.object(self.ctrl, '_ensure_ldplayer_running') as ensure:
+            with self.assertRaisesRegex(ValueError, 'needs pywin32'):
+                self.ctrl.action(self.s0, 'start')
+        ensure.assert_not_called()
+        self.assertFalse(self.ctrl.running(self.s0))
+
+    def test_saving_host_settings_preserves_extra_preferences(self):
+        settings = self.ctrl.load(self.ctrl.settings_path)
+        settings['native_worker'] = False
+        self.ctrl.write(self.ctrl.settings_path, settings)
+        self.ctrl.set_remote_desktop(True)
+        persisted = self.ctrl.load(self.ctrl.settings_path)
+        self.assertIs(persisted['native_worker'], False)
+        self.assertEqual(persisted['host_id'], settings['host_id'])
+        self.assertTrue(persisted['remote_desktop'])
+
+    def test_preview_rejects_out_of_bounds_range(self):
+        video = self.root / 'video.mp4'
+        video.write_bytes(b'123456')
+        preview = {'name': video.name, 'mime': 'video/mp4', 'kind': 'video',
+                   'mode': 'file', 'path': video}
+        with patch.object(self.ctrl, 'pc_preview', return_value=preview):
+            for header, expected, content, content_range in (
+                ('bytes=20-', 416, b'', 'bytes */6'),
+                ('bytes=5-2', 416, b'', 'bytes */6'),
+                ('bytes=-2', 206, b'56', 'bytes 4-5/6'),
+                ('bytes=2-4', 206, b'345', 'bytes 2-4/6'),
+            ):
+                with self.subTest(header=header):
+                    status, body, headers = dispatch(self.ctrl, 'GET', '/api/pc/preview',
+                                                     headers={**self.auth, 'Range': header})
+                    self.assertEqual((status, body, headers['Content-Range']),
+                                     (expected, content, content_range))
+
     def test_start_all_stops_new_worker_if_second_launch_fails(self):
         real_popen = subprocess.Popen
 

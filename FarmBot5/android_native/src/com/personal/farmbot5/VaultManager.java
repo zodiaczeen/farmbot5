@@ -100,6 +100,12 @@ public class VaultManager {
         return d;
     }
 
+    public static File getStagingDir(Context ctx) {
+        File d = new File(getVaultRoot(ctx), "staging");
+        if (!d.exists()) d.mkdirs();
+        return d;
+    }
+
     private static File getMetaFile(Context ctx) {
         return new File(getVaultRoot(ctx), "vault_meta.json");
     }
@@ -174,7 +180,6 @@ public class VaultManager {
         File[] kids = dir.listFiles();
         if (kids == null) return out;
         for (File f : kids) {
-            if (f.getName().startsWith(".tmp_")) continue;
             boolean isDir = f.isDirectory();
             long sz = computeSize(f);
             int cnt = isDir ? countFiles(f) : 0;
@@ -229,14 +234,60 @@ public class VaultManager {
 
     public static boolean moveToBin(Context ctx, File item) {
         if (item == null || !item.exists()) return false;
+        String relParent = "";
+        try {
+            File activeRoot = getActiveDir(ctx).getCanonicalFile();
+            File parent = item.getCanonicalFile().getParentFile();
+            if (parent != null) {
+                String aPath = activeRoot.getPath();
+                String pPath = parent.getPath();
+                if (pPath.startsWith(aPath + File.separator)) {
+                    relParent = pPath.substring(aPath.length() + 1);
+                }
+            }
+        } catch (Exception ignored) {}
         File dst = uniqueTarget(getBinDir(ctx), item.getName(), item.isDirectory());
-        return moveRecursive(item, dst);
+        if (!moveRecursive(item, dst)) return false;
+        if (!relParent.isEmpty()) {
+            JSONObject meta = readMeta(ctx);
+            try {
+                JSONObject bp = meta.optJSONObject("bin_parents");
+                if (bp == null) {
+                    bp = new JSONObject();
+                    meta.put("bin_parents", bp);
+                }
+                bp.put(dst.getName(), relParent);
+                writeMeta(ctx, meta);
+            } catch (Exception ignored) {}
+        }
+        return true;
     }
 
     public static boolean restoreFromBin(Context ctx, File item) {
         if (item == null || !item.exists()) return false;
-        File dst = uniqueTarget(getActiveDir(ctx), item.getName(), item.isDirectory());
-        return moveRecursive(item, dst);
+        File activeRoot = getActiveDir(ctx);
+        File targetParent = activeRoot;
+        JSONObject meta = readMeta(ctx);
+        JSONObject bp = meta.optJSONObject("bin_parents");
+        String savedRel = (bp != null) ? bp.optString(item.getName(), "") : "";
+        if (savedRel != null && !savedRel.isEmpty()) {
+            try {
+                File candParent = new File(activeRoot, savedRel).getCanonicalFile();
+                String aCanon = activeRoot.getCanonicalPath();
+                String cCanon = candParent.getPath();
+                if (cCanon.equals(aCanon) || cCanon.startsWith(aCanon + File.separator)) {
+                    if (!candParent.exists()) candParent.mkdirs();
+                    if (candParent.isDirectory()) targetParent = candParent;
+                }
+            } catch (Exception ignored) {}
+        }
+        File dst = uniqueTarget(targetParent, item.getName(), item.isDirectory());
+        if (!moveRecursive(item, dst)) return false;
+        if (bp != null && bp.has(item.getName())) {
+            bp.remove(item.getName());
+            writeMeta(ctx, meta);
+        }
+        return true;
     }
 
     public static boolean deleteForever(File item) {
@@ -265,9 +316,13 @@ public class VaultManager {
         if (src.renameTo(dst)) return true;
         try {
             copyRecursive(src, dst);
-            deleteForever(src);
+            if (!deleteForever(src)) {
+                deleteForever(dst);
+                return false;
+            }
             return true;
         } catch (IOException e) {
+            deleteForever(dst);
             return false;
         }
     }
@@ -310,7 +365,9 @@ public class VaultManager {
             }
         } else {
             File dl = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "FarmBotVault");
-            if (!dl.exists()) dl.mkdirs();
+            if (!dl.exists() && !dl.mkdirs()) {
+                throw new IOException("Cannot create Downloads/FarmBotVault (storage permission required)");
+            }
             File dst = uniqueTarget(dl, file.getName(), false);
             copyRecursive(file, dst);
             return true;
@@ -377,8 +434,9 @@ public class VaultManager {
         long totalLen = conn.getContentLengthLong();
 
         File activeDir = getActiveDir(ctx);
+        File stagingDir = getStagingDir(ctx);
         boolean isFolder = "folder".equalsIgnoreCase(kind);
-        File tmpFile = new File(activeDir, ".tmp_" + System.currentTimeMillis() + (isFolder ? ".zip" : ".part"));
+        File tmpFile = new File(stagingDir, "dl_" + System.currentTimeMillis() + (isFolder ? ".zip" : ".part"));
 
         try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
              OutputStream out = new BufferedOutputStream(new FileOutputStream(tmpFile), 65536)) {

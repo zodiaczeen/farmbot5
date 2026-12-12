@@ -1181,6 +1181,38 @@ class Bot:
         active_day = datetime.now().strftime('%Y-%m-%d')
         daily_active_secs = 0.0
         last_active_mark = time.monotonic()
+        last_daily_save = 0.0
+
+        def _daily_usage_path():
+            serial_key = device_file_id(self.instance.get('serial', 'default')) if isinstance(self.instance, dict) else 'default'
+            base_dir = getattr(self, 'capture_dir', None)
+            if base_dir is not None:
+                return Path(base_dir) / 'daily_usage.json'
+            return ROOT / 'runtime' / f'daily_usage_{serial_key}.json'
+
+        def _load_daily_usage(day_str):
+            try:
+                p = _daily_usage_path()
+                if p.is_file():
+                    d = json.loads(p.read_text(encoding='utf-8'))
+                    if isinstance(d, dict) and d.get('day') == day_str:
+                        return max(0.0, float(d.get('active_secs') or 0.0))
+            except Exception:
+                pass
+            return 0.0
+
+        def _save_daily_usage(day_str, secs_val):
+            try:
+                p = _daily_usage_path()
+                p.parent.mkdir(parents=True, exist_ok=True)
+                tmp = p.with_suffix('.tmp')
+                tmp.write_text(json.dumps({'day': day_str, 'active_secs': round(float(secs_val), 2)}), encoding='utf-8')
+                os.replace(str(tmp), str(p))
+            except Exception:
+                pass
+
+        if self.mode == 'run':
+            daily_active_secs = _load_daily_usage(active_day)
 
         def _scheduled_sleep(seconds):
             intr = getattr(self, '_interruptible_sleep', None)
@@ -1260,14 +1292,20 @@ class Bot:
                 if today != active_day:
                     active_day = today
                     daily_active_secs = 0.0
+                    _save_daily_usage(active_day, daily_active_secs)
+                    last_daily_save = now_mono
                 else:
                     # F5: Account full active elapsed seconds (never clamp long raids to 300s).
                     daily_active_secs += max(0.0, now_mono - last_active_mark)
+                    if (now_mono - last_daily_save) >= 15.0:
+                        _save_daily_usage(active_day, daily_active_secs)
+                        last_daily_save = now_mono
                 last_active_mark = now_mono
 
                 prof = getattr(self, 'profile', None) or self.config.get('farmbot_profile', {})
                 humanize = bool(prof.get('humanize_input', True))
-                serial_id = self.instance.get('serial', '')
+                inst = getattr(self, 'instance', None)
+                serial_id = inst.get('serial', '') if isinstance(inst, dict) else ''
                 q_drift = daily_quiet_drift_minutes(serial_id) if humanize else 0
                 q_start = prof.get('quiet_start', '')
                 q_end = prof.get('quiet_end', '')
@@ -1291,6 +1329,7 @@ class Bot:
 
                 daily_cap = int(prof.get('daily_max_minutes', 0) or 0)
                 if daily_cap > 0 and daily_active_secs >= daily_cap * 60:
+                    _save_daily_usage(active_day, daily_active_secs)
                     self.status('daily_limit_reached', minutes=daily_cap,
                                 reason=f'Daily farming cap ({daily_cap}m) reached; waiting for next day')
                     _bg_game()
@@ -1301,6 +1340,7 @@ class Bot:
                     if not _pause_pending():
                         active_day = datetime.now().strftime('%Y-%m-%d')
                         daily_active_secs = 0.0
+                        _save_daily_usage(active_day, daily_active_secs)
                         _fg_game()
                     storage = None
                     since_check = 0

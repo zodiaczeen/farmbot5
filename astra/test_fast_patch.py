@@ -17,7 +17,10 @@ class FastTests(unittest.TestCase):
         self.assertEqual(len(troop_badges(im)),1)
         self.assertEqual(len(hero_slots(Vision('tesseract'),im)),4)
     def test_hero_health_bars(self):
-        im=cv2.imread(str(next((ROOT/'captures'/'emulator-5556').glob('*032147*'))))
+        matches = list((ROOT/'captures'/'emulator-5556').glob('*032147*'))
+        if not matches:
+            self.skipTest('Archived capture not present')
+        im=cv2.imread(str(matches[0]))
         self.assertTrue(all(has_health_bar(im,x) for x in (477,592,707,823)))
     def test_surrender_button(self):
         import pytesseract
@@ -29,7 +32,10 @@ class FastTests(unittest.TestCase):
     def test_no_confirmation_for_wall_purchase(self):
         import pytesseract
         pytesseract.pytesseract.tesseract_cmd=json.loads((ROOT/'config.json').read_text())['tesseract']
-        im=cv2.imread(str(ROOT/'captures'/'emulator-5556_wall_gold_preview_20261125_165627_277452.png'))
+        p = ROOT/'captures'/'emulator-5556_wall_gold_preview_20261125_165627_277452.png'
+        if not p.is_file():
+            self.skipTest('Archived capture not present')
+        im=cv2.imread(str(p))
         self.assertIsNone(confirmation_point(im))
     def make_bot(self,storage,loot):
         b=MagicMock();b.mode='run';b.config={'storage_check_interval':10};b.home_storage.return_value=storage

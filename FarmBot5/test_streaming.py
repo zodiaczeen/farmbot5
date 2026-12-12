@@ -591,7 +591,11 @@ class CaptureLifecycleTests(unittest.TestCase):
             clean_dir.mkdir()
             for fname in ('FarmBot5.apk', 'FarmBot5.apk.json'):
                 shutil.copy2(src / fname, clean_dir / fname)
-            ctrl = host.Controller(str(src.parent / 'astra'), ('emulator-5554',))
+            engine = Path(td) / 'astra'
+            engine.mkdir()
+            for fname in ('farmbot_core.py', 'farmbot_sessions.py', 'farmbot_stats.py', 'config.json', 'wall_limits.json'):
+                shutil.copy2(src.parent / 'astra' / fname, engine / fname)
+            ctrl = host.Controller(engine, sys.executable)
             ctrl.cloudflare_enabled = False
             srv = host.serve(ctrl, port=0)
             port = srv.server_address[1]
@@ -1470,6 +1474,8 @@ class CaptureLifecycleTests(unittest.TestCase):
         fake_ep.GetMasterVolumeLevelScalar.return_value = 0.5
         fake_ep.GetMute.return_value = 1  # Originally muted!
         with patch.object(aud, '_get_endpoint_volume', return_value=fake_ep), \
+                patch.object(aud, '_get_default_endpoint_id', return_value='test-speakers'), \
+                patch.dict(sys.modules, {'comtypes': Mock()}), \
                 patch.object(aud.os, 'name', 'nt'):
             aud._SAVED_PC_VOL = None
             aud._SAVED_PC_MUTE = None
@@ -1746,8 +1752,8 @@ class CaptureLifecycleTests(unittest.TestCase):
             })
             self.assertTrue(res['ok'])
             self.assertIn('mediacodec_on_frame_rendered', res['text'])
-            self.assertIn('Stage p50/95/99', res['text'])
-            self.assertIn('Clock Sync (NTP)', res['text'])
+            self.assertIn('1s-Win Max p50/95/99', res['text'])
+            self.assertIn('Clock Sync (monotonic_uptime_delta)', res['text'])
             self.assertIn('BOOKMARK: Boss fight hitch', res['text'])
             saved_json = json.loads(Path(res['path']).with_suffix('.json').read_text(encoding='utf-8'))
             self.assertEqual(saved_json['schema_version'], 2)

@@ -65,6 +65,7 @@ def _compute_stage_stats(record):
     cap_v = [float(w['cap_max']) for w in h_tl if w.get('cap_max') is not None]
     ws_v = [float(w['ws_max']) for w in h_tl if w.get('ws_max') is not None]
     return {
+        'sampling_unit': '1s_window_max',
         'pkt_ms': {'p50': _percentile(pkt_v, 50), 'p95': _percentile(pkt_v, 95), 'p99': _percentile(pkt_v, 99)},
         'dec_ms': {'p50': _percentile(dec_v, 50), 'p95': _percentile(dec_v, 95), 'p99': _percentile(dec_v, 99)},
         'ren_ms': {'p50': _percentile(ren_v, 50), 'p95': _percentile(ren_v, 95), 'p99': _percentile(ren_v, 99)},
@@ -128,12 +129,15 @@ def analyze_verdicts(record):
 
     rtt_avg = float(actual.get('input_ack_avg_ms') or 0)
     rtt_max = float(actual.get('input_ack_max_ms') or 0)
-    has_rtt = (rtt_avg > 0.0 or rtt_max > 0.0)
+    rtt_disc = int(actual.get('input_ack_discarded') or 0)
+    rtt_disc_max = float(actual.get('input_ack_discarded_max_ms') or 0)
+    has_rtt = (rtt_avg > 0.0 or rtt_max > 0.0 or rtt_disc > 0)
     link = str(actual.get('link') or host.get('link') or '').lower()
     rtt_avg_lim = 160.0 if link == 'wan' else 60.0
     rtt_max_lim = 350.0 if link == 'wan' else 150.0
-    if has_rtt and (rtt_avg >= rtt_avg_lim or rtt_max >= rtt_max_lim):
-        issues.append(f'CONTROL RTT SPIKE: avg {rtt_avg:.1f} ms, max {rtt_max:.0f} ms')
+    if has_rtt and (rtt_avg >= rtt_avg_lim or rtt_max >= rtt_max_lim or rtt_disc > 0):
+        disc_s = f', discarded(>=5000ms)={rtt_disc} (max {rtt_disc_max:.0f} ms)' if rtt_disc > 0 else ''
+        issues.append(f'CONTROL RTT SPIKE: avg {rtt_avg:.1f} ms, max {rtt_max:.0f} ms{disc_s}')
 
     pkt_loss = int(actual.get('webrtc_packets_lost') or 0)
     if pkt_loss > 0:
@@ -200,15 +204,29 @@ def analyze_verdicts(record):
     dec_to = int(actual.get('decoder_timeouts') or 0)
     q_ovf = int(actual.get('queue_overflows') or 0)
     skipped = int(actual.get('frames_skipped') or 0)
-    if dec_to > 0 or q_ovf > 0 or skipped > 0:
+    rec_cnt = int(actual.get('recovery_count') or 0)
+    rec_max = float(actual.get('recovery_max_ms') or 0)
+    if dec_to > 0 or q_ovf > 0 or rec_cnt > 0 or rec_max > 0.0:
         issues.append(
             f'PHONE DECODER RECOVERY: overflows={q_ovf}, timeouts={dec_to}, '
-            f'skipped={skipped}, max_recovery={actual.get("recovery_max_ms", 0)}ms'
+            f'recoveries={rec_cnt}, skipped={skipped}, max_recovery={actual.get("recovery_max_ms", 0)}ms'
+        )
+    elif skipped > 0:
+        issues.append(
+            f'PHONE FRAMES SKIPPED (pacing): skipped={skipped} '
+            f'(0 overflows, 0 timeouts, 0 decoder recoveries)'
         )
 
     anomalies = record.get('anomalies') or []
-    if anomalies:
-        issues.append(f'ANOMALIES LOGGED: {len(anomalies)} event(s)')
+    anomalies_total = int(record.get('anomalies_total') or len(anomalies))
+    anomalies_omitted = int(record.get('anomalies_omitted') or max(0, anomalies_total - len(anomalies)))
+    if anomalies or anomalies_total > 0:
+        if anomalies_omitted > 0:
+            issues.append(
+                f'ANOMALIES LOGGED: {len(anomalies)} shown ({anomalies_omitted} omitted, {anomalies_total} total)'
+            )
+        else:
+            issues.append(f'ANOMALIES LOGGED: {len(anomalies)} event(s)')
 
     if not issues:
         w_lbl = f'{aw}x{ah}' if aw > 0 else 'res unavailable'
@@ -243,11 +261,20 @@ def format_report_text(record):
         or int(actual.get('freezes') or 0) > 0
         or float(actual.get('render_interval_avg_ms') or 0) > 0.0
     )
-    has_rtt = (float(actual.get('input_ack_avg_ms') or 0) > 0.0 or float(actual.get('input_ack_max_ms') or 0) > 0.0)
-    rtt_str = (
-        f'Control RTT avg {actual.get("input_ack_avg_ms", 0)}ms (max {actual.get("input_ack_max_ms", 0)}ms)'
-        if has_rtt else 'Control RTT unavailable'
-    )
+    rtt_disc = int(actual.get('input_ack_discarded') or 0)
+    pings_sent = int(actual.get('input_pings_sent') or 0)
+    pongs_recv = int(actual.get('input_pongs_received') or 0)
+    has_rtt = (float(actual.get('input_ack_avg_ms') or 0) > 0.0 or float(actual.get('input_ack_max_ms') or 0) > 0.0 or rtt_disc > 0)
+    if has_rtt:
+        extra_rtt = []
+        if rtt_disc > 0:
+            extra_rtt.append(f'discarded>=5s:{rtt_disc}')
+        if pings_sent > 0 and pongs_recv < pings_sent:
+            extra_rtt.append(f'replies:{pongs_recv}/{pings_sent}')
+        extra_s = (', ' + ', '.join(extra_rtt)) if extra_rtt else ''
+        rtt_str = f'Control RTT avg {actual.get("input_ack_avg_ms", 0)}ms (max {actual.get("input_ack_max_ms", 0)}ms{extra_s})'
+    else:
+        rtt_str = 'Control RTT unavailable'
     if has_client_timing:
         timing_str = (
             f'Avg {actual.get("frame_interval_avg_ms", 0)}ms | '
@@ -293,16 +320,22 @@ def format_report_text(record):
         pm = st_stats['pkt_ms']
         dm = st_stats['dec_ms']
         lines.append(
-            f'Stage p50/95/99 : pkt={pm["p50"]}/{pm["p95"]}/{pm["p99"]}ms | '
+            f'1s-Win Max p50/95/99: pkt={pm["p50"]}/{pm["p95"]}/{pm["p99"]}ms | '
             f'dec={dm["p50"]}/{dm["p95"]}/{dm["p99"]}ms | '
             f'ren={rm["p50"]}/{rm["p95"]}/{rm["p99"]}ms '
-            f'(>=33ms: {st_stats["ren_windows_ge_33ms"]}, >=50ms: {st_stats["ren_windows_ge_50ms"]})'
+            f'(slow 1s-windows >=33ms: {st_stats["ren_windows_ge_33ms"]}, >=50ms: {st_stats["ren_windows_ge_50ms"]})'
         )
     csync = record.get('clock_sync') or actual.get('clock_sync')
     if isinstance(csync, dict) and csync.get('rtt_ms') is not None:
+        raw_unc = csync.get('uncertainty_ms')
+        try:
+            disp_unc = max(0.5, float(raw_unc)) if raw_unc is not None else '?'
+        except (TypeError, ValueError):
+            disp_unc = raw_unc
+        basis = str(csync.get('clock_basis') or 'monotonic_uptime_delta')
         lines.append(
-            f'Clock Sync (NTP): offset={csync.get("offset_ms")}ms | rtt={csync.get("rtt_ms")}ms | '
-            f'uncertainty=+/-{csync.get("uncertainty_ms", "?")}ms | samples={csync.get("samples", 0)}'
+            f'Clock Sync ({basis}): offset={csync.get("offset_ms")}ms | rtt={csync.get("rtt_ms")}ms | '
+            f'uncertainty>=+/-{disp_unc}ms | samples={csync.get("samples", 0)}'
         )
     if actual.get('transport') == 'webrtc' or actual.get('webrtc_packets_lost') or actual.get('webrtc_jitter_buf_ms'):
         lines.append(
@@ -367,9 +400,12 @@ def format_report_text(record):
                     f'skip={w.get("skip", 0)} frz={w.get("frz", 0)}] | {h_str}'
                 )
     if anomalies:
+        anomalies_total = int(record.get('anomalies_total') or len(anomalies))
+        anomalies_omitted = int(record.get('anomalies_omitted') or max(0, anomalies_total - len(anomalies)))
         lines.append('')
-        lines.append('--- Anomalies / Events ---')
-        for ev in anomalies[:20]:
+        hdr = f'--- Anomalies / Events ({len(anomalies)} shown' + (f', {anomalies_omitted} omitted of {anomalies_total} total' if anomalies_omitted > 0 else '') + ') ---'
+        lines.append(hdr)
+        for ev in anomalies[:30]:
             lines.append(f'  * {ev}')
     return '\n'.join(lines) + '\n'
 
@@ -416,6 +452,25 @@ class SessionReportStore:
             if tgt:
                 return (full_sid, tgt) in self._client_sids
             return any(k[0] == full_sid for k in self._client_sids)
+
+    def get_host_telemetry(self, session_id='', target=''):
+        """Return stored host_metrics + host_timeline for (session_id, target) so parent Host can join VM telemetry."""
+        sid = str(session_id or '').strip()
+        tgt = str(target or '').strip()
+        with self._lock:
+            hm = self._host_by_session.get((sid, tgt)) if (sid and tgt) else None
+            if hm is None and tgt:
+                hm = self._host_by_target.get(tgt)
+            htl = self._timeline_by_session.get((sid, tgt)) if (sid and tgt) else None
+            if htl is None and tgt:
+                htl = self._timeline_by_target.get(tgt)
+            return {
+                'ok': bool(hm or htl),
+                'session_id': sid,
+                'target': tgt,
+                'host_metrics': dict(hm) if hm else None,
+                'host_timeline': list(htl) if htl else None,
+            }
 
     def record_host_metrics(self, target, metrics, session_id='', timeline=None):
         tgt = str(target or '').strip()

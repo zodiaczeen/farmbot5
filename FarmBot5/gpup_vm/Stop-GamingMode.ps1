@@ -16,11 +16,34 @@ Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'FarmBot_Me
 
 $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
 if ($vm -and $vm.State -ne "Off") {
-    Write-Host "Shutting down '$VMName' cleanly (returning 100% of VM RAM to host)..." -ForegroundColor Cyan
-    Stop-VM -Name $VMName -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 3
-    if ((Get-VM -Name $VMName).State -ne "Off") {
-        Stop-VM -Name $VMName -TurnOff -Force
+    Write-Host "Exporting guest game saves and shutting down '$VMName' cleanly..." -ForegroundColor Cyan
+    $stoppedViaBridge = $false
+    # Prefer live FarmBot host /api/vm/stop or VmGamingBridge.shutdown_vm() so save export runs & settles first!
+    $bridgePy = Join-Path (Split-Path $PSScriptRoot -Parent) 'vm_bridge.py'
+    if (Test-Path $bridgePy) {
+        try {
+            $pyDir = (Split-Path $bridgePy -Parent).Replace("'", "''")
+            $vmEsc = $VMName.Replace("'", "''")
+            $out = & python -c "import sys, json; sys.path.insert(0, r'$pyDir'); import vm_bridge; b = vm_bridge.VmGamingBridge(vm_name='$vmEsc'); print(json.dumps(b.shutdown_vm(reason='stop_gaming_mode_ps1')))" 2>&1
+            if ($LASTEXITCODE -eq 0) {
+                $stoppedViaBridge = $true
+                Write-Host "Bridge shutdown result: $out" -ForegroundColor Gray
+            }
+        } catch {
+            Write-Warning "Bridge shutdown fallback error: $($_.Exception.Message)"
+        }
+    }
+    $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
+    if (-not $stoppedViaBridge -and $vm -and $vm.State -ne "Off") {
+        Stop-VM -Name $VMName -ErrorAction SilentlyContinue
+        $deadline = (Get-Date).AddSeconds(30)
+        while ((Get-Date) -lt $deadline) {
+            if ((Get-VM -Name $VMName -ErrorAction SilentlyContinue).State -eq "Off") { break }
+            Start-Sleep -Seconds 1
+        }
+        if ((Get-VM -Name $VMName -ErrorAction SilentlyContinue).State -ne "Off") {
+            Write-Warning "VM '$VMName' did not shut down gracefully within 30s; skipping hard power-off to protect saves. Run 'Stop-VM -Name $VMName -TurnOff -Force' manually if required."
+        }
     }
 }
 

@@ -7,14 +7,53 @@ import threading
 import time
 
 
-def _enable_1ms_timer():
-    """Lock Windows scheduler granularity to 1ms so 60 FPS (16.67ms) frame pacing has zero OS tick jitter."""
+_TIMER_RES_LOCK = threading.Lock()
+_TIMER_RES_REFS = 0
+
+
+def _acquire_1ms_timer():
+    """Ref-counted Windows 1ms scheduler timer resolution (only active while streaming!)."""
+    global _TIMER_RES_REFS
     if os.name != 'nt':
         return
-    try:
-        ctypes.windll.winmm.timeBeginPeriod(1)
-    except Exception:
-        pass
+    with _TIMER_RES_LOCK:
+        if _TIMER_RES_REFS == 0:
+            try:
+                ctypes.windll.winmm.timeBeginPeriod(1)
+            except Exception:
+                return
+        _TIMER_RES_REFS += 1
+
+
+def _release_1ms_timer():
+    """Release Windows 1ms timer resolution when the last active stream finishes."""
+    global _TIMER_RES_REFS
+    if os.name != 'nt':
+        return
+    with _TIMER_RES_LOCK:
+        if _TIMER_RES_REFS <= 0:
+            return
+        _TIMER_RES_REFS -= 1
+        if _TIMER_RES_REFS == 0:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)
+            except Exception:
+                pass
+
+
+class _TimerResolutionGuard:
+    def __enter__(self):
+        _acquire_1ms_timer()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        _release_1ms_timer()
+        return False
+
+
+def _enable_1ms_timer():
+    """Backwards-compatible alias that acquires a scoped 1ms timer ref."""
+    _acquire_1ms_timer()
 
 
 class _OwnedBuf:
@@ -156,7 +195,10 @@ class CaptureSlot:
             old_owned.release()
 
     def run(self):
-        _enable_1ms_timer()
+        with _TimerResolutionGuard():
+            self._run_loop()
+
+    def _run_loop(self):
         next_tick = time.perf_counter()
         while not self.stop.is_set():
             try:
@@ -412,7 +454,11 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
 
 def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, disconnect=None):
     """Return False to use JPEG after bounded encoder failures; never overlap captures."""
-    _enable_1ms_timer()
+    with _TimerResolutionGuard():
+        return _run_video_inner(ctrl, state, closed, send, encoder_factory, on_status=on_status, disconnect=disconnect)
+
+
+def _run_video_inner(ctrl, state, closed, send, encoder_factory, on_status=None, disconnect=None):
     failures = 0
     wan_scale = 1.0
     wan_high_ticks = 0

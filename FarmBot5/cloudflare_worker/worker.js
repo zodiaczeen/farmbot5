@@ -63,35 +63,87 @@ export default {
       const owner = String(body.owner || '').trim().slice(0, 48);
 
       const record = { id: rawId, name: rawName, owner, url: targetUrl, updated_at: now };
+      const ttlSec = Math.max(60, Math.floor(PRUNE_WINDOW_MS / 1000));
+      // Store each PC under its own KV key (pc:<id>) to eliminate concurrent read-modify-write races
+      // and prevent a transient registry read failure from erasing other registered PCs.
+      await env.FARMBOT_KV.put('pc:' + rawId, JSON.stringify(record), { expirationTtl: ttlSec });
       await env.FARMBOT_KV.put('latest', JSON.stringify(record));
 
-      let registry = {};
+      // Keep legacy `pcs` index updated only when the existing value reads & parses cleanly;
+      // never overwrite existing PCs with `{}` on a KV read/parse failure.
+      let totalPcs = 1;
       try {
-        const prev = await env.FARMBOT_KV.get('pcs');
-        if (prev) registry = JSON.parse(prev) || {};
-      } catch (_) {
-        registry = {};
-      }
-      registry[rawId] = record;
-      for (const [k, v] of Object.entries(registry)) {
-        if (!v || !v.updated_at || now - v.updated_at > PRUNE_WINDOW_MS) {
-          delete registry[k];
+        if (typeof env.FARMBOT_KV.list === 'function') {
+          const listed = await env.FARMBOT_KV.list({ prefix: 'pc:' });
+          totalPcs = Math.max(1, (listed && Array.isArray(listed.keys)) ? listed.keys.length : 1);
+        } else {
+          const prev = await env.FARMBOT_KV.get('pcs');
+          let registry = {};
+          if (prev !== null && prev !== undefined && prev !== '') {
+            const parsed = JSON.parse(prev);
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+              throw new Error('Invalid pcs registry');
+            }
+            registry = parsed;
+          }
+          registry[rawId] = record;
+          for (const [k, v] of Object.entries(registry)) {
+            if (!v || !v.updated_at || now - v.updated_at > PRUNE_WINDOW_MS) {
+              delete registry[k];
+            }
+          }
+          await env.FARMBOT_KV.put('pcs', JSON.stringify(registry));
+          totalPcs = Object.keys(registry).length;
         }
+      } catch (_) {
+        // Per-PC key `pc:<id>` is already safely persisted; skip rewriting legacy aggregate `pcs`.
       }
-      await env.FARMBOT_KV.put('pcs', JSON.stringify(registry));
-      return jsonResp({ ok: true, ...record, total_pcs: Object.keys(registry).length }, 200);
+      return jsonResp({ ok: true, ...record, total_pcs: totalPcs }, 200);
     }
 
     if (request.method === 'GET' && url.pathname === '/pcs') {
       const now = Date.now();
-      let registry = {};
+      const registry = {};
+      // 1. Load legacy `pcs` map if present (backwards compatibility)
       try {
         const raw = await env.FARMBOT_KV.get('pcs');
-        if (raw) registry = JSON.parse(raw) || {};
-      } catch (_) {
-        registry = {};
-      }
-      // Fallback: seed from legacy `latest` if `pcs` is empty
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            for (const [k, v] of Object.entries(parsed)) {
+              if (v && v.url && (!v.updated_at || now - v.updated_at <= PRUNE_WINDOW_MS)) {
+                registry[k] = v;
+              }
+            }
+          }
+        }
+      } catch (_) {}
+      // 2. Overlay authoritative per-PC keys `pc:*` (race-free)
+      try {
+        if (typeof env.FARMBOT_KV.list === 'function') {
+          let cursor = undefined;
+          do {
+            const page = await env.FARMBOT_KV.list(cursor ? { prefix: 'pc:', cursor } : { prefix: 'pc:' });
+            const keys = (page && Array.isArray(page.keys)) ? page.keys : [];
+            const vals = await Promise.all(keys.map((k) => env.FARMBOT_KV.get(k.name).catch(() => null)));
+            for (const rawVal of vals) {
+              if (!rawVal) continue;
+              try {
+                const rec = JSON.parse(rawVal);
+                if (rec && rec.url && (!rec.updated_at || now - rec.updated_at <= PRUNE_WINDOW_MS)) {
+                  const idKey = rec.id || 'pc-default';
+                  const prev = registry[idKey];
+                  if (!prev || (rec.updated_at || 0) >= (prev.updated_at || 0)) {
+                    registry[idKey] = rec;
+                  }
+                }
+              } catch (_) {}
+            }
+            cursor = (page && !page.list_complete) ? page.cursor : undefined;
+          } while (cursor);
+        }
+      } catch (_) {}
+      // 3. Fallback: seed from legacy `latest` if still empty
       if (Object.keys(registry).length === 0) {
         try {
           const latestRaw = await env.FARMBOT_KV.get('latest');

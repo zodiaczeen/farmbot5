@@ -11,6 +11,7 @@ import io
 import json
 import os
 import secrets
+import select
 import shutil
 import socket
 import struct
@@ -29,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 653
-APK_VERSION_NAME = '6.0.0-alpha54'
+APK_VERSION_CODE = 654
+APK_VERSION_NAME = '6.0.0-alpha55'
 _WOL_CACHE = None
 
 
@@ -92,6 +93,7 @@ def detect_host_wol_info():
     except Exception:
         ip = ''
     mac = ''
+    subnet_mask = ''
     if os.name == 'nt' and ip:
         try:
             out = subprocess.check_output(
@@ -100,14 +102,21 @@ def detect_host_wol_info():
                 timeout=4, creationflags=CREATE_NO_WINDOW,
             )
             cur_mac = ''
+            matched_adapter = False
             for line in out.splitlines():
                 low = line.lower()
                 if 'physical address' in low and ':' in line:
                     raw = line.split(':', 1)[1].strip().replace('-', ':').upper()
                     if len(raw) == 17 and raw.count(':') == 5:
                         cur_mac = raw
+                    matched_adapter = False
                 elif ip in line and cur_mac:
                     mac = cur_mac
+                    matched_adapter = True
+                elif matched_adapter and 'subnet mask' in low and ':' in line:
+                    cand_mask = line.split(':', 1)[1].strip()
+                    if cand_mask.count('.') == 3:
+                        subnet_mask = cand_mask
                     break
         except Exception:
             pass
@@ -117,9 +126,17 @@ def detect_host_wol_info():
             mac = ':'.join(f'{(node >> i) & 0xFF:02X}' for i in range(40, -1, -8))
     broadcast = '255.255.255.255'
     if ip and ip.count('.') == 3:
-        parts = ip.split('.')
-        broadcast = f'{parts[0]}.{parts[1]}.{parts[2]}.255'
-    _WOL_CACHE = {'mac': mac, 'ip': ip, 'broadcast': broadcast}
+        try:
+            import ipaddress as _ipaddr
+            if subnet_mask:
+                broadcast = str(_ipaddr.IPv4Interface(f'{ip}/{subnet_mask}').network.broadcast_address)
+            else:
+                parts = ip.split('.')
+                broadcast = f'{parts[0]}.{parts[1]}.{parts[2]}.255'
+        except Exception:
+            parts = ip.split('.')
+            broadcast = f'{parts[0]}.{parts[1]}.{parts[2]}.255'
+    _WOL_CACHE = {'mac': mac, 'ip': ip, 'broadcast': broadcast, 'subnet_mask': subnet_mask}
     return dict(_WOL_CACHE)
 
 
@@ -268,7 +285,7 @@ PARENT_ASSETS = (
     'siege.png', 'endbattle.png', 'surrender.png',
 )
 
-WORKER_PACKAGES = ('cv2', 'numpy', 'pytesseract', 'PIL', 'pyautogui')
+WORKER_PACKAGES = ('cv2', 'numpy', 'pytesseract', 'PIL', 'pyautogui', 'win32api', 'win32con', 'win32gui')
 REQUIRED_WORKER_PACKAGES = ('cv2', 'numpy', 'pytesseract', 'PIL')
 
 
@@ -511,7 +528,9 @@ class Controller:
         raw_pc_name = str(settings.get('pc_name', '') or socket.gethostname() or 'FarmBot PC').strip()[:60] or 'FarmBot PC'
         self.pc_name = raw_pc_name
         import re as _re
-        self.pc_id = _re.sub(r'[^a-z0-9_-]+', '-', raw_pc_name.lower()).strip('-')[:48] or 'pc'
+        slug = _re.sub(r'[^a-z0-9_-]+', '-', raw_pc_name.lower()).strip('-')[:39] or 'pc'
+        host_suffix = self.host_id[:8].lower()
+        self.pc_id = f'{slug}-{host_suffix}'
         self.remote = bool(settings.get('remote_desktop', False))
         self.webhook_url = str(settings.get('webhook_url', '') or '').strip()
         self.watchdog_enabled = bool(settings.get('watchdog_enabled', False))
@@ -576,7 +595,11 @@ class Controller:
             return {'available': False, 'running': False, 'error': str(exc)}
 
     def webrtc_offer(self, target, quality, sdp):
-        valid_targets = {'monitor:0', 'monitor:1'} | {f'emu:{s}' for s in self.serials}
+        try:
+            mon_targets = {f'monitor:{m["index"]}' for m in _fc().list_monitors()}
+        except Exception:
+            mon_targets = set()
+        valid_targets = {'monitor:0', 'monitor:1'} | mon_targets | {f'emu:{s}' for s in self.serials}
         if target not in valid_targets:
             raise ValueError(f'Unknown WebRTC target: {target}')
         q = 'sd' if str(quality).lower() in ('sd', 'quad', '360', 'low') else ('md' if str(quality).lower() in ('md', '720') else 'hd')
@@ -745,6 +768,10 @@ class Controller:
                                 f'Worker Python incompatible ({self.python}): '
                                 + (self._python_probe_cache.get('error') or 'missing cv2/dependencies')
                             )
+                        if os.name == 'nt' and p['mode'] == 'run':
+                            packages = self._python_probe_cache['packages']
+                            if not all(packages.get(name) for name in ('win32api', 'win32con', 'win32gui')):
+                                raise ValueError(f'Worker Python needs pywin32 for battle deployment: {self.python}')
                 if is_real_worker:
                     self._ensure_ldplayer_running(s)
                 self.write(self.profile_path(s), p)
@@ -1224,9 +1251,11 @@ class Controller:
             }
 
     def _save_host_settings(self):
+        saved = self.load(self.settings_path, {})
         self.write(
             self.settings_path,
             {
+                **saved,
                 'token': self.token,
                 'host_id': self.host_id,
                 'pc_name': self.pc_name,
@@ -3459,21 +3488,25 @@ else {
                     rel_root = Path(root_dir).relative_to(p)
                     if not filenames and not dirnames and str(rel_root) != '.':
                         zf.writestr(rel_root.as_posix() + '/', b'')
+                    failed_files = []
                     for fn in filenames:
                         fp = Path(root_dir) / fn
+                        arc = (rel_root / fn).as_posix() if str(rel_root) != '.' else fn
                         try:
                             st = fp.stat()
-                        except OSError:
+                        except OSError as exc:
+                            failed_files.append(f'{arc} ({exc})')
                             continue
                         count += 1
                         total_bytes += int(st.st_size)
                         if count > max_files or total_bytes > max_bytes:
                             raise ValueError('Folder exceeds transfer safety limit (5,000 files / 1.5 GB)')
-                        arc = (rel_root / fn).as_posix() if str(rel_root) != '.' else fn
                         try:
                             zf.write(str(fp), arcname=arc)
-                        except OSError:
-                            continue
+                        except OSError as exc:
+                            failed_files.append(f'{arc} ({exc})')
+                    if failed_files:
+                        raise ValueError(f'Folder download incomplete: {len(failed_files)} unreadable file(s), first: {failed_files[0]}')
             return tmp_path, (p.name or 'folder'), 'folder', tmp_path
         except Exception:
             try:
@@ -4133,6 +4166,11 @@ class Handler(BaseHTTPRequestHandler):
                 bname, zbytes = c.session_reports().export_support_bundle(q.get('name', [''])[0])
                 self.send(200, zbytes, 'application/zip', headers={'Content-Disposition': f'attachment; filename="{bname}"'})
                 return
+            if path == '/api/session-reports/host-telemetry':
+                sid_q = q.get('sid', [''])[0]
+                tgt_q = q.get('target', ['monitor:0'])[0]
+                self.send(200, c.session_reports().get_host_telemetry(session_id=sid_q, target=tgt_q))
+                return
             if path == '/api/devices':
                 self.send(200, {
                     'devices': c.access.list_devices(),
@@ -4213,7 +4251,10 @@ class Handler(BaseHTTPRequestHandler):
                         try:
                             frame = c.live_emulator_frame(serial, quality=quality)
                         except Exception:
-                            time.sleep(1.0)
+                            # When ADB is offline there is no frame write to detect a closed browser.
+                            readable, _, _ = select.select([self.connection], [], [], 1.0)
+                            if readable:
+                                break
                             continue
                         header = (
                             b'--' + boundary + b'\r\n'
@@ -4372,7 +4413,7 @@ class Handler(BaseHTTPRequestHandler):
                 fp_path = pv['path']
                 fsize = fp_path.stat().st_size
                 range_hdr = (self.headers.get('Range') or '').strip()
-                start, end = 0, max(0, fsize - 1)
+                start, end = 0, fsize - 1
                 partial = False
                 if range_hdr.startswith('bytes='):
                     spec = range_hdr[6:].split(',', 1)[0].strip()
@@ -4386,11 +4427,14 @@ class Handler(BaseHTTPRequestHandler):
                                 tail = int(e_part)
                                 start = max(0, fsize - tail)
                                 end = fsize - 1
-                            if start <= end < fsize:
-                                partial = True
                         except ValueError:
-                            partial = False
-                length = (end - start + 1) if fsize > 0 else 0
+                            start, end = 0, fsize - 1
+                        else:
+                            if (s_part or e_part) and not 0 <= start <= end < fsize:
+                                self.send(416, headers={'Content-Range': f'bytes */{fsize}'})
+                                return
+                            partial = bool(s_part or e_part)
+                length = end - start + 1
                 try:
                     self.send_response(206 if partial else 200)
                     self.send_header('Content-Type', pv['mime'])
@@ -4709,10 +4753,6 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if path == '/api/gaming/start':
                     if getattr(rm, 'monitor', '') == 'vm:gaming':
-                        boot = c.vm().ensure_running(wait_ready=True, timeout_sec=45.0)
-                        if not boot.get('ok'):
-                            self.send(503, {'ok': False, 'error': boot.get('error') or 'Gaming VM failed to boot', 'vm': boot.get('status')})
-                            return
                         raw_gp = str(b.get('game_path') or rm.game_path or '').strip()
                         raw_gn = str(b.get('game_name') or rm.game_name or '').strip()
                         resolved_gp = raw_gp
@@ -4729,6 +4769,23 @@ class Handler(BaseHTTPRequestHandler):
                                     resolved_cwd = str(meta['working_dir'])
                             except Exception:
                                 pass
+                        save_hint = raw_gn or resolved_gp
+                        boot = c.vm().ensure_running(
+                            wait_ready=True,
+                            timeout_sec=45.0,
+                            require_save_sync=True,
+                            game_hint=save_hint,
+                            force_host_save_overwrite=bool(b.get('force_host_save_overwrite', False)),
+                        )
+                        if not boot.get('ok'):
+                            has_conflict = bool((boot.get('save_sync') or {}).get('conflicts'))
+                            self.send(409 if has_conflict else 503, {
+                                'ok': False,
+                                'error': boot.get('error') or 'Gaming VM failed to boot or verify saves',
+                                'save_sync': boot.get('save_sync'),
+                                'vm': boot.get('status'),
+                            })
+                            return
                         vm_gp = c.vm().translate_for_live_vm(resolved_gp)
                         vm_cwd = c.vm().translate_for_live_vm(resolved_cwd) if resolved_cwd else ''
                         # Open & launch directly inside VM (monitor:0 = VM's RTX 3050 1080p60 Virtual Display!)
@@ -4756,8 +4813,15 @@ class Handler(BaseHTTPRequestHandler):
                             out_obj = {'ok': code_vm == 200}
                         if isinstance(out_obj, dict):
                             out_obj['vm_game_path'] = vm_gp
+                            out_obj['save_sync'] = boot.get('save_sync')
+                            vm_st = c.vm().status()
+                            if float(vm_st.get('ram_gb') or 0.0) <= 2.6:
+                                out_obj['ram_warning'] = (
+                                    f"Gaming VM has only {vm_st.get('ram_gb', 2.0):.1f} GB RAM; "
+                                    "AAA games may stutter from pagefile thrashing. Free >= 6 GB Host RAM or switch to Monitor 2."
+                                )
                             out_obj['room'] = rm.snapshot(for_device_id=dev_key)
-                            out_obj['vm'] = c.vm().status()
+                            out_obj['vm'] = vm_st
                         self.send(code_vm, out_obj)
                         return
                     self.send(200, rm.launch_and_start(
@@ -4779,14 +4843,38 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/gaming/close-game':
                     if getattr(rm, 'monitor', '') == 'vm:gaming':
                         end_sess = bool(b.get('end_session', False))
-                        c.vm().proxy_http('POST', '/api/gaming/close-game', json.dumps({'end_session': end_sess}).encode('utf-8'))
+                        code_vm, raw_vm, _ = c.vm().proxy_http(
+                            'POST',
+                            '/api/gaming/close-game',
+                            json.dumps({'end_session': end_sess}).encode('utf-8'),
+                            timeout=20.0,
+                        )
+                        try:
+                            vm_obj = json.loads(raw_vm.decode('utf-8', errors='replace')) if isinstance(raw_vm, (bytes, bytearray)) else {}
+                        except Exception:
+                            vm_obj = {}
+                        vm_ok = (code_vm == 200 and bool(vm_obj.get('ok', True)))
+                        if not vm_ok:
+                            self.send(code_vm if code_vm >= 400 else 502, {
+                                'ok': False,
+                                'error': vm_obj.get('error') or f'Guest close-game failed (HTTP {code_vm})',
+                                'guest_response': vm_obj,
+                                'room': rm.snapshot(for_device_id=dev_key),
+                                'vm': c.vm().status(),
+                            })
+                            return
                         if end_sess:
                             rm.end_room()
-                            c.vm().schedule_auto_shutdown(delay_sec=4.0)
+                            c.vm().schedule_auto_shutdown(delay_sec=6.0)
                         else:
                             with rm.lock:
                                 rm.state = 'lobby'
-                        self.send(200, {'ok': True, 'room': rm.snapshot(for_device_id=dev_key), 'vm': c.vm().status()})
+                        self.send(200, {
+                            'ok': True,
+                            'guest_response': vm_obj,
+                            'room': rm.snapshot(for_device_id=dev_key),
+                            'vm': c.vm().status(),
+                        })
                         return
                     self.send(200, rm.close_active_game(end_session=bool(b.get('end_session', False))))
                     return
@@ -5014,7 +5102,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, {'ok': True})
                 return
             if path == '/api/session-report':
-                res = c.session_reports().save(b if isinstance(b, dict) else {}, build=APK_VERSION_NAME)
+                rec_payload = dict(b) if isinstance(b, dict) else {}
+                tgt_rep = str((rec_payload.get('intended') or {}).get('target') or '').strip()
+                if tgt_rep == 'vm:gaming' and (not rec_payload.get('host_metrics') or not rec_payload.get('host_timeline')):
+                    try:
+                        vm_st = c.vm().status()
+                        if vm_st.get('state') == 'Running' and vm_st.get('farmbot_ready'):
+                            sid_rep = str(rec_payload.get('session_id') or '').strip()
+                            qs_vm = urllib.parse.urlencode({'sid': sid_rep, 'target': 'monitor:0'})
+                            code_t, raw_t, _ = c.vm().proxy_http('GET', f'/api/session-reports/host-telemetry?{qs_vm}', timeout=3.0)
+                            if code_t == 200 and raw_t:
+                                vm_tel = json.loads(raw_t.decode('utf-8', errors='replace'))
+                                if isinstance(vm_tel, dict):
+                                    if vm_tel.get('host_metrics') and not rec_payload.get('host_metrics'):
+                                        rec_payload['host_metrics'] = vm_tel['host_metrics']
+                                    if vm_tel.get('host_timeline') and not rec_payload.get('host_timeline'):
+                                        rec_payload['host_timeline'] = vm_tel['host_timeline']
+                    except Exception:
+                        pass
+                res = c.session_reports().save(rec_payload, build=APK_VERSION_NAME)
                 self.send(200, res)
                 return
             if path == '/api/session-reports/bookmark':
@@ -5475,9 +5581,15 @@ class Handler(BaseHTTPRequestHandler):
                                     pass
                         elif mtype == 'room_ping':
                             try:
-                                t1_ms = int(time.monotonic() * 1000.0)
-                                t2_ms = int(time.monotonic() * 1000.0)
-                                ws_send(json.dumps({'type': 'room_pong', 't': msg.get('t', 0), 't1': t1_ms, 't2': t2_ms}), opcode=0x1)
+                                t1_ms = round(time.perf_counter() * 1000.0, 3)
+                                t2_ms = round(time.perf_counter() * 1000.0, 3)
+                                ws_send(json.dumps({
+                                    'type': 'room_pong',
+                                    't': msg.get('t', 0),
+                                    't1': t1_ms,
+                                    't2': t2_ms,
+                                    'server_epoch_ms': round(time.time() * 1000.0, 3),
+                                }), opcode=0x1)
                             except OSError:
                                 pass
                         elif mtype == 'switch':
