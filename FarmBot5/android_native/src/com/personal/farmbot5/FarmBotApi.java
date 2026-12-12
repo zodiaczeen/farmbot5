@@ -218,7 +218,6 @@ public class FarmBotApi {
     }
 
     public static final String DEFAULT_SYSTEM_SYNC_URL = "https://farmbot6-sync.zodiaczeen.workers.dev";
-    public static final String DEFAULT_SYSTEM_SYNC_SECRET = "ipzzwmB5gvfbi3nWeF7A5fLK4Cokfvsu";
     public static final String CLOUD_APK_META_URL = "https://github.com/zodiaczeen/farmbot5/releases/download/apk-latest/FarmBot5.apk.json";
     public static final String CLOUD_APK_DOWNLOAD_URL = "https://github.com/zodiaczeen/farmbot5/releases/download/apk-latest/FarmBot5.apk";
     public static final String CLOUD_APK_META_FALLBACK_URL = "https://raw.githubusercontent.com/zodiaczeen/farmbot5/v6-native/FarmBot5/FarmBot5.apk.json";
@@ -238,7 +237,7 @@ public class FarmBotApi {
         String su = p.getString(KEY_SYNC_URL, "").trim();
         String sk = p.getString(KEY_SYNC_SECRET, "").trim();
         if (su.isEmpty()) su = DEFAULT_SYSTEM_SYNC_URL;
-        if (sk.isEmpty()) sk = DEFAULT_SYSTEM_SYNC_SECRET;
+        if (sk.isEmpty()) return out;
         while (su.endsWith("/")) su = su.substring(0, su.length() - 1);
         HttpURLConnection conn = null;
         try {

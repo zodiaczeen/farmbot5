@@ -11,7 +11,7 @@ const ONLINE_WINDOW_MS = 30 * 60 * 1000; // 30 min heartbeat window
 const PRUNE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 
 function jsonResp(obj, status = 200) {
-  return new Response(JSON.stringify(obj), {
+  return new Response(status === 204 ? null : JSON.stringify(obj), {
     status,
     headers: {
       'Content-Type': 'application/json',

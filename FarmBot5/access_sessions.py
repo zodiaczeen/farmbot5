@@ -160,6 +160,8 @@ class AccessSessions:
             req = self.requests.get(req_id)
             if not req or req['status'] != 'pending':
                 raise ValueError('Access request not found or already handled')
+            if len(self.items) >= 100:
+                raise ValueError('Device limit reached; revoke an unused device')
             clean_perms = normalize_guest_perms(perms)
             has_any = clean_perms['pc_control'] or clean_perms['bot_control'] or clean_perms['files']
             if clean_perms['gaming_buddy'] and not has_any:
@@ -170,7 +172,8 @@ class AccessSessions:
             credential = secrets.token_urlsafe(32)
             digest = hashlib.sha256(credential.encode()).hexdigest()
             now = time.time()
-            self.items[digest] = {
+            updated = dict(self.items)
+            updated[digest] = {
                 'id': digest[:16],
                 'name': req['name'][:100],
                 'role': role,
@@ -179,7 +182,8 @@ class AccessSessions:
                 'last_seen': now,
                 'expires': now + ttl_sec,
             }
-            self.write(self.path, self.items)
+            self.write(self.path, updated)
+            self.items = updated
             req['status'] = 'approved'
             req['credential'] = credential
             req['role'] = role
@@ -260,10 +264,10 @@ class AccessSessions:
             perms = dict(ADMIN_PERMS)
             session_ttl = 30 * 86400
             label_override = ''
+            matched_tok = None
             if hmac.compare_digest(supplied, master):
                 role = 'control'
             else:
-                matched_tok = None
                 for tok, inv in list(self.invites.items()):
                     if hmac.compare_digest(supplied, tok) and time.time() < inv['expires_at']:
                         matched_tok = tok
@@ -272,10 +276,6 @@ class AccessSessions:
                         session_ttl = inv['session_ttl']
                         label_override = inv.get('label', '')
                         break
-                if matched_tok is not None:
-                    self.invites.pop(matched_tok, None)  # Strictly one-use!
-                    if self.invite == matched_tok:
-                        self.invite = ''
             if not role:
                 raise ValueError('Invalid or expired pairing key')
             if len(self.items) >= 100:
@@ -284,7 +284,8 @@ class AccessSessions:
             digest = hashlib.sha256(credential.encode()).hexdigest()
             now = time.time()
             dev_name = label_override or str(name or 'Browser')
-            self.items[digest] = {
+            updated = dict(self.items)
+            updated[digest] = {
                 'id': digest[:16],
                 'name': dev_name[:100],
                 'role': role,
@@ -293,7 +294,12 @@ class AccessSessions:
                 'last_seen': now,
                 'expires': now + session_ttl,
             }
-            self.write(self.path, self.items)
+            self.write(self.path, updated)
+            self.items = updated
+            if matched_tok is not None:
+                self.invites.pop(matched_tok)
+                if self.invite == matched_tok:
+                    self.invite = ''
             return credential, role
 
     def authenticate(self, supplied, master):

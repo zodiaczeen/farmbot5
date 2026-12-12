@@ -20,12 +20,7 @@ class ProfileBot(engine.Bot):
         super().__init__(config,instance,mode,logger)
         self.profile=config['farmbot_profile']; self.controls=Path(config['farmbot_controls']); self.transaction_pending=False
         self.device.humanize=bool(self.profile.get('humanize_input', True))
-        idx = 0
-        try:
-            idx = max(0, (int((instance.get('device_serial') or instance['serial']).split('-')[-1]) - 5554) // 2)
-        except Exception:
-            idx = 0
-        self._ld_window_titles = {('ldplayer' if idx == 0 else f'ldplayer-{idx}')}
+        self._ld_window_titles = {(instance.get('device_window') or instance['window']).strip().lower()}
         original=self.device.command
         def controlled(*args,**kwargs):
             if (self.controls/'stop').exists() and not self.transaction_pending: raise StopRequested()
@@ -86,8 +81,7 @@ class ProfileBot(engine.Bot):
             title = buf.value.strip().lower()
             if title in getattr(self, '_ld_window_titles', set()):
                 hold_file = self.controls / 'human_hold'
-                hold_file.parent.mkdir(parents=True, exist_ok=True)
-                hold_file.write_text(f'{time.time() + 10.0:.3f}', encoding='utf-8')
+                atomic_json(hold_file, round(time.time() + 10.0, 3))
         except Exception:
             pass
 
@@ -103,14 +97,7 @@ class ProfileBot(engine.Bot):
             until = float(hold_file.read_text(encoding='utf-8').strip())
         except (OSError, ValueError):
             return 0.0
-        rem = until - time.time()
-        if rem <= 0:
-            try:
-                hold_file.unlink()
-            except OSError:
-                pass
-            return 0.0
-        return rem
+        return max(0.0, until - time.time())
 
     def _wait_for_human(self, abort_stale_frame=False):
         """Hold bot execution immediately whenever human touch/mouse activity is detected."""
@@ -167,7 +154,7 @@ class ProfileBot(engine.Bot):
     def _pc_is_online(self, timeout=2.0):
         """Fast TCP probe to public DNS endpoints to verify PC internet connectivity."""
         import socket
-        for host, port in (('1.1.1.1', 53), ('8.8.8.8', 53), ('208.67.222.222', 53)):
+        for host, port in (('1.1.1.1', 443), ('8.8.8.8', 53), ('208.67.222.222', 53)):
             sock = None
             try:
                 sock = socket.create_connection((host, port), timeout=timeout)
@@ -763,40 +750,30 @@ class ProfileBot(engine.Bot):
                     pid_out=self.device.command('shell','pidof com.supercell.clashofclans || [ "$?" -eq 1 ]')
                     need_launch = not pid_out.strip()
                     if not need_launch:
-                        try:
-                            win_out = self.device.command('shell', 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true')
-                            if isinstance(win_out, bytes):
-                                win_out = win_out.decode('utf-8', errors='ignore')
-                            win_low = win_out.lower()
-                            if any(tok in win_low for tok in ('application not responding', 'not responding', 'apperrordialog', 'systemui')):
-                                self.log.warning('Android System UI / ANR dialog detected (%s); dismissing safely before relaunch', win_out.strip()[:140])
-                                super().status('game_reconnecting',attempt=attempt,kind='anr_dismiss',reason='Android System UI ANR popup detected; dismissing safely')
-                                try:
-                                    self.device.command('shell','am','broadcast','-a','android.intent.action.CLOSE_SYSTEM_DIALOGS')
-                                    self.device.command('shell','input','keyevent','KEYCODE_DPAD_DOWN')
-                                    self.device.command('shell','input','keyevent','KEYCODE_ENTER')
-                                    self._interruptible_sleep(2)
-                                except Exception:
-                                    pass
-                                need_launch = True
-                            elif win_out.strip() and 'com.supercell.clashofclans' not in win_out:
-                                need_launch = True
-                        except Exception:
-                            pass
-                    if need_launch:
-                        try:
-                            # Also check if a System UI ANR dialog is sitting over the launcher when CoC exited
-                            anr_out = self.device.command('shell', 'dumpsys window | grep -E "mCurrentFocus" || true')
-                            if isinstance(anr_out, bytes):
-                                anr_out = anr_out.decode('utf-8', errors='ignore')
-                            if any(tok in anr_out.lower() for tok in ('application not responding', 'not responding', 'apperrordialog')):
-                                self.log.warning('Dismissing Android ANR popup before launching Clash of Clans')
-                                self.device.command('shell','am','broadcast','-a','android.intent.action.CLOSE_SYSTEM_DIALOGS')
-                                self.device.command('shell','input','keyevent','KEYCODE_DPAD_DOWN')
-                                self.device.command('shell','input','keyevent','KEYCODE_ENTER')
+                        focus = self.device.command('shell', 'dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true')
+                        if isinstance(focus, bytes):
+                            focus = focus.decode('utf-8', errors='replace')
+                        focus_low = str(focus or '').lower()
+                        # Dismiss verified Android ANR popups safely without touching lock screen / shade
+                        if any(tok in focus_low for tok in ('application not responding', 'not responding', 'apperrordialog')):
+                            self.log.warning('Android ANR dialog detected (%s); dismissing safely before relaunch', focus.strip()[:140])
+                            super().status('game_reconnecting', attempt=attempt, kind='anr_dismiss', reason='Android ANR popup detected; dismissing safely')
+                            try:
+                                self.device.command('shell', 'am', 'broadcast', '-a', 'android.intent.action.CLOSE_SYSTEM_DIALOGS')
+                                self.device.command('shell', 'input', 'keyevent', 'KEYCODE_DPAD_DOWN')
+                                self.device.command('shell', 'input', 'keyevent', 'KEYCODE_ENTER')
                                 self._interruptible_sleep(2)
-                        except Exception:
-                            pass
+                            except Exception:
+                                pass
+                            need_launch = True
+                        else:
+                            # Refocus a verified launcher. System UI can also mean the
+                            # lock screen or notification shade, which the user controls.
+                            need_launch = any(package in focus_low for package in (
+                                'com.android.launcher', 'com.ldmnq.launcher',
+                                'com.ldmnq.ldlauncher', 'com.google.android.apps.nexuslauncher',
+                            ))
+                    if need_launch:
                         self.log.warning('Clash of Clans not in foreground; launching/refocusing automatically')
                         super().status('game_reconnecting',attempt=attempt,kind='app_relaunch',reason='Clash of Clans closed or covered; relaunching')
                         self.device.command('shell','monkey','-p','com.supercell.clashofclans','-c','android.intent.category.LAUNCHER','1')
@@ -987,7 +964,7 @@ class ProfileBot(engine.Bot):
             for _ in range(rule['casts']):
                 if rule['delay']:
                     d=float(rule['delay'])*( _rand.uniform(0.84,1.22) if humanize else 1.0 )
-                    time.sleep(max(0.05,d))
+                    self._interruptible_sleep(max(0.05,d))
                 image=self.snapshot()
                 if self.handle_event_reward(image):
                     image=self.snapshot()
@@ -1018,7 +995,6 @@ def main():
     if not instance: parser.error('Unknown emulator serial')
     profile=validate_profile(load_json(args.profile)); config=apply_profile(config,args.serial,profile)
     config['farmbot_controls']=str(args.controls)
-    engine.Bot=ProfileBot
-    engine.worker(config,instance,profile['mode'],profile['cycles'])
+    engine.worker(config,instance,profile['mode'],profile['cycles'],ProfileBot)
 
 if __name__=='__main__': main()

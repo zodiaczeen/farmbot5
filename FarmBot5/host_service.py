@@ -77,24 +77,15 @@ def main():
                 log_fh.write(f'\n--- FarmBot Background Host Service starting ({time.strftime("%Y-%m-%d %H:%M:%S")}) ---\n')
                 log_fh.flush()
                 proc = subprocess.Popen(
-                    [py_exe, '-u', str(host_script), '--root', str(root), '--python', py_exe, '--port', str(args.port)],
+                    [py_exe, '-u', str(host_script), '--root', str(root), '--python', py_exe,
+                     '--port', str(args.port), '--supervised'],
                     cwd=str(root),
                     stdout=log_fh,
                     stderr=subprocess.STDOUT,
                     creationflags=CREATE_NO_WINDOW,
                 )
-                while proc.poll() is None:
-                    if stop_flag.exists():
-                        try:
-                            proc.terminate()
-                            proc.wait(timeout=5)
-                        except Exception:
-                            try:
-                                proc.kill()
-                            except Exception:
-                                pass
-                        break
-                    time.sleep(1.0)
+                # The host observes the same stop flag and waits for its workers.
+                proc.wait()
             if stop_flag.exists():
                 break
             time.sleep(2.5)

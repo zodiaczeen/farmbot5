@@ -2,6 +2,7 @@
 import argparse
 import base64
 import collections
+import copy
 import csv
 import datetime
 import hashlib
@@ -28,8 +29,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 649
-APK_VERSION_NAME = '6.0.0-alpha50'
+APK_VERSION_CODE = 650
+APK_VERSION_NAME = '6.0.0-alpha51'
 _WOL_CACHE = None
 
 
@@ -408,7 +409,6 @@ def find_ldconsole():
 
 
 DEFAULT_SYSTEM_SYNC_URL = 'https://farmbot6-sync.zodiaczeen.workers.dev'
-DEFAULT_SYSTEM_SYNC_SECRET = 'ipzzwmB5gvfbi3nWeF7A5fLK4Cokfvsu'
 
 
 class Controller:
@@ -481,6 +481,8 @@ class Controller:
         self.desktop_touch = None
         self.stream_health = {}
         self.procs = {}
+        self.shutting_down = False
+        self.supervised = False
         self.run_meta = {}
         self.logs = {s: collections.deque(maxlen=1500) for s in self.serials}
         self.timelines = {s: collections.deque(maxlen=40) for s in self.serials}
@@ -516,8 +518,8 @@ class Controller:
         self.cloudflare_enabled = bool(settings.get('cloudflare_enabled', True))
         self.cloudflare_token = str(settings.get('cloudflare_token', '') or '').strip()
         self.cloudflare_hostname = str(settings.get('cloudflare_hostname', '') or '').strip()
-        self.cf_sync_url = str(settings.get('cf_sync_url', '') or DEFAULT_SYSTEM_SYNC_URL).strip().rstrip('/')
-        self.cf_sync_secret = str(settings.get('cf_sync_secret', '') or DEFAULT_SYSTEM_SYNC_SECRET).strip()
+        self.cf_sync_url = str(settings.get('cf_sync_url', DEFAULT_SYSTEM_SYNC_URL) or '').strip().rstrip('/')
+        self.cf_sync_secret = str(settings.get('cf_sync_secret', '') or '').strip()
         self._cf_sync_status = ''
         self._cf_tunnel = None
         self._port = 8765
@@ -590,8 +592,8 @@ class Controller:
         except Exception:
             pass
         # Sensible defaults for LDPlayer 9 if ldconsole unavailable
-        for idx, s in enumerate(self.serials):
-            self._ld_titles.setdefault(s, 'LDPlayer' if idx == 0 else f'LDPlayer-{idx}')
+        for inst in self.cfg['instances']:
+            self._ld_titles.setdefault(inst['serial'], inst.get('device_window') or inst['window'])
 
     def _update_sleep_guard(self):
         any_active = any(self.running(s) for s in self.serials)
@@ -662,6 +664,8 @@ class Controller:
             for line in p.stdout:
                 text = line.rstrip()
                 with self.lock:
+                    if self.procs.get(s) is not p:
+                        continue
                     self.logs[s].append(text)
                     if any(trigger in text for trigger in RECOVERY_TRIGGERS):
                         self._record_recovery_event(s)
@@ -712,6 +716,8 @@ class Controller:
             c = self.ctl(s)
             c.mkdir(parents=True, exist_ok=True)
             if action in ('start', 'resume'):
+                if self.shutting_down:
+                    raise ValueError('Host is shutting down')
                 if (c / 'purchase_pending').exists():
                     raise ValueError('Unverified wall purchase pending: inspect balances and clear purchase_pending first.')
                 if self.running(s):
@@ -883,7 +889,7 @@ class Controller:
                 raise ValueError('Stop this worker before editing its settings.')
             p = self.profile(s)
             updates = body.get('profile', {})
-            if not isinstance(updates, dict) or any(k not in p for k in updates):
+            if not isinstance(updates, dict) or any(k not in self.default(self.cfg, self.limits, s) for k in updates):
                 raise ValueError('Unknown setting')
             p.update(updates)
             p = self.validate(p)
@@ -2010,15 +2016,19 @@ class Controller:
                 if any(self.running(s) for s in self.serials):
                     raise ValueError('A worker started during the update pull; restart aborted to protect the running worker.')
                 restarting = True
+                self.shutting_down = True
             exe = HERE / 'FarmBot5.exe'
             def _relaunch():
                 time.sleep(0.8)
                 try:
+                    if self.supervised:
+                        return  # The supervisor restarts the host after this process exits.
                     if exe.is_file():
                         subprocess.Popen([str(exe)], cwd=str(HERE), creationflags=CREATE_NO_WINDOW)
                     else:
                         subprocess.Popen(
-                            [sys.executable, str(HERE / 'host.py'), '--root', str(self.root)],
+                            [sys.executable, str(HERE / 'host.py'), '--root', str(self.root),
+                             '--python', self.python, '--port', str(self._port)],
                             cwd=str(HERE), creationflags=CREATE_NO_WINDOW,
                         )
                 finally:
@@ -2112,7 +2122,8 @@ class Controller:
                 raise ValueError('Stop all workers before changing account/device assignments')
             if any(s != account and self.device_serial(s) == device for s in self.serials):
                 raise ValueError('That device is already assigned to another account')
-            inst = next(i for i in self.cfg['instances'] if i['serial'] == account)
+            updated = copy.deepcopy(self.cfg)
+            inst = next(i for i in updated['instances'] if i['serial'] == account)
             inst['device_serial'] = device
             # Keep window title synchronized with the newly mapped emulator so battle zoom targets the right window
             mapped_title = ''
@@ -2133,7 +2144,8 @@ class Controller:
             if mapped_title:
                 inst['window'] = mapped_title
                 inst['device_window'] = mapped_title
-            self.write(self.root / 'config.json', self.cfg)
+            self.write(self.root / 'config.json', updated)
+            self.cfg = updated
         self.close_media_sessions()
         drv = self._touch_drivers.pop(account, None)
         if drv:
@@ -2567,7 +2579,7 @@ class Controller:
         if (cdir / 'purchase_pending').exists():
             raise ValueError(f'{s}: Wall purchase confirmation is live; wait 2s before tapping.')
         until = time.time() + max(2.0, float(seconds))
-        (cdir / 'human_hold').write_text(f'{until:.3f}', encoding='utf-8')
+        self.write(cdir / 'human_hold', round(until, 3))
         return until
 
     def human_hold_remaining(self, serial):
@@ -2577,10 +2589,7 @@ class Controller:
             return 0.0
         try:
             rem = float(hf.read_text(encoding='utf-8').strip()) - time.time()
-            if rem <= 0:
-                hf.unlink(missing_ok=True)
-                return 0.0
-            return rem
+            return max(0.0, rem)
         except (OSError, ValueError):
             return 0.0
 
@@ -3720,6 +3729,8 @@ else {
         return info
 
     def pc_focus_window(self, hwnd):
+        if not self.remote:
+            raise ValueError('Desktop control disabled on PC')
         if os.name != 'nt':
             return {'ok': False}
         import ctypes
@@ -3752,9 +3763,12 @@ class Handler(BaseHTTPRequestHandler):
         )
         for k, v in (headers or {}).items():
             self.send_header(k, v)
-        self.end_headers()
-        if status != 204 and body:
-            self.wfile.write(body)
+        try:
+            self.end_headers()
+            if status != 204 and body:
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
 
     def _is_local_direct(self):
         return (
@@ -3791,6 +3805,7 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 return False
         access = self.server.ctrl.access.authenticate(supplied, self.server.ctrl.token)
+        self.access_expires = access.get('expires') if access else None
         self.access_role = access['role'] if access else ''
         self.access_perms = access.get('perms', {}) if access else {}
         self.device_id = access['id'] if access else ''
@@ -3811,6 +3826,42 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n))
 
     def do_GET(self):
+        path = urlsplit(self.path).path
+        if path not in ('/ws/stream', '/ws/audio', '/api/desktop-stream', '/api/emulator-stream'):
+            return self._get()
+        c = self.server.ctrl
+        closed = threading.Event()
+
+        def expire():
+            closed.set()
+            try:
+                self.connection.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        timer = None
+        with c.lock:
+            if not self.auth():
+                self.send(401, {'error': 'Pair with PC'})
+                return
+            if path == '/ws/audio' and not c.remote:
+                self.send(403, {'error': 'Desktop audio is disabled on PC'})
+                return
+            c.stream_sessions[self.connection] = closed
+            if self.access_expires is not None:
+                timer = threading.Timer(max(0, self.access_expires - time.time()), expire)
+                timer.daemon = True
+                timer.start()
+        try:
+            return self._get(closed)
+        finally:
+            if timer is not None:
+                timer.cancel()
+            closed.set()
+            with c.lock:
+                c.stream_sessions.pop(self.connection, None)
+
+    def _get(self, closed=None):
         c = self.server.ctrl
         u = urlsplit(self.path)
         path = u.path
@@ -3890,15 +3941,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/ws/stream':
                 self._check_origin()
-                with c.lock:
-                    authenticated = self.auth()
-                    if authenticated:
-                        closed = threading.Event()
-                        c.stream_sessions[self.connection] = closed
-                if not authenticated:
-                    self.send(401, {'error': 'Pair with PC'})
-                    return
                 if q.get('target', [''])[0] == 'vm:gaming':
+                    rm_vm = c.gaming()
+                    buddy_vm_ok = self.has_perm('gaming_buddy') and bool(getattr(rm_vm, 'active', False)) and getattr(rm_vm, 'monitor', '') == 'vm:gaming'
+                    if not ((self.has_perm('admin') and c.remote) or buddy_vm_ok):
+                        self.send(403, {'error': 'VM streaming requires admin + desktop sharing or an active Gaming VM invite'})
+                        return
                     try:
                         ok_vm, err_vm = c.vm().proxy_websocket(self.connection, path, u.query, self.headers)
                         if not ok_vm:
@@ -3945,14 +3993,6 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/ws/audio':
                 self._check_origin()
-                with c.lock:
-                    authenticated = self.auth()
-                    if authenticated:
-                        closed = threading.Event()
-                        c.stream_sessions[self.connection] = closed
-                if not authenticated:
-                    self.send(401, {'error': 'Pair with PC'})
-                    return
                 if q.get('target', [''])[0] == 'vm:gaming' or (getattr(c.gaming(), 'monitor', '') == 'vm:gaming' and not q.get('target', [''])[0].startswith('monitor:')):
                     try:
                         c.vm().proxy_websocket(self.connection, path, u.query, self.headers)
@@ -4140,7 +4180,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.end_headers()
                 try:
-                    while True:
+                    while not closed.is_set():
                         try:
                             frame = c.live_emulator_frame(serial, quality=quality)
                         except Exception:
@@ -4199,7 +4239,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header('X-Content-Type-Options', 'nosniff')
                 self.end_headers()
                 try:
-                    while c.remote:
+                    while c.remote and not closed.is_set():
                         frame = c.screenshot(quality=quality, monitor=mon)
                         header = (
                             b'--' + boundary + b'\r\n'
@@ -4475,7 +4515,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(403, {'error': str(exc)})
                     return
                 try:
-                    c.notify(
+                    c.push_alert(
                         'access_request',
                         'Access Request · ' + req_info['name'],
                         f"{req_info['name']} is requesting PC access. Open Diagnostics → Paired Devices to Approve or Deny.",
@@ -4518,7 +4558,7 @@ class Handler(BaseHTTPRequestHandler):
                         self.send(403, {'error': 'Restricted access: PC Control disabled by Admin'})
                         return
                 elif path in ('/api/action', '/api/emulator-tap', '/api/emulator-swipe', '/api/emulator-key',
-                              '/api/ldplayer', '/api/release-human', '/api/settings', '/api/strategy',
+                              '/api/ldplayer', '/api/release-human', '/api/profile', '/api/settings', '/api/strategy',
                               '/api/crop-ref', '/api/delete-ref', '/api/clear-pending', '/api/copy-profile', '/api/reset'):
                     if not self.has_perm('bot_control'):
                         self.send(403, {'error': 'Restricted access: CoC Bot Control disabled by Admin'})
@@ -4743,11 +4783,8 @@ class Handler(BaseHTTPRequestHandler):
                     base_u = (pinfo.get('active_url') or '').rstrip('/')
                     if base_u:
                         from urllib.parse import quote as _q
-                        extra_sync = ''
-                        if c.cf_sync_url and c.cf_sync_secret:
-                            extra_sync = f'&su={_q(c.cf_sync_url, safe="")}&sk={_q(c.cf_sync_secret, safe="")}'
                         inv['url'] = base_u
-                        inv['magic_link'] = f'farmbot5://connect?u={_q(base_u, safe="")}&k={_q(inv["token"], safe="")}{extra_sync}'
+                        inv['magic_link'] = f'farmbot5://connect?u={_q(base_u, safe="")}&k={_q(inv["token"], safe="")}'
                         inv['web_link'] = f'{base_u}/?pair={_q(inv["token"], safe="")}&gaming=1'
                         try:
                             import mini_qr
@@ -4772,10 +4809,7 @@ class Handler(BaseHTTPRequestHandler):
                     base_u = (pinfo.get('active_url') or '').rstrip('/')
                     if base_u:
                         from urllib.parse import quote as _q
-                        extra_sync = ''
-                        if c.cf_sync_url and c.cf_sync_secret:
-                            extra_sync = f'&su={_q(c.cf_sync_url, safe="")}&sk={_q(c.cf_sync_secret, safe="")}'
-                        magic = f'farmbot5://connect?u={_q(base_u, safe="")}&k={_q(inv["token"], safe="")}{extra_sync}'
+                        magic = f'farmbot5://connect?u={_q(base_u, safe="")}&k={_q(inv["token"], safe="")}'
                         web_link = f'{base_u}/?pair={_q(inv["token"], safe="")}'
                         inv['url'] = base_u
                         inv['magic_link'] = magic
@@ -5061,7 +5095,7 @@ class Handler(BaseHTTPRequestHandler):
             req_pid = int(q.get('pid', ['0'])[0] or 0)
             if isolate_game and req_pid <= 0:
                 try:
-                    req_pid = int(getattr(c.gaming(), 'game_pid', 0) or 0)
+                    req_pid = int(getattr(self.server.ctrl.gaming(), 'game_pid', 0) or 0)
                 except Exception:
                     req_pid = 0
             streamer = _audio().subscribe_audio(bitrate_kbps=bitrate, game_pid=req_pid, isolate_game=isolate_game)
@@ -5659,7 +5693,9 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def serve(ctrl, port=8765):
-    ctrl._port = int(port)
+    srv = ThreadingHTTPServer(('0.0.0.0', port), Handler)
+    srv.ctrl = ctrl
+    ctrl._port = srv.server_port
     if ctrl.cloudflare_enabled:
         def _auto_cf():
             try:
@@ -5667,8 +5703,6 @@ def serve(ctrl, port=8765):
             except Exception:
                 pass
         threading.Thread(target=_auto_cf, daemon=True).start()
-    srv = ThreadingHTTPServer(('0.0.0.0', port), Handler)
-    srv.ctrl = ctrl
     return srv
 
 
@@ -5684,15 +5718,25 @@ if __name__ == '__main__':
     p.add_argument('--python')
     p.add_argument('--port', type=int, default=8765)
     p.add_argument('--enable-desktop', action='store_true')
+    p.add_argument('--supervised', action='store_true')
     a = p.parse_args()
     c = Controller(a.root, a.python)
+    c.supervised = a.supervised
     if a.enable_desktop:
-        c.remote = True
-        c.write(c.settings_path, {'token': c.token, 'remote_desktop': True})
+        c.set_remote_desktop(True)
     srv = serve(c, a.port)
+    if c.supervised:
+        def watch_service_stop():
+            stop_file = c.root / 'farmbot_service_stop'
+            while not stop_file.exists():
+                time.sleep(0.5)
+            with c.lock:
+                c.shutting_down = True
+            srv.shutdown()
+        threading.Thread(target=watch_service_stop, daemon=True).start()
     print(f'Open http://127.0.0.1:{a.port}; pairing key is in farmbot5_host.json', flush=True)
     try:
         srv.serve_forever()
     finally:
-        c.stop_all(wait=True, timeout=5.0, force=True)
         srv.server_close()
+        c.stop_all(wait=True, timeout=5.0, force=True)

@@ -9,7 +9,9 @@ class HostTests(unittest.TestCase):
         for n in ('farmbot_core.py','farmbot_stats.py','farmbot_sessions.py','config.json','wall_limits.json'):
             shutil.copy2(ENGINE/n,self.root/n)
         (self.root/'farmbot_worker.py').write_text("import time,sys,json\nfrom pathlib import Path\nc=Path(sys.argv[sys.argv.index('--controls')+1]);print(' INFO STATE '+json.dumps({'state':'home','storage':{'gold':123}}),flush=True)\nwhile not (c/'stop').exists():time.sleep(.02)\n")
-        self.c=Controller(self.root,sys.executable);self.s=self.c.serials[0];self.srv=serve(self.c,0);self.thread=threading.Thread(target=self.srv.serve_forever,daemon=True);self.thread.start();self.base='http://127.0.0.1:'+str(self.srv.server_port)
+        self.c=Controller(self.root,sys.executable)
+        self.c.cloudflare_enabled=False
+        self.s=self.c.serials[0];self.srv=serve(self.c,0);self.thread=threading.Thread(target=self.srv.serve_forever,daemon=True);self.thread.start();self.base='http://127.0.0.1:'+str(self.srv.server_port)
     def tearDown(self):
         self.c.stop_all()
         for p in self.c.procs.values():p.wait(timeout=3)

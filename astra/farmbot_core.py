@@ -4,6 +4,8 @@ import json
 import os
 import re
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 HEROES = ('Barbarian King', 'Archer Queen', 'Grand Warden', 'Royal Champion', 'Minion Prince', 'Dragon Duke')
@@ -13,9 +15,22 @@ MODES = ('run', 'observe', 'calibrate', 'inspect-wall', 'test-wall')
 def atomic_json(path, data):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + '.tmp')
-    temp.write_text(json.dumps(data, indent=2), encoding='utf-8')
-    os.replace(str(temp), str(path))
+    encoded = json.dumps(data, indent=2)
+    temp = tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=str(path.parent),
+                                       prefix=path.name + '.', suffix='.tmp', delete=False)
+    try:
+        with temp:
+            temp.write(encoded)
+        for attempt in range(4):
+            try:
+                os.replace(temp.name, str(path))
+                break
+            except PermissionError:
+                if attempt == 3:
+                    raise
+                time.sleep(0.02)
+    finally:
+        Path(temp.name).unlink(missing_ok=True)
 
 def load_json(path, default=None):
     try:

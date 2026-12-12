@@ -394,15 +394,18 @@ class VmGamingBridge:
             handshake = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin1', errors='ignore')
             vm_sock.sendall(handshake)
 
-            vm_sock.settimeout(None)
-            client_sock.settimeout(None)
+            vm_sock.settimeout(1.0)
+            client_sock.settimeout(1.0)
 
             stop_ev = threading.Event()
 
             def _pump(src, dst):
                 try:
                     while not stop_ev.is_set():
-                        chunk = src.recv(65536)
+                        try:
+                            chunk = src.recv(65536)
+                        except socket.timeout:
+                            continue
                         if not chunk:
                             break
                         dst.sendall(chunk)
@@ -420,8 +423,8 @@ class VmGamingBridge:
             t2 = threading.Thread(target=_pump, args=(vm_sock, client_sock), daemon=True)
             t1.start()
             t2.start()
-            t1.join()
-            t2.join()
+            t1.join(timeout=3.0) if stop_ev.is_set() else t1.join()
+            t2.join(timeout=2.0)
             return True, ''
         finally:
             try:

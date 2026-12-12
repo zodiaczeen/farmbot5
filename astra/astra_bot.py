@@ -1480,7 +1480,7 @@ class Bot:
                         storage_refreshed=refreshed, cycles_since_storage_check=since_check)
 
 
-def worker(config, instance, mode, cycles):
+def worker(config, instance, mode, cycles, bot_class=Bot):
     (ROOT / 'logs').mkdir(exist_ok=True)
     logger = logging.getLogger(instance['serial'])
     logger.setLevel(logging.INFO)
@@ -1492,7 +1492,7 @@ def worker(config, instance, mode, cycles):
         logger.addHandler(handler)
     bot = None
     try:
-        bot = Bot(config, instance, mode, logger)
+        bot = bot_class(config, instance, mode, logger)
         bot.run(cycles)
     except KeyboardInterrupt:
         if bot and bot.lock:

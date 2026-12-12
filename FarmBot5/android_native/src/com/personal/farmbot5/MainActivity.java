@@ -2064,7 +2064,7 @@ public class MainActivity extends Activity {
             );
         } catch (Exception e) {
             biometricPromptShowing = false;
-            lockOverlay.setVisibility(View.GONE);
+            Toast.makeText(this, "Authentication unavailable. Tap Unlock to retry.", Toast.LENGTH_SHORT).show();
         }
     }
 

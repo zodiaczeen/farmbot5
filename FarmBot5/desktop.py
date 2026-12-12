@@ -46,17 +46,18 @@ def locate_host_script():
     raise FileNotFoundError('host.py not found beside FarmBot5 executable')
 
 
-def _import_host_helpers():
+def _host_module():
     host_dir = str(locate_host_script().parent)
     if host_dir not in sys.path:
         sys.path.insert(0, host_dir)
-    from host import discover_worker_python, probe_python
-    return discover_worker_python, probe_python
+    import host
+    return host
 
 
 def resolve_worker_python(root, explicit=None, saved=None):
     """Select a verified worker Python (with cv2/numpy/pytesseract/PIL) if available."""
-    discover_worker_python, probe_python = _import_host_helpers()
+    host = _host_module()
+    probe_python = host.probe_python
     root = Path(root)
     desktop_py = None
     try:
@@ -78,7 +79,7 @@ def resolve_worker_python(root, explicit=None, saved=None):
                 return info['path'], info
 
     # Auto-discover a verified worker Python on the system.
-    discovered = discover_worker_python(root, preferred=explicit or desktop_py or saved)
+    discovered = host.discover_worker_python(root, preferred=explicit or desktop_py or saved)
     info = probe_python(discovered)
     return (info['path'] or discovered), info
 
@@ -121,14 +122,16 @@ def set_autostart_enabled(enabled, root):
         workdir = str(Path(__file__).resolve().parent)
     ps_cmd = (
         '$ws = New-Object -ComObject WScript.Shell; '
-        f'$sc = $ws.CreateShortcut({json.dumps(str(shortcut))}); '
-        f'$sc.TargetPath = {json.dumps(target)}; '
-        f'$sc.Arguments = {json.dumps(args)}; '
-        f'$sc.WorkingDirectory = {json.dumps(workdir)}; '
+        '$sc = $ws.CreateShortcut($env:FARMBOT_SHORTCUT); '
+        '$sc.TargetPath = $env:FARMBOT_TARGET; '
+        '$sc.Arguments = $env:FARMBOT_ARGS; '
+        '$sc.WorkingDirectory = $env:FARMBOT_WORKDIR; '
         '$sc.Save()'
     )
     subprocess.run(
         ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps_cmd],
+        env=dict(os.environ, FARMBOT_SHORTCUT=str(shortcut), FARMBOT_TARGET=target,
+                 FARMBOT_ARGS=args, FARMBOT_WORKDIR=workdir),
         check=True,
         creationflags=CREATE_NO_WINDOW,
         timeout=12,
@@ -248,7 +251,7 @@ class Shell(QMainWindow):
                         identity = json.loads(r.read())
                     if Path(identity.get('engine_root', '')).resolve() != self.root:
                         raise RuntimeError('Existing host uses a different engine folder')
-                    if identity.get('build') != '6.0.0-alpha11':
+                    if identity.get('build') != _host_module().APK_VERSION_NAME:
                         raise RuntimeError('Existing host must be restarted to load this build')
             except Exception:
                 attached = False
@@ -650,8 +653,12 @@ class Shell(QMainWindow):
                         self._cleanup_and_exit()
                 return
             self._cleanup_and_exit()
-        except Exception:
-            self._cleanup_and_exit()
+        except Exception as exc:
+            if time.monotonic() >= self.quit_deadline:
+                self.qt.stop()
+                self.quit_in_progress = False
+                QMessageBox.warning(self, 'Shutdown pending',
+                                    f'Could not confirm that the workers stopped ({exc}). Retry shutdown when the host responds.')
 
     def _cleanup_and_exit(self):
         if self.qt:
