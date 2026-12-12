@@ -358,17 +358,18 @@ class VmGamingBridge:
         else:
             ip = st['ip']
 
-        # Rewrite target=vm:gaming -> target=monitor:0 on the VM side
+        # Rewrite target=vm:gaming -> target=monitor:0 and strip client-specific token (we auth to VM with master token!)
         qs = urllib.parse.parse_qsl(raw_query or '', keep_blank_values=True)
         new_qs = []
         for k, v in qs:
+            if k == 'token':
+                continue
             if k == 'target' and v == VM_TARGET_ID:
                 new_qs.append((k, 'monitor:0'))
             else:
                 new_qs.append((k, v))
-        # Ensure token is forwarded so VM accepts the WS cleanly
         tok = self._auth_token()
-        if tok and not any(k == 'token' for k, _ in new_qs):
+        if tok:
             new_qs.append(('token', tok))
         vm_path = path + ('?' + urllib.parse.urlencode(new_qs) if new_qs else '')
 
@@ -380,14 +381,15 @@ class VmGamingBridge:
             pass
 
         try:
-            # Forward exact WebSocket HTTP Upgrade request to VM
+            # Forward ONLY safe WS upgrade headers (NEVER forward client Origin or host-scoped device Authorization,
+            # which cause VM 400 Cross-Origin or 401 Unknown Device!). Host already verified auth + origin.
             lines = [f'GET {vm_path} HTTP/1.1', f'Host: {ip}:{self.vm_port}']
             for hk in ('Upgrade', 'Connection', 'Sec-WebSocket-Key', 'Sec-WebSocket-Version',
-                       'Sec-WebSocket-Protocol', 'Origin', 'User-Agent', 'Authorization'):
+                       'Sec-WebSocket-Protocol', 'User-Agent'):
                 hv = req_headers.get(hk)
                 if hv:
                     lines.append(f'{hk}: {hv}')
-            if tok and not req_headers.get('Authorization'):
+            if tok:
                 lines.append(f'Authorization: Bearer {tok}')
             handshake = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin1', errors='ignore')
             vm_sock.sendall(handshake)
