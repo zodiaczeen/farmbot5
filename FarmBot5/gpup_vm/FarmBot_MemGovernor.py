@@ -31,6 +31,8 @@ PROTECTED_PROCS = {
     'lsass.exe', 'dwm.exe', 'explorer.exe', 'vmwp.exe', 'vmms.exe', 'vmcompute.exe',
     'vmmem', 'farmbot7_nvenc.exe', 'audiodg.exe', 'nvcontainer.exe',
     'memory compression', 'idle',
+    # NEVER trim VS Code or Antigravity IDE processes — keeps coding 100% freeze-free!
+    'code.exe', 'agy.exe', 'antigravity.exe', 'language_server_windows_x64.exe',
 }
 
 

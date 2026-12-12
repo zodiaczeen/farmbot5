@@ -923,6 +923,20 @@ class GamingRoomManager:
         meta = {}
         if gp:
             p = Path(gp)
+            # If launching a host-shared game over Hyper-V UNC (\\<gw>\FarmBotGames\...) inside Gaming VM,
+            # ensure this interactive logon session is authenticated to the internal SMB share first!
+            if os.name == 'nt' and gp.startswith('\\\\') and not p.is_file():
+                try:
+                    parts = [seg for seg in gp.lstrip('\\').split('\\') if seg]
+                    if len(parts) >= 2 and parts[1].lower() == 'farmbotgames':
+                        share_root = f'\\\\{parts[0]}\\{parts[1]}'
+                        subprocess.run(
+                            ['net', 'use', share_root, '/user:vmshare', 'FarmBotVM123!'],
+                            capture_output=True, text=True, timeout=6,
+                            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0x08000000),
+                        )
+                except Exception:
+                    pass
             if not p.is_file():
                 raise ValueError(f'Game file not found: {gp}')
             meta = self._catalog().resolve_shortcut(str(p))

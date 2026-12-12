@@ -187,8 +187,9 @@ class VmGamingBridge:
             self._auto_shutdown_timer = t
         t.start()
 
-    def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=5.0, max_gb=10.0, reserve_host_gb=5.5):
-        """Boot FarmBotGamingVM on demand with Pool A priority RAM trim & 5-10 GB Pool B auto-sizing."""
+    def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=2.0, max_gb=8.0, reserve_host_gb=5.5):
+        """Boot FarmBotGamingVM on demand with gentle 3 GB Dynamic Memory startup (auto-scales 2-8 GB)
+        so VS Code / Antigravity on your 2 physical monitors NEVER freeze."""
         self.cancel_auto_shutdown()
         st = self.status(force=True)
         if not st.get('available'):
@@ -203,46 +204,22 @@ class VmGamingBridge:
                 self._booting = True
                 self._boot_started = time.monotonic()
                 self._last_error = ''
-                # 1. Trim inactive background host apps & calculate safe 5-10 GB VM RAM
-                chosen_mb = 5120
-                try:
-                    gov_dir = str(Path(__file__).resolve().parent / 'gpup_vm')
-                    if gov_dir not in sys.path:
-                        sys.path.insert(0, gov_dir)
-                    import FarmBot_MemGovernor as memgov
-                    plan = memgov.compute_vm_ram_mb(
-                        min_vm_gb=min_gb,
-                        max_vm_gb=max_gb,
-                        reserve_host_gb=reserve_host_gb,
-                        aggressive_trim=True,
-                    )
-                    chosen_mb = int(plan.get('recommended_vm_mb') or 5120)
-                except Exception:
-                    pass
-
-                # 2. Configure Dynamic Memory (2 GB min -> chosen startup -> 10 GB max, verified on Win11 26H2 + GPU-P!)
-                #    with clean static-RAM fallback if Dynamic Memory is rejected on an older Windows build.
-                bytes_val = int(chosen_mb) * 1024 * 1024
-                max_bytes = int(max_gb * 1024) * 1024 * 1024
-                min_bytes = 2 * 1024 * 1024 * 1024
+                # Gentle 3 GB startup RAM with Hyper-V Dynamic Memory (2 GB min -> 8 GB max)
+                # Avoids sudden 5+ GB allocation cliff that stalls VS Code / Antigravity on 16 GB hosts!
+                startup_bytes = 3 * 1024 * 1024 * 1024
+                min_bytes = max(2, int(min_gb)) * 1024 * 1024 * 1024
+                max_bytes = max(5, int(max_gb)) * 1024 * 1024 * 1024
                 ps = (
                     f"try {{ Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $true "
-                    f"-MinimumBytes {min_bytes} -StartupBytes {bytes_val} -MaximumBytes {max_bytes} -Buffer 20 -ErrorAction Stop }} "
-                    f"catch {{ Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $false -StartupBytes {bytes_val} -ErrorAction SilentlyContinue }}; "
+                    f"-MinimumBytes {min_bytes} -StartupBytes {startup_bytes} -MaximumBytes {max_bytes} -Buffer 20 -ErrorAction Stop }} "
+                    f"catch {{ Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $false -StartupBytes {startup_bytes} -ErrorAction SilentlyContinue }}; "
                     f"Start-VM -Name '{self.vm_name}'"
                 )
                 ok, out = self._run_ps(ps, timeout=25)
                 if not ok:
-                    # Retry once with 4 GB startup (dynamic up to 10 GB) if host RAM was tight
-                    ok, out = self._run_ps(
-                        f"Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $true -MinimumBytes {min_bytes} -StartupBytes {4096 * 1024 * 1024} -MaximumBytes {max_bytes} -Buffer 20 -ErrorAction SilentlyContinue; "
-                        f"Start-VM -Name '{self.vm_name}'",
-                        timeout=25,
-                    )
-                    if not ok:
-                        self._booting = False
-                        self._last_error = out or 'Failed to start FarmBotGamingVM'
-                        return {'ok': False, 'error': self._last_error, 'status': self.status(force=True)}
+                    self._booting = False
+                    self._last_error = out or 'Failed to start FarmBotGamingVM'
+                    return {'ok': False, 'error': self._last_error, 'status': self.status(force=True)}
 
         self._start_memory_governor()
         if not wait_ready:
@@ -255,20 +232,22 @@ class VmGamingBridge:
             if cur.get('state') == 'Running' and cur.get('farmbot_ready'):
                 self._booting = False
                 return {'ok': True, 'ip': cur['ip'], 'status': cur}
-            # Self-heal VM config.json ('instances': []), Private firewall profile, and Z:\ Host Games share once IP appears
+            # Self-heal VM config.json ('instances': []), Private firewall profile, and latest gaming_room.py once IP appears
             if cur.get('state') == 'Running' and cur.get('ip') and not repaired_cfg:
                 repaired_cfg = True
+                gr_local = str(Path(__file__).resolve().parent / 'gaming_room.py')
                 fix_ps = (
                     "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
                     "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
-                    f"Invoke-Command -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue -ScriptBlock {{ "
+                    f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
+                    "if ($s) { "
+                    f"if (Test-Path '{gr_local}') {{ Copy-Item -Path '{gr_local}' -Destination 'C:\\FarmBot5\\gaming_room.py' -ToSession $s -Force -ErrorAction SilentlyContinue }}; "
+                    "Invoke-Command -Session $s -ErrorAction SilentlyContinue -ScriptBlock { "
                     "Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue; "
                     "$p = 'C:\\FarmBot5\\vm_data\\config.json'; "
                     "if (-not (Test-Path $p) -or ((Get-Content $p -Raw -ErrorAction SilentlyContinue) -notmatch '\"instances\"')) { "
-                    "Set-Content -Path $p -Value '{\"instances\":[],\"adb\":\"adb\"}' -Encoding UTF8 }; "
-                    "$gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).NextHop; "
-                    "if ($gw -and -not (Test-Path 'Z:\\')) { "
-                    "cmd /c \"net use Z: \\\\$gw\\FarmBotGames /user:vmshare FarmBotVM123! /persistent:yes\" 2>$null | Out-Null } }"
+                    "Set-Content -Path $p -Value '{\"instances\":[],\"adb\":\"adb\"}' -Encoding UTF8 } }; "
+                    "Remove-PSSession $s -ErrorAction SilentlyContinue }"
                 )
                 self._run_ps(fix_ps, timeout=12)
             time.sleep(1.5)
@@ -298,17 +277,34 @@ class VmGamingBridge:
         self._booting = False
         return {'ok': ok, 'reason': reason, 'output': out, 'status': self.status(force=True)}
 
+    def _host_vswitch_ip(self):
+        """Return Host's IPv4 on vEthernet (Default Switch) so VM can open UNC \\\\<ip>\\FarmBotGames directly."""
+        ok, out = self._run_ps(
+            "(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.InterfaceAlias -match 'Default Switch' } | Select-Object -First 1).IPAddress",
+            timeout=4,
+        )
+        ip = (out or '').strip()
+        return ip if ok and ip.count('.') == 3 else ''
+
     @staticmethod
-    def translate_game_path(host_path, host_drive='D:', vm_drive='Z:'):
-        """Translate a host game path (e.g. D:\\Elden Ring\\Game\\eldenring.exe) to VM share drive (Z:\\...)."""
+    def translate_game_path(host_path, host_drive='D:', vm_drive='Z:', unc_root=''):
+        """Translate a host game path (e.g. D:\\Elden Ring\\Game\\eldenring.exe) to VM UNC share or Z:\\."""
         p = str(host_path or '').strip()
         if not p:
             return p
         hd = host_drive.rstrip('\\').upper()
-        vd = vm_drive.rstrip('\\')
         if len(p) >= 2 and p[:2].upper() == hd:
-            return vd + p[2:]
+            if unc_root:
+                return unc_root.rstrip('\\') + p[2:]
+            return vm_drive.rstrip('\\') + p[2:]
         return p
+
+    def translate_for_live_vm(self, host_path):
+        """Prefer session-independent UNC \\\\<host-default-switch-ip>\\FarmBotGames\\... so Session 1 never hits Z: Unavailable."""
+        gw = self._host_vswitch_ip()
+        if gw:
+            return self.translate_game_path(host_path, unc_root=f'\\\\{gw}\\FarmBotGames')
+        return self.translate_game_path(host_path)
 
     def _auth_token(self):
         if callable(self._host_token_fn):

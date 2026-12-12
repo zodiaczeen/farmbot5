@@ -4691,7 +4691,7 @@ class Handler(BaseHTTPRequestHandler):
                                     resolved_gp = str(meta['target'])
                             except Exception:
                                 pass
-                        vm_gp = c.vm().translate_game_path(resolved_gp)
+                        vm_gp = c.vm().translate_for_live_vm(resolved_gp)
                         # Open & launch directly inside VM (monitor:0 = VM's RTX 3050 1080p60 Virtual Display!)
                         c.vm().proxy_http('POST', '/api/gaming/open', json.dumps({
                             'mode': rm.mode,
