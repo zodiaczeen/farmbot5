@@ -1904,6 +1904,86 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertEqual(removed, [(111, 222)])
         self.assertEqual(pool._pads, {})
 
+    def test_alpha50_vm_gaming_bridge_and_target_routing(self):
+        """FarmBot 7 vm:gaming target: path translation, GamingRoom vm:gaming acceptance, and zero-decode WS rewrite."""
+        import socket
+        import tempfile
+        import vm_bridge
+        import gaming_room as gr
+
+        # 1. Host D:\ -> VM Z:\ game path translation (0 GB duplicated!)
+        self.assertEqual(
+            vm_bridge.VmGamingBridge.translate_game_path(r'D:\Elden Ring\Game\eldenring.exe'),
+            r'Z:\Elden Ring\Game\eldenring.exe',
+        )
+        self.assertEqual(
+            vm_bridge.VmGamingBridge.translate_game_path(r'd:\Black Myth Wukong\b1.exe'),
+            r'Z:\Black Myth Wukong\b1.exe',
+        )
+        self.assertEqual(
+            vm_bridge.VmGamingBridge.translate_game_path(r'C:\Games\foo.exe'),
+            r'C:\Games\foo.exe',
+        )
+
+        # 2. GamingRoomManager accepts monitor='vm:gaming' without rewriting to monitor:0/1
+        class _FakePool:
+            def set_rumble_callback(self, cb): pass
+            def prepare_slots(self, n): return {'xinput_ready': True, 'plugged_slots': [1]}
+            def unplug_all(self): pass
+            def status(self): return {'xinput_ready': True, 'plugged_slots': []}
+        with tempfile.TemporaryDirectory() as td:
+            rm = gr.GamingRoomManager(
+                Path(td),
+                lambda p, d=None: d,
+                lambda p, v: None,
+                _FakePool(),
+                lambda: [{'index': 0, 'x': 0, 'y': 0, 'width': 1920, 'height': 1080, 'primary': True}],
+            )
+            rm.open_room('dev1', monitor='vm:gaming', mode='single')
+            self.assertEqual(rm.monitor, 'vm:gaming')
+            rm.set_room_config(monitor='monitor:0')
+            self.assertEqual(rm.monitor, 'monitor:0')
+            rm.set_room_config(monitor='vm:gaming')
+            self.assertEqual(rm.monitor, 'vm:gaming')
+
+        # 3. VmGamingBridge.proxy_websocket rewrites target=vm:gaming -> target=monitor:0 over raw TCP
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(('127.0.0.1', 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        received = []
+
+        def _vm_echo():
+            conn, _ = srv.accept()
+            data = conn.recv(4096)
+            received.append(data.decode('latin1', errors='replace'))
+            conn.sendall(b'HTTP/1.1 101 Switching Protocols\r\n\r\nOK_VM_FRAME')
+            conn.close()
+            srv.close()
+
+        t = threading.Thread(target=_vm_echo, daemon=True)
+        t.start()
+        c_left, c_right = socket.socketpair()
+        try:
+            br = vm_bridge.VmGamingBridge(vm_port=port, host_token_fn=lambda: 'tok123')
+            br._cache = {'available': True, 'state': 'Running', 'ip': '127.0.0.1', 'farmbot_ready': True}
+            br._cache_ts = time.monotonic()
+            ok, err = br.proxy_websocket(
+                c_left, '/ws/stream', 'target=vm:gaming&quality=1080u&fps=60',
+                {'Upgrade': 'websocket', 'Connection': 'Upgrade', 'Sec-WebSocket-Key': 'abc=='},
+            )
+            self.assertTrue(ok, err)
+            c_right.settimeout(2.0)
+            reply = c_right.recv(4096)
+            self.assertIn(b'OK_VM_FRAME', reply)
+        finally:
+            c_left.close()
+            c_right.close()
+            t.join(timeout=2.0)
+        self.assertTrue(received)
+        self.assertIn('target=monitor%3A0', received[0])
+        self.assertIn('token=tok123', received[0])
+
 
 if __name__ == '__main__':
     unittest.main()

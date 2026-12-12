@@ -28,6 +28,7 @@ a = Analysis(
         ('h264_streamer.py', '.'),
         ('native_nvenc_encoder.py', '.'),
         ('gaming_room.py', '.'),
+        ('vm_bridge.py', '.'),
         ('game_catalog.py', '.'),
         ('session_report.py', '.'),
         ('udp_p2p.py', '.'),

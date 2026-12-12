@@ -684,7 +684,7 @@ class GamingRoomManager:
             self.state = 'lobby'
             self.max_slots = 1 if self.mode == 'single' else max(2, min(4, int(max_slots or 2)))
             self.monitor = str(monitor or '').strip() or self._pick_default_monitor()
-            if not self.monitor.startswith('monitor:'):
+            if not (self.monitor.startswith('monitor:') or self.monitor == 'vm:gaming'):
                 self.monitor = self._pick_default_monitor()
             self.locked_no_touch = True
             if remote_gpu_boost is not None:
@@ -868,7 +868,7 @@ class GamingRoomManager:
                 self.mode = 'single' if str(mode).lower() == 'single' else 'multiplayer'
                 if self.mode == 'single':
                     self.max_slots = 1
-            if monitor is not None and str(monitor).startswith('monitor:'):
+            if monitor is not None and (str(monitor).startswith('monitor:') or str(monitor) == 'vm:gaming'):
                 self.monitor = str(monitor)
             if max_slots is not None:
                 self.max_slots = 1 if self.mode == 'single' else max(1, min(4, int(max_slots)))

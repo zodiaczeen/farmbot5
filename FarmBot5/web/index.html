@@ -127,6 +127,7 @@
                 <option value="4">4 Xbox Controllers</option>
               </select>
               <select id="grMonitorSelect">
+                <option value="vm:gaming">🖥 Gaming VM (Headless RTX 3050 · Zero Focus Loss)</option>
                 <option value="monitor:1" selected>Monitor 2 (Locked Fullscreen · No Touch)</option>
                 <option value="monitor:0">Monitor 1 (Primary · No Touch)</option>
               </select>
@@ -142,7 +143,9 @@
               <button id="grRestoreGpuBtn" class="secondary" type="button" hidden>↩ Restore Native RTX</button>
               <button id="grCloseGameBtn" class="danger secondary" type="button" hidden>⏹ End Game Now</button>
               <button id="grEndRoomBtn" class="danger secondary" type="button" hidden>End Session</button>
+              <button id="grVmToggleBtn" class="secondary" type="button" hidden>⚡ Start VM</button>
             </div>
+            <p id="grVmStatusLine" class="hint-line" hidden></p>
             <p id="grControllerStatus" class="hint-line">Controllers: click "Open Room &amp; Plug Controllers" first so Mortal Kombat / FIFA detects all players before launch.</p>
 
             <hr style="border:0;border-top:1px solid var(--line);margin:8px 0;">

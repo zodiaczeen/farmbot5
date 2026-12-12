@@ -102,7 +102,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private int videoHeight = 1080;
     private volatile boolean copyingToPhone = false;
     private Button copyBtnRef;
-    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, pc1BtnRef, pc2BtnRef, moveM2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef, fitModeBtnRef, touchModeBtnRef, vpadBtnRef, seatsBtnRef;
+    private Button vaultBtnRef, ld1BtnRef, ld2BtnRef, pc1BtnRef, pc2BtnRef, vmBtnRef, moveM2BtnRef, penModeBtnRef, psToggleBtnRef, zoomResetBtn, kbToggleBtnRef, appsBtnRef, audioBtnRef, fitModeBtnRef, touchModeBtnRef, vpadBtnRef, seatsBtnRef;
+
+    private static boolean isPcOrVmTarget(String t) {
+        return t != null && (t.startsWith("monitor:") || "vm:gaming".equals(t));
+    }
     private LinearLayout psStrip, kbBar, vkbRowsBox;
     private FrameLayout virtualPadOverlay;
     private boolean gamingMode = false;
@@ -442,6 +446,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         pc2BtnRef = hudBtn("PC2", Color.parseColor("#251D38"));
         pc2BtnRef.setOnClickListener(v -> switchStream("monitor:1", currentQuality));
         hudBar.addView(hudPairRow(pc1BtnRef, pc2BtnRef));
+
+        vmBtnRef = hudBtn("🖥 Gaming VM", Color.parseColor("#251D38"));
+        vmBtnRef.setOnClickListener(v -> switchStream("vm:gaming", currentQuality));
+        hudBar.addView(vmBtnRef);
 
         Button bQual = hudBtn(qualityLabel(currentQuality), Color.parseColor("#2D2246"));
         bQual.setOnClickListener(v -> {
@@ -1390,6 +1398,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         int stroke = Color.parseColor("#4C3B6E");
         if (pc1BtnRef != null) pc1BtnRef.setBackground(pillBg("monitor:0".equals(currentTarget) ? activeFill : idleFill, stroke, 8));
         if (pc2BtnRef != null) pc2BtnRef.setBackground(pillBg("monitor:1".equals(currentTarget) ? activeFill : idleFill, stroke, 8));
+        if (vmBtnRef != null) vmBtnRef.setBackground(pillBg("vm:gaming".equals(currentTarget) ? Color.parseColor("#6D28D9") : idleFill, stroke, 8));
         if (ld1BtnRef != null) ld1BtnRef.setBackground(pillBg("emu:emulator-5554".equals(currentTarget) ? activeFill : idleFill, stroke, 8));
         if (ld2BtnRef != null) ld2BtnRef.setBackground(pillBg("emu:emulator-5556".equals(currentTarget) ? activeFill : idleFill, stroke, 8));
         if (moveM2BtnRef != null) moveM2BtnRef.setText("monitor:0".equals(currentTarget) ? "Game→M1" : "Game→M2");
@@ -1402,8 +1411,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         currentTarget = target;
         currentQuality = quality;
         updateMonitorButtonsUi();
-        String nice = "monitor:0".equals(target) ? "PC1"
-            : ("monitor:1".equals(target) ? "PC2" : target);
+        String nice = "vm:gaming".equals(target) ? "Gaming VM"
+            : ("monitor:0".equals(target) ? "PC1"
+            : ("monitor:1".equals(target) ? "PC2" : target));
         hudBadge.setText("Switching to " + nice + "...");
         hudBadge.setTextColor(Color.parseColor("#A78BFA"));
         if (targetChanged) {
@@ -1994,7 +2004,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         running = true;
         startControlChannel();
         new Thread(() -> runNativeStreamLoop(myGen), "FarmBot6-NativeH264").start();
-        if (audioEnabled && currentTarget.startsWith("monitor:")) {
+        if (audioEnabled && isPcOrVmTarget(currentTarget)) {
             restartAudio();
         } else {
             stopAudio();
@@ -2013,7 +2023,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     private void restartAudio() {
         stopAudio();
-        if (!audioEnabled || !currentTarget.startsWith("monitor:")) return;
+        if (!audioEnabled || !isPcOrVmTarget(currentTarget)) return;
         final int myAGen = ++audioGen;
         audioRunning = true;
         new Thread(() -> runAudioStreamLoop(myAGen), "FarmBot6-Audio").start();
@@ -2111,7 +2121,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 String wsKey = Base64.encodeToString(keyBytes, Base64.NO_WRAP);
                 String hostHeader = (port == 80 || port == 443) ? host : (host + ":" + port);
                 int reqAudioBitrate = audioIsLan ? 128 : 96;
-                String req = "GET /ws/audio?bitrate=" + reqAudioBitrate + " HTTP/1.1\r\n"
+                String req = "GET /ws/audio?bitrate=" + reqAudioBitrate + "&target=" + Uri.encode(currentTarget) + " HTTP/1.1\r\n"
                     + "Host: " + hostHeader + "\r\n"
                     + "Upgrade: websocket\r\n"
                     + "Connection: Upgrade\r\n"
@@ -3139,7 +3149,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void sendPenEvent(String action, float nx, float ny, MotionEvent ev) {
-        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return;
+        if (!isPcOrVmTarget(currentTarget) || !allowPcControl) return;
         try {
             float pressure = Math.max(0f, Math.min(1f, ev.getPressure()));
             float tiltRad = ev.getAxisValue(MotionEvent.AXIS_TILT);
@@ -3171,7 +3181,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private boolean handleSurfaceHover(View v, MotionEvent ev) {
-        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return false;
+        if (!isPcOrVmTarget(currentTarget) || !allowPcControl) return false;
         if (!isStylusEvent(ev)) return false;
         int w = v.getWidth();
         int h = v.getHeight();
@@ -3259,7 +3269,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             }
             return true;
         }
-        boolean canControl = currentTarget.startsWith("monitor:") ? allowPcControl : allowBotControl;
+        boolean canControl = isPcOrVmTarget(currentTarget) ? allowPcControl : allowBotControl;
         if (!canControl) return true;
         int w = v.getWidth();
         int h = v.getHeight();

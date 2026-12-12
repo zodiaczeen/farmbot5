@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 648
-APK_VERSION_NAME = '6.0.0-alpha49'
+APK_VERSION_CODE = 649
+APK_VERSION_NAME = '6.0.0-alpha50'
 _WOL_CACHE = None
 
 
@@ -500,6 +500,8 @@ class Controller:
         self.access = AccessSessions(self.root / 'farmbot5_devices.json', self.load, self.write)
         self._gaming_room = None
         self._gaming_room_lock = threading.Lock()
+        self._vm_bridge = None
+        self._vm_bridge_lock = threading.Lock()
         self._session_reports = None
         settings = load_json(self.settings_path, {})
         self.token = settings.get('token') or secrets.token_urlsafe(32)
@@ -623,6 +625,16 @@ class Controller:
                         self.root, self.load, self.write, _gp().pool, lambda: _fc().list_monitors(),
                     )
         return self._gaming_room
+
+    def vm(self):
+        if self._vm_bridge is None:
+            with self._vm_bridge_lock:
+                if self._vm_bridge is None:
+                    if str(HERE) not in sys.path:
+                        sys.path.insert(0, str(HERE))
+                    import vm_bridge
+                    self._vm_bridge = vm_bridge.VmGamingBridge(host_token_fn=lambda: self.token)
+        return self._vm_bridge
 
     def p2p(self):
         if getattr(self, '_p2p_mgr', None) is None:
@@ -1969,7 +1981,7 @@ class Controller:
             'stream_runtime.py', 'h264_streamer.py', 'native_nvenc_encoder.py', 'audio_streamer.py',
             'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
             'gaming_room.py', 'game_catalog.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py',
-            'udp_p2p.py', 'remote_gpu_profile.py', 'benchmark_gaming.py',
+            'udp_p2p.py', 'remote_gpu_profile.py', 'benchmark_gaming.py', 'vm_bridge.py',
             'webrtc_media.py', 'webrtc_source.py',
             'bin/farmbot7_nvenc.exe',
             'FarmBot5.apk', 'FarmBot5.apk.json',
@@ -2368,6 +2380,23 @@ class Controller:
                 'running': self.running(s),
                 'enabled': True,
             })
+        try:
+            vm_st = self.vm().status()
+            if vm_st.get('available'):
+                screens.insert(0, {
+                    'id': 'vm:gaming',
+                    'kind': 'vm',
+                    'index': -1,
+                    'label': 'Gaming VM (Headless RTX 3050 · Zero Focus Loss)',
+                    'width': 1920,
+                    'height': 1080,
+                    'enabled': True,
+                    'vm_state': vm_st.get('state', 'Off'),
+                    'vm_ready': bool(vm_st.get('farmbot_ready')),
+                    'vm_ram_gb': float(vm_st.get('ram_gb') or 0.0),
+                })
+        except Exception:
+            pass
         return {'screens': screens, 'monitors': monitors, 'remote_desktop': self.remote}
 
     def fast_stream_frame(self, target, quality='1080'):
@@ -3869,6 +3898,21 @@ class Handler(BaseHTTPRequestHandler):
                 if not authenticated:
                     self.send(401, {'error': 'Pair with PC'})
                     return
+                if q.get('target', [''])[0] == 'vm:gaming':
+                    try:
+                        ok_vm, err_vm = c.vm().proxy_websocket(self.connection, path, u.query, self.headers)
+                        if not ok_vm:
+                            try:
+                                self.send(503, {'error': err_vm or 'Gaming VM unavailable'})
+                            except Exception:
+                                pass
+                    except OSError:
+                        pass
+                    finally:
+                        closed.set()
+                        with c.lock:
+                            c.stream_sessions.pop(self.connection, None)
+                    return
                 try:
                     self._handle_ws_stream(q, closed)
                 except OSError:
@@ -3909,6 +3953,16 @@ class Handler(BaseHTTPRequestHandler):
                 if not authenticated:
                     self.send(401, {'error': 'Pair with PC'})
                     return
+                if q.get('target', [''])[0] == 'vm:gaming' or (getattr(c.gaming(), 'monitor', '') == 'vm:gaming' and not q.get('target', [''])[0].startswith('monitor:')):
+                    try:
+                        c.vm().proxy_websocket(self.connection, path, u.query, self.headers)
+                    except OSError:
+                        pass
+                    finally:
+                        closed.set()
+                        with c.lock:
+                            c.stream_sessions.pop(self.connection, None)
+                    return
                 try:
                     self._handle_ws_audio(q, closed)
                 except OSError:
@@ -3930,7 +3984,7 @@ class Handler(BaseHTTPRequestHandler):
                     '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
                     '/api/session-reports', '/api/session-reports/latest', '/api/session-reports/file', '/api/session-reports/bundle',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
-                    '/api/gaming/room', '/api/gaming/icon', '/api/gaming/vdd-status',
+                    '/api/gaming/room', '/api/gaming/icon', '/api/gaming/vdd-status', '/api/gaming/vm-status',
                 )
                 files_allowed = (
                     '/api/pc/drives', '/api/pc/files', '/api/pc/search',
@@ -3945,7 +3999,15 @@ class Handler(BaseHTTPRequestHandler):
                     return
             if path == '/api/gaming/room':
                 dev_key = self.device_id or ('admin' if self.has_perm('admin') else '')
-                self.send(200, c.gaming().snapshot(for_device_id=dev_key))
+                snap = c.gaming().snapshot(for_device_id=dev_key)
+                try:
+                    snap['vm'] = c.vm().status()
+                except Exception:
+                    snap['vm'] = {'available': False, 'state': 'Unavailable'}
+                self.send(200, snap)
+                return
+            if path == '/api/gaming/vm-status':
+                self.send(200, c.vm().status(force=bool(q.get('force', [''])[0] in ('1', 'true'))))
                 return
             if path == '/api/gaming/icon':
                 png = c.gaming().get_icon_png(
@@ -4525,16 +4587,34 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/gaming/scan':
                     self.send(200, {'games': rm.scan_games()})
                     return
+                if path == '/api/gaming/vm-start':
+                    self.send(200, c.vm().ensure_running(
+                        wait_ready=bool(b.get('wait_ready', False)),
+                        min_gb=float(b.get('min_gb', 5.0)),
+                        max_gb=float(b.get('max_gb', 10.0)),
+                        reserve_host_gb=float(b.get('reserve_host_gb', 5.5)),
+                    ))
+                    return
+                if path == '/api/gaming/vm-stop':
+                    self.send(200, c.vm().shutdown_vm(reason='user_request'))
+                    return
                 if path == '/api/gaming/open':
-                    self.send(200, rm.open_room(
+                    req_mon = str(b.get('monitor', '') or '').strip()
+                    res = rm.open_room(
                         admin_device_id=dev_key, admin_name=dev_name,
                         mode=b.get('mode', 'multiplayer'),
-                        monitor=b.get('monitor', ''),
+                        monitor=req_mon,
                         max_slots=b.get('max_slots', 2),
                         game_path=b.get('game_path', ''),
                         game_name=b.get('game_name', ''),
                         remote_gpu_boost=b.get('remote_gpu_boost'),
-                    ))
+                    )
+                    if req_mon == 'vm:gaming':
+                        # Pre-warm headless Gaming VM in background (zero host focus/monitor touch!)
+                        threading.Thread(target=c.vm().ensure_running, kwargs={'wait_ready': False}, daemon=True).start()
+                        if isinstance(res, dict):
+                            res['vm'] = c.vm().status()
+                    self.send(200, res)
                     return
                 if path == '/api/gaming/config':
                     self.send(200, rm.set_room_config(
@@ -4549,9 +4629,56 @@ class Handler(BaseHTTPRequestHandler):
                     ))
                     return
                 if path == '/api/gaming/prepare-controllers':
+                    if getattr(rm, 'monitor', '') == 'vm:gaming':
+                        code_vm, raw_vm, _ = c.vm().proxy_http('POST', '/api/gaming/prepare-controllers', json.dumps({'slots': b.get('slots')}).encode('utf-8'))
+                        self.send(code_vm, raw_vm, 'application/json')
+                        return
                     self.send(200, rm.prepare_controllers(count=b.get('slots')))
                     return
                 if path == '/api/gaming/start':
+                    if getattr(rm, 'monitor', '') == 'vm:gaming':
+                        boot = c.vm().ensure_running(wait_ready=True, timeout_sec=45.0)
+                        if not boot.get('ok'):
+                            self.send(503, {'ok': False, 'error': boot.get('error') or 'Gaming VM failed to boot', 'vm': boot.get('status')})
+                            return
+                        raw_gp = str(b.get('game_path') or rm.game_path or '').strip()
+                        raw_gn = str(b.get('game_name') or rm.game_name or '').strip()
+                        resolved_gp = raw_gp
+                        if raw_gp and Path(raw_gp).is_file():
+                            try:
+                                meta = rm._catalog().resolve_shortcut(raw_gp)
+                                if meta.get('target'):
+                                    resolved_gp = str(meta['target'])
+                            except Exception:
+                                pass
+                        vm_gp = c.vm().translate_game_path(resolved_gp)
+                        # Open & launch directly inside VM (monitor:0 = VM's RTX 3050 1080p60 Virtual Display!)
+                        c.vm().proxy_http('POST', '/api/gaming/open', json.dumps({
+                            'mode': rm.mode,
+                            'max_slots': rm.max_slots,
+                            'monitor': 'monitor:0',
+                            'game_path': vm_gp,
+                            'game_name': raw_gn,
+                        }).encode('utf-8'))
+                        code_vm, raw_vm, _ = c.vm().proxy_http('POST', '/api/gaming/start', json.dumps({
+                            'game_path': vm_gp,
+                            'game_name': raw_gn,
+                        }).encode('utf-8'))
+                        with rm.lock:
+                            rm.game_path = raw_gp or rm.game_path
+                            rm.game_name = raw_gn or rm.game_name
+                            if code_vm == 200:
+                                rm.state = 'playing'
+                        try:
+                            out_obj = json.loads(raw_vm.decode('utf-8', errors='replace')) if isinstance(raw_vm, (bytes, bytearray)) else (raw_vm or {})
+                        except Exception:
+                            out_obj = {'ok': code_vm == 200}
+                        if isinstance(out_obj, dict):
+                            out_obj['vm_game_path'] = vm_gp
+                            out_obj['room'] = rm.snapshot(for_device_id=dev_key)
+                            out_obj['vm'] = c.vm().status()
+                        self.send(code_vm, out_obj)
+                        return
                     self.send(200, rm.launch_and_start(
                         game_path=b.get('game_path', ''),
                         game_name=b.get('game_name', ''),
@@ -4567,6 +4694,14 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(200, rm.restore_gpu_profile())
                     return
                 if path == '/api/gaming/close-game':
+                    if getattr(rm, 'monitor', '') == 'vm:gaming':
+                        c.vm().proxy_http('POST', '/api/gaming/close-game', json.dumps({'end_session': bool(b.get('end_session', False))}).encode('utf-8'))
+                        with rm.lock:
+                            rm.state = 'lobby'
+                        if bool(b.get('end_session', False)):
+                            c.vm().schedule_auto_shutdown(delay_sec=4.0)
+                        self.send(200, {'ok': True, 'room': rm.snapshot(for_device_id=dev_key), 'vm': c.vm().status()})
+                        return
                     self.send(200, rm.close_active_game(end_session=bool(b.get('end_session', False))))
                     return
                 if path == '/api/gaming/assign-seat':
@@ -4576,7 +4711,20 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(200, rm.kick_player(b.get('device_id', '')))
                     return
                 if path == '/api/gaming/end':
-                    self.send(200, rm.end_room())
+                    was_vm = (getattr(rm, 'monitor', '') == 'vm:gaming')
+                    if was_vm:
+                        try:
+                            c.vm().proxy_http('POST', '/api/gaming/end', b'{}', timeout=5.0)
+                        except Exception:
+                            pass
+                    res_end = rm.end_room()
+                    if was_vm:
+                        # Automatically shut down Gaming VM so 100% of Pool B RAM + RTX 3050 returns to host!
+                        c.vm().schedule_auto_shutdown(delay_sec=4.0)
+                        if isinstance(res_end, dict):
+                            res_end['vm_shutdown_scheduled'] = True
+                            res_end['vm'] = c.vm().status()
+                    self.send(200, res_end)
                     return
                 if path == '/api/gaming/library/add':
                     item = rm.add_to_library(b.get('path', ''), b.get('name', ''))

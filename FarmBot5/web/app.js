@@ -4524,6 +4524,7 @@ let gamingBrowseCurPath = '';
 let latestBuddyInvite = null;
 let gamingAutoJoined = false;
 let gamingDraftGame = { path: '', name: '' };
+let gamingUserPickedTarget = false;
 let browserGpRaf = 0;
 let browserGpLastSend = 0;
 let browserGpPrevMask = -1;
@@ -4621,7 +4622,7 @@ function startBrowserGamepadMonitor() {
         liveEl.className = 'tag';
       }
     }
-    if (st && desktopViewing && activeScreenId.startsWith('monitor:') && mainWs && mainWs.readyState === WebSocket.OPEN) {
+    if (st && desktopViewing && (activeScreenId.startsWith('monitor:') || activeScreenId === 'vm:gaming') && mainWs && mainWs.readyState === WebSocket.OPEN) {
       const now = performance.now();
       const btnChanged = st.mask !== browserGpPrevMask;
       const activeStick = (st.lx || st.ly || st.rx || st.ry || st.lt || st.rt);
@@ -4691,6 +4692,41 @@ function renderGamingRoom(rm, isAdmin) {
 
   const cInfo = rm.controllers || {};
   const plugged = cInfo.plugged_slots || [];
+  const vmInfo = rm.vm || {};
+  const monSel = $('grMonitorSelect');
+  if (monSel) {
+    const vmOpt = monSel.querySelector('option[value="vm:gaming"]');
+    if (vmOpt) {
+      vmOpt.disabled = !vmInfo.available;
+      vmOpt.textContent = vmInfo.available
+        ? `🖥 Gaming VM (RTX 3050 · ${vmInfo.state === 'Running' ? 'LIVE ' + (vmInfo.ram_gb || '') + 'GB' : 'Auto-Boot · Zero Focus Loss'})`
+        : '🖥 Gaming VM (Not installed on host)';
+    }
+    const isAndroidClient = !!(window.FarmBotNative || /Android/i.test(navigator.userAgent || ''));
+    if (rm.active && rm.monitor) {
+      monSel.value = rm.monitor;
+    } else if (!gamingUserPickedTarget && isAndroidClient && vmInfo.available) {
+      // Android APK defaults game launches to Headless Gaming VM so host 2-monitor focus is never lost!
+      monSel.value = 'vm:gaming';
+    }
+  }
+  const vmLine = $('grVmStatusLine');
+  const vmBtn = $('grVmToggleBtn');
+  if (vmLine && vmBtn) {
+    if (vmInfo.available) {
+      const running = vmInfo.state === 'Running';
+      vmLine.hidden = false;
+      vmBtn.hidden = false;
+      vmLine.textContent = running
+        ? `🖥 Headless Gaming VM: RUNNING (${vmInfo.ram_gb || '?'} GB · ${vmInfo.farmbot_ready ? 'RTX 3050 Ready' : 'Starting FarmBot...'}) — Host 2 monitors stay 100% free`
+        : '🖥 Headless Gaming VM: OFF (0 MB RAM used · auto-boots on Play, auto-stops on End Session)';
+      vmBtn.textContent = running ? '⏹ Stop VM (Free RAM)' : '⚡ Pre-Warm VM';
+      vmBtn.dataset.action = running ? 'stop' : 'start';
+    } else {
+      vmLine.hidden = true;
+      vmBtn.hidden = true;
+    }
+  }
   if ($('grControllerStatus')) {
     $('grControllerStatus').textContent = plugged.length
       ? `✅ Windows ViGEmBus Ready: ${plugged.length} Virtual Xbox 360 Controller(s) plugged (${plugged.map((s) => 'P' + s).join(', ')})`
@@ -4916,12 +4952,22 @@ $('grModeSelect')?.addEventListener('change', () => {
   else if ($('grSlotsSelect') && $('grSlotsSelect').value === '1') $('grSlotsSelect').value = '2';
 });
 $('grMonitorSelect')?.addEventListener('change', async () => {
+  gamingUserPickedTarget = true;
   const mon = $('grMonitorSelect')?.value || 'monitor:1';
   if (gamingRoomState && gamingRoomState.active) {
-    await post('/api/gaming/config', { monitor: mon },
-      mon === 'monitor:0' ? 'Switched Gaming Room to Monitor 1!' : 'Switched Gaming Room to Monitor 2!');
+    const lbl = mon === 'vm:gaming' ? 'Headless Gaming VM (RTX 3050)' : (mon === 'monitor:0' ? 'Monitor 1' : 'Monitor 2');
+    await post('/api/gaming/config', { monitor: mon }, `Switched Gaming Room to ${lbl}!`);
     loadGamingRoom(true);
   }
+});
+$('grVmToggleBtn')?.addEventListener('click', async () => {
+  const act = $('grVmToggleBtn')?.dataset?.action || 'start';
+  if (act === 'stop') {
+    await post('/api/gaming/vm-stop', {}, 'Shutting down Gaming VM — returning 100% RAM & RTX 3050 to Host...');
+  } else {
+    await post('/api/gaming/vm-start', { wait_ready: false }, 'Booting Headless Gaming VM (RTX 3050 GPU-P)...');
+  }
+  setTimeout(() => loadGamingRoom(true), 2000);
 });
 $('grOpenRoomBtn')?.addEventListener('click', async () => {
   const selLine = $('grSelectedGameLine');
