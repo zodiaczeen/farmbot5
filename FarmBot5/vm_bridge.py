@@ -255,7 +255,7 @@ class VmGamingBridge:
             if cur.get('state') == 'Running' and cur.get('farmbot_ready'):
                 self._booting = False
                 return {'ok': True, 'ip': cur['ip'], 'status': cur}
-            # Self-heal VM config.json ('instances': []) and Private firewall profile once IP appears
+            # Self-heal VM config.json ('instances': []), Private firewall profile, and Z:\ Host Games share once IP appears
             if cur.get('state') == 'Running' and cur.get('ip') and not repaired_cfg:
                 repaired_cfg = True
                 fix_ps = (
@@ -265,9 +265,12 @@ class VmGamingBridge:
                     "Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue; "
                     "$p = 'C:\\FarmBot5\\vm_data\\config.json'; "
                     "if (-not (Test-Path $p) -or ((Get-Content $p -Raw -ErrorAction SilentlyContinue) -notmatch '\"instances\"')) { "
-                    "Set-Content -Path $p -Value '{\"instances\":[],\"adb\":\"adb\"}' -Encoding UTF8 } }"
+                    "Set-Content -Path $p -Value '{\"instances\":[],\"adb\":\"adb\"}' -Encoding UTF8 }; "
+                    "$gw = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Sort-Object RouteMetric | Select-Object -First 1).NextHop; "
+                    "if ($gw -and -not (Test-Path 'Z:\\')) { "
+                    "cmd /c \"net use Z: \\\\$gw\\FarmBotGames /user:vmshare FarmBotVM123! /persistent:yes\" 2>$null | Out-Null } }"
                 )
-                self._run_ps(fix_ps, timeout=10)
+                self._run_ps(fix_ps, timeout=12)
             time.sleep(1.5)
 
         self._booting = False
