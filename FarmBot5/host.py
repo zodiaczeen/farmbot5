@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 655
-APK_VERSION_NAME = '6.0.0-alpha56'
+APK_VERSION_CODE = 656
+APK_VERSION_NAME = '6.0.0-alpha57'
 _WOL_CACHE = None
 
 
@@ -2900,12 +2900,21 @@ class Controller:
         """Send Android navigation/keyboard key to an LDPlayer emulator (~15ms, auto-holds worker)."""
         s = self.check(serial)
         self.touch_human_hold(s, seconds=12.0)
-        key_map = {'back': '4', 'esc': '4', 'home': '3', 'enter': '66', 'backspace': '67', 'recent': '187'}
-        code = key_map.get(str(key).lower())
-        if not code:
-            raise ValueError('Unsupported Android key')
-        self._adb_fast_cmd(s, f'input keyevent {code}')
-        return {'ok': True}
+        raw = str(key or '')
+        low = raw.lower()
+        key_map = {
+            'back': '4', 'esc': '4', 'home': '3', 'enter': '66', 'backspace': '67',
+            'recent': '187', 'recents': '187', 'tab': '61', 'space': '62',
+            'delete': '112', 'up': '19', 'down': '20', 'left': '21', 'right': '22',
+            'volumeup': '24', 'volumedown': '25', 'volumemute': '164',
+        }
+        code = key_map.get(low)
+        if code:
+            self._adb_fast_cmd(s, f'input keyevent {code}')
+            return {'ok': True}
+        if len(raw) == 1 and 32 <= ord(raw) < 127:
+            return self.emulator_text(s, raw)
+        raise ValueError('Unsupported Android key')
 
     def emulator_text(self, serial, text):
         s = self.check(serial)
@@ -3133,17 +3142,24 @@ class Controller:
                     pg.scroll(amount)
             elif kind == 'hotkey':
                 import pyautogui as pg
-                keys = body.get('keys')
-                allowed_hotkeys = (
-                    ['ctrl', 's'], ['ctrl', 'c'], ['ctrl', 'v'], ['ctrl', 'a'], ['ctrl', 'z'],
-                    ['ctrl', 'shift', 'z'], ['ctrl', 'alt', 'z'], ['ctrl', 'shift', 'p'],
-                    ['ctrl', '`'], ['ctrl', '='], ['ctrl', '-'], ['ctrl', '0'], ['ctrl', 'w'],
-                    ['alt', 'tab'], ['alt', 'f4'], ['alt', 'left'], ['alt', 'right'],
-                    ['win', 'tab'], ['win', 'd'],
-                )
-                if keys not in allowed_hotkeys:
+                raw_keys = body.get('keys')
+                if not isinstance(raw_keys, list) or not (1 <= len(raw_keys) <= 4):
                     raise ValueError('Unsupported shortcut')
-                pg.hotkey(*keys)
+                valid_named = {
+                    'ctrl', 'alt', 'shift', 'win', 'enter', 'esc', 'backspace', 'tab',
+                    'up', 'down', 'left', 'right', 'space', 'delete', 'insert',
+                    'home', 'end', 'pageup', 'pagedown', 'printscreen', 'capslock',
+                    'volumedown', 'volumeup', 'volumemute',
+                    *(f'f{i}' for i in range(1, 13)),
+                }
+                clean_keys = []
+                for k in raw_keys:
+                    ks = str(k or '').lower()
+                    if ks in valid_named or (len(ks) == 1 and 32 <= ord(ks) < 127):
+                        clean_keys.append(ks)
+                    else:
+                        raise ValueError('Unsupported shortcut')
+                pg.hotkey(*clean_keys)
             elif kind == 'text':
                 import pyautogui as pg
                 text = body.get('text', '')
@@ -3152,28 +3168,38 @@ class Controller:
                 pg.write(text, interval=0.02)
             elif kind == 'key':
                 import pyautogui as pg
-                key = body.get('key')
+                key = str(body.get('key', '') or '')
+                key_low = key.lower()
                 # Translate Android mobile navigation buttons seamlessly on Windows PC screens!
-                if key == 'back':
+                if key_low == 'back':
                     pg.hotkey('alt', 'left')
                     return
-                if key == 'home':
+                if key_low == 'home_nav':
                     pg.press('win')
                     return
-                if key == 'recents':
+                if key_low == 'recents':
                     pg.hotkey('win', 'tab')
                     return
                 allowed = {
                     'enter', 'esc', 'backspace', 'tab', 'up', 'down', 'left', 'right',
-                    'space', 'win', 'f5', 'delete', '[', ']', 'b', 'e', 'h', 'v', 'l', 'x', 'd',
+                    'space', 'win', 'delete', 'insert', 'home', 'end', 'pageup', 'pagedown',
+                    'capslock', 'printscreen', 'pause', 'numlock', 'scrolllock',
+                    'volumedown', 'volumeup', 'volumemute',
+                    *(f'f{i}' for i in range(1, 13)),
                 }
-                if key not in allowed:
+                if key_low in allowed:
+                    pg.press(key_low)
+                elif len(key) == 1 and 32 <= ord(key) < 127:
+                    if key.isupper() or key in '~!@#$%^&*()_+{}|:"<>?':
+                        pg.write(key, interval=0.0)
+                    else:
+                        pg.press(key)
+                else:
                     raise ValueError('Unknown key')
-                pg.press(key)
             elif kind == 'mod':
                 import pyautogui as pg
                 mod = str(body.get('key', '')).lower()
-                if mod not in ('alt', 'shift', 'ctrl', 'space'):
+                if mod not in ('alt', 'shift', 'ctrl', 'win', 'space'):
                     raise ValueError('Unsupported modifier')
                 if body.get('down'):
                     pg.keyDown(mod)
@@ -4143,6 +4169,8 @@ class Handler(BaseHTTPRequestHandler):
                 snap = c.gaming().snapshot(for_device_id=dev_key)
                 try:
                     snap['vm'] = c.vm().status()
+                    if self.has_perm('admin'):
+                        snap['vm'] = dict(snap['vm'], host_available_gb=round(c.vm()._host_free_ram_gb(), 2))
                 except Exception:
                     snap['vm'] = {'available': False, 'state': 'Unavailable'}
                 self.send(200, snap)
@@ -4750,13 +4778,17 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/gaming/scan':
                     self.send(200, {'games': rm.scan_games()})
                     return
+                if path == '/api/gaming/host-ram':
+                    self.send(200, c.vm().host_ram_report())
+                    return
                 if path == '/api/gaming/vm-start':
-                    self.send(200, c.vm().ensure_running(
+                    result = c.vm().ensure_running(
                         wait_ready=bool(b.get('wait_ready', False)),
                         min_gb=float(b.get('min_gb', 5.0)),
                         max_gb=float(b.get('max_gb', 10.0)),
                         reserve_host_gb=float(b.get('reserve_host_gb', 5.5)),
-                    ))
+                    )
+                    self.send(200 if result.get('ok') else 503, result)
                     return
                 if path == '/api/gaming/vm-stop':
                     self.send(200, c.vm().shutdown_vm(reason='user_request'))
@@ -5598,7 +5630,7 @@ class Handler(BaseHTTPRequestHandler):
                     if is_buddy_only:
                         continue
                     if is_gaming_ws and rm.active and rm.locked_no_touch:
-                        if mtype_pl != 'audio_route' or not (self.has_perm('admin') or self.has_perm('pc_control')):
+                        if mtype_pl not in ('audio_route', 'key', 'text', 'hotkey', 'mod', 'paste_text') or not (self.has_perm('admin') or self.has_perm('pc_control')):
                             continue
                     if mtype_pl == 'audio_route' and not (self.has_perm('admin') or self.has_perm('pc_control')):
                         continue

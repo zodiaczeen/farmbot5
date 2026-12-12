@@ -107,7 +107,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private static boolean isPcOrVmTarget(String t) {
         return t != null && (t.startsWith("monitor:") || "vm:gaming".equals(t));
     }
-    private LinearLayout psStrip, kbBar, vkbRowsBox;
+    private LinearLayout psStrip, kbBar, vkbRowsBox, kbInputRow;
     private FrameLayout virtualPadOverlay;
     private boolean gamingMode = false;
     private volatile int gamingSeat = 0;
@@ -115,10 +115,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile boolean allowGamingBuddy = true;
     private boolean virtualPadVisible = false;
     private EditText kbInput;
+    private boolean vkbBuiltInMode = true; // true = full on-screen PC QWERTY Virtual Keyboard; false = Gboard bar
     private boolean vkbShift = false;
-    private boolean vkbSymbols = false;
+    private boolean vkbCaps = false;
+    private boolean vkbFn = false;
+    private boolean vkbCtrl = false;
+    private boolean vkbAlt = false;
+    private boolean vkbWin = false;
     private boolean gboardLiveMode = true; // true = stream every Gboard tap live; false = compose/swipe/voice & Send
-    private Button kbModeBtnRef, kbSendBtnRef;
+    private Button kbModeBtnRef, kbSendBtnRef, vkbSwitchImeBtnRef, vkbFnBtnRef;
     private int displayFitMode = 1; // 0=Fit (16:9), 1=Near-Full, 2=Full Screen
     private String audioRouteMode = "both"; // "both", "phone", "pc", "mute"
     private boolean singleFingerScrollMode = true;
@@ -630,9 +635,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     : "1-Finger Drag Mode (move windows / select text)",
                 Toast.LENGTH_SHORT).show();
         });
-        kbToggleBtnRef = hudBtn("KB", Color.parseColor("#251D38"));
+        hudBar.addView(touchModeBtnRef);
+
+        kbToggleBtnRef = hudBtn("⌨ Keyboard", Color.parseColor("#251D38"));
         kbToggleBtnRef.setOnClickListener(v -> toggleKeyboardBar());
-        hudBar.addView(hudPairRow(touchModeBtnRef, kbToggleBtnRef));
+        hudBar.addView(kbToggleBtnRef);
 
         audioBtnRef = hudBtn("🔊 Both", Color.parseColor("#1D4E4A"));
         audioBtnRef.setOnClickListener(v -> {
@@ -783,7 +790,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
         bBack.setOnClickListener(v -> sendKey("back"));
         Button bHome = hudBtn("Home", Color.parseColor("#251D38"));
-        bHome.setOnClickListener(v -> sendKey("home"));
+        bHome.setOnClickListener(v -> sendKey(isPcOrVmTarget(currentTarget) ? "home_nav" : "home"));
         hudBar.addView(hudPairRow(bBack, bHome));
 
         appsBtnRef = hudBtn("Apps", Color.parseColor("#251D38"));
@@ -1049,75 +1056,91 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void buildKeyboardBar(FrameLayout root) {
-        // Sleek PC Utility Bar docked directly above REAL Google Keyboard (Gboard) in half-screen landscape!
+        // Full On-Screen PC Virtual Keyboard (QWERTY + Fn/F1-F12 + Ctrl/Alt/Win/Shift + Arrows)
+        // with 1-tap switch to native Google Keyboard (Gboard) live/box typing!
         kbBar = new LinearLayout(this);
         kbBar.setOrientation(LinearLayout.VERTICAL);
-        kbBar.setBackground(pillBg(Color.parseColor("#F4120D1E"), Color.parseColor("#6D44D5"), 12));
-        kbBar.setPadding(dp(8), dp(5), dp(8), dp(6));
+        kbBar.setBackground(pillBg(Color.parseColor("#EA120D1E"), Color.parseColor("#6D44D5"), 12));
+        kbBar.setPadding(dp(6), dp(5), dp(6), dp(6));
         kbBar.setVisibility(View.GONE);
         kbBar.setClickable(true);
+        if (Build.VERSION.SDK_INT >= 21) kbBar.setElevation(dp(20));
 
-        // Row 1: PC Shortcut Keys + Live/Box Mode + Close KB
+        // Top Utility Strip: Esc, Tab, Fn, Ins, Del, Home, End, PgUp, PgDn, Gboard/PC switch, Close
         LinearLayout topStrip = new LinearLayout(this);
         topStrip.setOrientation(LinearLayout.HORIZONTAL);
         topStrip.setGravity(Gravity.CENTER_VERTICAL);
+
         String[][] topKeys = new String[][]{
             {"Esc", "key:esc"},
             {"Tab", "key:tab"},
-            {"Ctrl+A", "hk:ctrl:a"},
-            {"Ctrl+C", "hk:ctrl:c"},
-            {"Ctrl+V", "hk:ctrl:v"},
-            {"←", "key:left"},
-            {"↓", "key:down"},
-            {"↑", "key:up"},
-            {"→", "key:right"},
-            {"RClick", "rclick"},
+            {"Ins", "key:insert"},
+            {"Del", "key:delete"},
+            {"Home", "key:home"},
+            {"End", "key:end"},
+            {"PgUp", "key:pageup"},
+            {"PgDn", "key:pagedown"},
         };
-        for (String[] tk : topKeys) {
-            Button b = makeVkbKey(tk[0], Color.parseColor("#241B38"), 1f);
-            final String act = tk[1];
+        for (int i = 0; i < topKeys.length; i++) {
+            if (i == 2) {
+                vkbFnBtnRef = makeVkbKey("Fn", Color.parseColor("#2D2246"), 0.95f);
+                vkbFnBtnRef.setOnClickListener(v -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    vkbFn = !vkbFn;
+                    rebuildVkbRows();
+                });
+                topStrip.addView(vkbFnBtnRef);
+            }
+            Button b = makeVkbKey(topKeys[i][0], Color.parseColor("#241B38"), 0.95f);
+            final String keyName = topKeys[i][1].substring(4);
             b.setOnClickListener(v -> {
                 v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
-                if ("rclick".equals(act)) {
-                    try {
-                        JSONObject j = new JSONObject();
-                        j.put("type", "tap");
-                        j.put("x", lastLongPressNx);
-                        j.put("y", lastLongPressNy);
-                        j.put("button", "right");
-                        j.put("clicks", 1);
-                        sendJson(j);
-                    } catch (Exception ignored) {}
-                    hideKeyboardBar();
-                } else if (act.startsWith("key:")) {
-                    sendKey(act.substring(4));
-                } else if (act.startsWith("hk:")) {
-                    sendHotkey(act.substring(3).split(":"));
-                }
+                dispatchVkbKey(keyName, keyName, false);
             });
             topStrip.addView(b);
         }
-        kbModeBtnRef = makeVkbKey("Gboard:Live", Color.parseColor("#0E7490"), 1.6f);
+
+        vkbSwitchImeBtnRef = makeVkbKey("Gboard", Color.parseColor("#0E7490"), 1.35f);
+        vkbSwitchImeBtnRef.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            vkbBuiltInMode = !vkbBuiltInMode;
+            applyKeyboardPanelMode();
+        });
+        topStrip.addView(vkbSwitchImeBtnRef);
+
+        Button bCloseKb = makeVkbKey("✕", Color.parseColor("#7F1D1D"), 0.95f);
+        bCloseKb.setOnClickListener(v -> hideKeyboardBar());
+        topStrip.addView(bCloseKb);
+
+        kbBar.addView(topStrip, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Built-in 5-row PC Virtual Keyboard container
+        vkbRowsBox = new LinearLayout(this);
+        vkbRowsBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams vkbLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vkbLp.topMargin = dp(3);
+        kbBar.addView(vkbRowsBox, vkbLp);
+
+        // Native Google Keyboard (Gboard) row (shown when user switches to Gboard mode)
+        kbInputRow = new LinearLayout(this);
+        kbInputRow.setOrientation(LinearLayout.HORIZONTAL);
+        kbInputRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams irLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        irLp.topMargin = dp(4);
+        kbBar.addView(kbInputRow, irLp);
+
+        kbModeBtnRef = makeVkbKey("Live", Color.parseColor("#0E7490"), 0f);
+        LinearLayout.LayoutParams mlp = new LinearLayout.LayoutParams(dp(58), dp(36));
+        mlp.rightMargin = dp(6);
+        kbModeBtnRef.setLayoutParams(mlp);
         kbModeBtnRef.setOnClickListener(v -> {
             gboardLiveMode = !gboardLiveMode;
             applyGboardInputMode();
         });
-        topStrip.addView(kbModeBtnRef);
-
-        Button bCloseKb = makeVkbKey("✕ Close KB", Color.parseColor("#7F1D1D"), 1.6f);
-        bCloseKb.setOnClickListener(v -> hideKeyboardBar());
-        topStrip.addView(bCloseKb);
-        kbBar.addView(topStrip, new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-        // Row 2: Native Google Keyboard (Gboard) EditText with IME_FLAG_NO_EXTRACT_UI | IME_FLAG_NO_FULLSCREEN
-        LinearLayout inputRow = new LinearLayout(this);
-        inputRow.setOrientation(LinearLayout.HORIZONTAL);
-        inputRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams irLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        irLp.topMargin = dp(4);
-        kbBar.addView(inputRow, irLp);
+        kbInputRow.addView(kbModeBtnRef);
 
         kbInput = new EditText(this);
         kbInput.setHint("Type with Google Keyboard (live to PC)...");
@@ -1135,7 +1158,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override
             public void afterTextChanged(Editable s) {
-                if (kbSuppressWatch || !gboardLiveMode) return;
+                if (kbSuppressWatch || !gboardLiveMode || vkbBuiltInMode) return;
                 String cur = s.toString();
                 if (cur.isEmpty()) {
                     sendKey("backspace");
@@ -1155,7 +1178,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             }
             return true;
         });
-        inputRow.addView(kbInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        kbInputRow.addView(kbInput, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         kbSendBtnRef = makeVkbKey("Send ↵", Color.parseColor("#7544D5"), 0f);
         LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(74), dp(36));
@@ -1165,9 +1188,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             if (!gboardLiveMode) flushBoxTextToPc(true);
             else sendKey("enter");
         });
-        inputRow.addView(kbSendBtnRef);
+        kbInputRow.addView(kbSendBtnRef);
 
         applyGboardInputMode();
+        rebuildVkbRows();
 
         FrameLayout.LayoutParams klp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
@@ -1177,6 +1201,300 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         root.addView(kbBar, klp);
     }
 
+    private void rebuildVkbRows() {
+        if (vkbRowsBox == null) return;
+        vkbRowsBox.removeAllViews();
+
+        final int kNormal = Color.parseColor("#241B38");
+        final int kAction = Color.parseColor("#2D2246");
+        final int kActive = Color.parseColor("#0E7490");
+        final int kAccent = Color.parseColor("#5B35B0");
+        final boolean upperLetters = vkbShift ^ vkbCaps;
+
+        if (vkbFnBtnRef != null) {
+            vkbFnBtnRef.setBackground(pillBg(vkbFn ? kActive : kAction, Color.parseColor("#4C3B6E"), 7));
+        }
+
+        // Row 1: Numbers/Symbols OR F1-F12 + Backspace
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
+        if (vkbFn) {
+            for (int f = 1; f <= 12; f++) {
+                final String fk = "f" + f;
+                Button b = makeVkbKey("F" + f, Color.parseColor("#1E293B"), 1f);
+                b.setOnClickListener(v -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    dispatchVkbKey(fk, fk, false);
+                });
+                r1.addView(b);
+            }
+            Button bPrt = makeVkbKey("Prt", kAction, 1.05f);
+            bPrt.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                dispatchVkbKey("printscreen", "printscreen", false);
+            });
+            r1.addView(bPrt);
+        } else {
+            String[] r1Base = new String[]{"`","1","2","3","4","5","6","7","8","9","0","-","="};
+            String[] r1Shft = new String[]{"~","!","@","#","$","%","^","&","*","(",")","_","+"};
+            for (int i = 0; i < r1Base.length; i++) {
+                final String base = r1Base[i];
+                final String shft = r1Shft[i];
+                Button b = makeVkbKey(vkbShift ? shft : base, kNormal, 1f);
+                b.setOnClickListener(v -> {
+                    v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                    dispatchVkbKey(base, shft, false);
+                });
+                r1.addView(b);
+            }
+        }
+        Button bBksp = makeVkbKey("⌫", kAction, 1.55f);
+        bBksp.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            dispatchVkbKey("backspace", "backspace", false);
+        });
+        r1.addView(bBksp);
+        vkbRowsBox.addView(r1, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Row 2: Q W E R T Y U I O P [ ] \
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
+        String[] r2Letters = new String[]{"q","w","e","r","t","y","u","i","o","p"};
+        for (String ch : r2Letters) {
+            final String lower = ch;
+            final String upper = ch.toUpperCase(Locale.US);
+            Button b = makeVkbKey(upperLetters ? upper : lower, kNormal, 1f);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                dispatchVkbKey(lower, upper, true);
+            });
+            r2.addView(b);
+        }
+        String[][] r2Punct = new String[][]{{"[","{"},{"]","}"},{"\\","|"}};
+        for (String[] p : r2Punct) {
+            final String base = p[0], shft = p[1];
+            Button b = makeVkbKey(vkbShift ? shft : base, kNormal, 1f);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                dispatchVkbKey(base, shft, false);
+            });
+            r2.addView(b);
+        }
+        vkbRowsBox.addView(r2, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Row 3: Caps A S D F G H J K L ; ' Enter
+        LinearLayout r3 = new LinearLayout(this);
+        r3.setOrientation(LinearLayout.HORIZONTAL);
+        Button bCaps = makeVkbKey("Caps", vkbCaps ? kActive : kAction, 1.45f);
+        bCaps.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            vkbCaps = !vkbCaps;
+            rebuildVkbRows();
+        });
+        r3.addView(bCaps);
+        String[] r3Letters = new String[]{"a","s","d","f","g","h","j","k","l"};
+        for (String ch : r3Letters) {
+            final String lower = ch;
+            final String upper = ch.toUpperCase(Locale.US);
+            Button b = makeVkbKey(upperLetters ? upper : lower, kNormal, 1f);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                dispatchVkbKey(lower, upper, true);
+            });
+            r3.addView(b);
+        }
+        String[][] r3Punct = new String[][]{{";",":"},{"'","\""}};
+        for (String[] p : r3Punct) {
+            final String base = p[0], shft = p[1];
+            Button b = makeVkbKey(vkbShift ? shft : base, kNormal, 1f);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                dispatchVkbKey(base, shft, false);
+            });
+            r3.addView(b);
+        }
+        Button bEnter = makeVkbKey("Enter ↵", kAccent, 1.75f);
+        bEnter.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            dispatchVkbKey("enter", "enter", false);
+        });
+        r3.addView(bEnter);
+        vkbRowsBox.addView(r3, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Row 4: Shift Z X C V B N M , . / Up Shift
+        LinearLayout r4 = new LinearLayout(this);
+        r4.setOrientation(LinearLayout.HORIZONTAL);
+        Button bShL = makeVkbKey("⇧", vkbShift ? kActive : kAction, 1.6f);
+        bShL.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            vkbShift = !vkbShift;
+            rebuildVkbRows();
+        });
+        r4.addView(bShL);
+        String[] r4Letters = new String[]{"z","x","c","v","b","n","m"};
+        for (String ch : r4Letters) {
+            final String lower = ch;
+            final String upper = ch.toUpperCase(Locale.US);
+            Button b = makeVkbKey(upperLetters ? upper : lower, kNormal, 1f);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                dispatchVkbKey(lower, upper, true);
+            });
+            r4.addView(b);
+        }
+        String[][] r4Punct = new String[][]{{",","<"},{".",">"},{"/","?"}};
+        for (String[] p : r4Punct) {
+            final String base = p[0], shft = p[1];
+            Button b = makeVkbKey(vkbShift ? shft : base, kNormal, 1f);
+            b.setOnClickListener(v -> {
+                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+                dispatchVkbKey(base, shft, false);
+            });
+            r4.addView(b);
+        }
+        Button bUp = makeVkbKey("↑", kAction, 1.05f);
+        bUp.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            dispatchVkbKey("up", "up", false);
+        });
+        r4.addView(bUp);
+        Button bShR = makeVkbKey("⇧", vkbShift ? kActive : kAction, 1.35f);
+        bShR.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            vkbShift = !vkbShift;
+            rebuildVkbRows();
+        });
+        r4.addView(bShR);
+        vkbRowsBox.addView(r4, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // Row 5: Ctrl Win Alt [ Space ] Left Down Right
+        LinearLayout r5 = new LinearLayout(this);
+        r5.setOrientation(LinearLayout.HORIZONTAL);
+        Button bCtrl = makeVkbKey("Ctrl", vkbCtrl ? kActive : kAction, 1.35f);
+        bCtrl.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            vkbCtrl = !vkbCtrl;
+            rebuildVkbRows();
+        });
+        r5.addView(bCtrl);
+
+        Button bWin = makeVkbKey("Win", vkbWin ? kActive : kAction, 1.2f);
+        bWin.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            if (vkbWin) {
+                vkbWin = false;
+                sendKey("win");
+            } else {
+                vkbWin = true;
+            }
+            rebuildVkbRows();
+        });
+        r5.addView(bWin);
+
+        Button bAlt = makeVkbKey("Alt", vkbAlt ? kActive : kAction, 1.2f);
+        bAlt.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            vkbAlt = !vkbAlt;
+            rebuildVkbRows();
+        });
+        r5.addView(bAlt);
+
+        Button bSpace = makeVkbKey("Space", kNormal, 4.9f);
+        bSpace.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            dispatchVkbKey("space", "space", false);
+        });
+        r5.addView(bSpace);
+
+        Button bLeft = makeVkbKey("←", kAction, 1.05f);
+        bLeft.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            dispatchVkbKey("left", "left", false);
+        });
+        r5.addView(bLeft);
+
+        Button bDown = makeVkbKey("↓", kAction, 1.05f);
+        bDown.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            dispatchVkbKey("down", "down", false);
+        });
+        r5.addView(bDown);
+
+        Button bRight = makeVkbKey("→", kAction, 1.05f);
+        bRight.setOnClickListener(v -> {
+            v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
+            dispatchVkbKey("right", "right", false);
+        });
+        r5.addView(bRight);
+
+        vkbRowsBox.addView(r5, new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+    }
+
+    private void dispatchVkbKey(String baseKey, String shiftedKey, boolean isLetter) {
+        boolean hasComboMod = vkbCtrl || vkbAlt || vkbWin;
+        boolean shiftComboForNamed = vkbShift && baseKey.length() > 1;
+        if (hasComboMod || shiftComboForNamed) {
+            java.util.List<String> combo = new java.util.ArrayList<>();
+            if (vkbCtrl) combo.add("ctrl");
+            if (vkbAlt) combo.add("alt");
+            if (vkbWin) combo.add("win");
+            if (vkbShift) combo.add("shift");
+            combo.add(baseKey);
+            sendHotkey(combo.toArray(new String[0]));
+            vkbCtrl = false;
+            vkbAlt = false;
+            vkbWin = false;
+            vkbShift = false;
+            rebuildVkbRows();
+            return;
+        }
+        boolean useUpper = isLetter ? (vkbShift ^ vkbCaps) : vkbShift;
+        String outKey = useUpper ? shiftedKey : baseKey;
+        sendKey(outKey);
+        if (vkbShift) {
+            vkbShift = false;
+            rebuildVkbRows();
+        }
+    }
+
+    private void applyKeyboardPanelMode() {
+        if (vkbRowsBox != null) vkbRowsBox.setVisibility(vkbBuiltInMode ? View.VISIBLE : View.GONE);
+        if (kbInputRow != null) kbInputRow.setVisibility(vkbBuiltInMode ? View.GONE : View.VISIBLE);
+        if (vkbSwitchImeBtnRef != null) {
+            vkbSwitchImeBtnRef.setText(vkbBuiltInMode ? "Gboard" : "⌨ PC KB");
+            vkbSwitchImeBtnRef.setBackground(pillBg(
+                Color.parseColor(vkbBuiltInMode ? "#0E7490" : "#6D28D9"),
+                Color.parseColor("#4C3B6E"), 7));
+        }
+        InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+        if (vkbBuiltInMode) {
+            if (imm != null && kbInput != null) imm.hideSoftInputFromWindow(kbInput.getWindowToken(), 0);
+            rebuildVkbRows();
+            enterImmersive();
+        } else if (kbInput != null) {
+            if (gboardLiveMode) resetKbSentinel();
+            kbInput.requestFocus();
+            kbInput.postDelayed(() -> {
+                InputMethodManager im = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (im != null && !vkbBuiltInMode && kbBar != null && kbBar.getVisibility() == View.VISIBLE) {
+                    im.showSoftInput(kbInput, InputMethodManager.SHOW_FORCED);
+                }
+            }, 60);
+        }
+    }
+
+    private void updateKbToggleButtonUi(boolean visible) {
+        if (kbToggleBtnRef == null) return;
+        kbToggleBtnRef.setBackground(pillBg(
+            Color.parseColor(visible ? "#0E7490" : "#251D38"),
+            Color.parseColor("#4C3B6E"), 8));
+    }
+
     private void applyGboardInputMode() {
         if (kbInput == null) return;
         if (gboardLiveMode) {
@@ -1184,13 +1502,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
                 | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD);
             kbInput.setHint("Type with Google Keyboard (live to PC)...");
-            if (kbModeBtnRef != null) kbModeBtnRef.setText("Gboard:Live");
+            if (kbModeBtnRef != null) kbModeBtnRef.setText("Live");
             if (kbSendBtnRef != null) kbSendBtnRef.setText("Enter ↵");
             resetKbSentinel();
         } else {
             kbInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
             kbInput.setHint("Swipe / voice type with Gboard, then tap Send...");
-            if (kbModeBtnRef != null) kbModeBtnRef.setText("Gboard:Box");
+            if (kbModeBtnRef != null) kbModeBtnRef.setText("Box");
             if (kbSendBtnRef != null) kbSendBtnRef.setText("Send ↵");
             kbSuppressWatch = true;
             try { kbInput.setText(""); } finally { kbSuppressWatch = false; }
@@ -1227,13 +1545,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         b.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setMinHeight(0);
-        b.setMinimumHeight(dp(32));
+        b.setMinimumHeight(dp(30));
         b.setMinWidth(0);
         b.setMinimumWidth(0);
-        b.setPadding(dp(2), dp(4), dp(2), dp(4));
+        b.setPadding(dp(1), dp(3), dp(1), dp(3));
         b.setBackground(pillBg(fillColor, Color.parseColor("#4C3B6E"), 7));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(34), weight);
-        lp.setMargins(dp(2), dp(2), dp(2), dp(2));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(32), weight);
+        lp.setMargins(dp(1), dp(2), dp(1), dp(2));
         b.setLayoutParams(lp);
         return b;
     }
@@ -1249,14 +1567,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void showKeyboardBar() {
-        if (kbBar == null || kbInput == null) return;
+        if (kbBar == null) return;
+        if (!hudPinned && !hudHidden) hideHudBarNow();
         kbBar.setVisibility(View.VISIBLE);
-        if (gboardLiveMode) resetKbSentinel();
-        kbInput.requestFocus();
-        kbInput.postDelayed(() -> {
-            InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
-            if (imm != null) imm.showSoftInput(kbInput, InputMethodManager.SHOW_FORCED);
-        }, 60);
+        kbBar.bringToFront();
+        updateKbToggleButtonUi(true);
+        applyKeyboardPanelMode();
     }
 
     private void toggleKeyboardBar() {
@@ -1269,7 +1585,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void hideKeyboardBar() {
+        vkbShift = false;
+        vkbCtrl = false;
+        vkbAlt = false;
+        vkbWin = false;
         if (kbBar != null) kbBar.setVisibility(View.GONE);
+        updateKbToggleButtonUi(false);
         InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
         if (imm != null && kbInput != null) imm.hideSoftInputFromWindow(kbInput.getWindowToken(), 0);
         enterImmersive();
@@ -1429,7 +1750,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (penModeBtnRef != null) penModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
                     if (psToggleBtnRef != null) psToggleBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
                     if (touchModeBtnRef != null) touchModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
-                    if (kbToggleBtnRef != null) kbToggleBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (kbToggleBtnRef != null) kbToggleBtnRef.setVisibility((allowPcControl || allowBotControl) ? View.VISIBLE : View.GONE);
                     if (seatsBtnRef != null) seatsBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
                     if (endGameBtnRef != null) endGameBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
                     if (!allowBotControl && currentTarget.startsWith("emu:")) {
