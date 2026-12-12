@@ -6,9 +6,12 @@ Supports up to 4 simultaneous native Windows Xbox 360 controllers (Player 1..4) 
 - Hardware force-feedback rumble callbacks forwarded straight to each player's phone vibrator
 - Instant 0.1ms virtual seat hot-swap (reset slot without unplugging from Windows!)
 """
+import ctypes
+import gc
 import os
 import threading
 import time
+import weakref
 from pathlib import Path
 
 # Standard XInput button bitmask matching Android NativeConsoleActivity
@@ -100,10 +103,12 @@ class MultiGamepadPool:
             return False
         try:
             pad = self._vg.VX360Gamepad()
-            # Register hardware rumble notification so phone vibrates on hits/goals/explosions
+            # Register hardware rumble notification using a weakref so callbacks never pin the pool
             try:
-                def _on_notif(client, target, large_motor, small_motor, led_number, user_data, _slot=slot):
-                    cb = self._rumble_cb
+                pool_ref = weakref.ref(self)
+                def _on_notif(client, target, large_motor, small_motor, led_number, user_data, _slot=slot, _ref=pool_ref):
+                    inst = _ref()
+                    cb = getattr(inst, '_rumble_cb', None) if inst is not None else None
                     if cb is not None:
                         try:
                             cb(_slot, int(large_motor), int(small_motor))
@@ -158,30 +163,67 @@ class MultiGamepadPool:
         with self._mgmt_lock:
             return self._plug_slot_unlocked(slot)
 
+    def _get_xinput_user_index(self, pad):
+        """Query Windows XInput user index (0..3) assigned to this virtual pad via ViGEmClient."""
+        try:
+            import vgamepad.win.vigem_client as vcli
+            idx = ctypes.c_ulong(0xFFFFFFFF)
+            err = vcli.vigem_target_x360_get_user_index(pad._busp, pad._devicep, ctypes.byref(idx))
+            if err == 0 and idx.value < 4:
+                return int(idx.value)
+        except Exception:
+            pass
+        return -1
+
     def _unplug_slot_unlocked(self, slot):
         pad = self._pads.pop(slot, None)
         if pad is not None:
+            with self._slot_locks[slot]:
+                try:
+                    pad.reset()
+                    pad.update()
+                except Exception:
+                    pass
+                try:
+                    pad.unregister_notification()
+                except Exception:
+                    pass
+                try:
+                    pad.cmp_func = None
+                except Exception:
+                    pass
+                # Explicitly unplug from ViGEmBus immediately — never wait for Python GC/__del__!
+                # Otherwise a stray reference leaves a zombie controller holding XInput Slot 0 hostage.
+                try:
+                    import vgamepad.win.vigem_client as vcli
+                    busp = getattr(pad, '_busp', None)
+                    devp = getattr(pad, '_devicep', None)
+                    if busp and devp:
+                        vcli.vigem_target_remove(busp, devp)
+                except Exception:
+                    pass
+                try:
+                    del pad
+                except Exception:
+                    pass
             try:
-                pad.reset()
-                pad.update()
-            except Exception:
-                pass
-            try:
-                pad.unregister_notification()
-            except Exception:
-                pass
-            try:
-                del pad
+                gc.collect()
             except Exception:
                 pass
         self._last_btns[slot] = 0
 
     def status(self):
         with self._mgmt_lock:
+            user_indices = {}
+            for slot in sorted(self._pads.keys()):
+                idx = self._get_xinput_user_index(self._pads[slot])
+                if idx >= 0:
+                    user_indices[slot] = idx
             return {
                 'mode': self.mode,
                 'xinput_ready': len(self._pads) > 0,
                 'plugged_slots': sorted(self._pads.keys()),
+                'xinput_user_indices': user_indices,
                 'max_slots': self.max_slots,
                 'error': self.error,
                 'driver_installer': find_vigembus_installer(),

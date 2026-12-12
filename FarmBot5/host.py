@@ -123,15 +123,18 @@ def detect_host_wol_info():
 
 
 _GAMEPAD_BRIDGE = None
+_GAMEPAD_BRIDGE_LOCK = threading.Lock()
 
 
 def _gp():
     global _GAMEPAD_BRIDGE
     if _GAMEPAD_BRIDGE is None:
-        if str(HERE) not in sys.path:
-            sys.path.insert(0, str(HERE))
-        import gamepad_bridge
-        _GAMEPAD_BRIDGE = gamepad_bridge.VirtualGamepadBridge()
+        with _GAMEPAD_BRIDGE_LOCK:
+            if _GAMEPAD_BRIDGE is None:
+                if str(HERE) not in sys.path:
+                    sys.path.insert(0, str(HERE))
+                import gamepad_bridge
+                _GAMEPAD_BRIDGE = gamepad_bridge.VirtualGamepadBridge()
     return _GAMEPAD_BRIDGE
 
 
@@ -496,6 +499,7 @@ class Controller:
         from access_sessions import AccessSessions
         self.access = AccessSessions(self.root / 'farmbot5_devices.json', self.load, self.write)
         self._gaming_room = None
+        self._gaming_room_lock = threading.Lock()
         self._session_reports = None
         settings = load_json(self.settings_path, {})
         self.token = settings.get('token') or secrets.token_urlsafe(32)
@@ -610,12 +614,14 @@ class Controller:
 
     def gaming(self):
         if self._gaming_room is None:
-            if str(HERE) not in sys.path:
-                sys.path.insert(0, str(HERE))
-            import gaming_room
-            self._gaming_room = gaming_room.GamingRoomManager(
-                self.root, self.load, self.write, _gp().pool, lambda: _fc().list_monitors(),
-            )
+            with self._gaming_room_lock:
+                if self._gaming_room is None:
+                    if str(HERE) not in sys.path:
+                        sys.path.insert(0, str(HERE))
+                    import gaming_room
+                    self._gaming_room = gaming_room.GamingRoomManager(
+                        self.root, self.load, self.write, _gp().pool, lambda: _fc().list_monitors(),
+                    )
         return self._gaming_room
 
     def p2p(self):

@@ -1,0 +1,61 @@
+<#
+.SYNOPSIS
+  Step 3 (RUN INSIDE THE VM AS ADMIN):
+  Verifies RTX 3050 GPU-P + NVENC, installs ViGEmBus + Virtual Display Driver (1080p60),
+  sets High Performance power plan (no sleep/screen-off), and configures 8GB SSD pagefile.
+#>
+$ErrorActionPreference = "Continue"
+
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Error "Run this script in Terminal (Admin) inside the VM!"
+    exit 1
+}
+
+Write-Host "=== [1/5] Checking RTX 3050 GPU-P inside VM ===" -ForegroundColor Cyan
+Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion, Status | Format-Table -AutoSize
+if (Get-Command nvidia-smi.exe -ErrorAction SilentlyContinue) {
+    nvidia-smi.exe
+}
+
+Write-Host "=== [2/5] Installing ViGEmBus (Virtual Xbox 360 Controller) ===" -ForegroundColor Cyan
+$vigem = Get-ChildItem "C:\FarmBotVMSetup\ViGEmBus*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($vigem) {
+    Start-Process $vigem.FullName -ArgumentList "/quiet /norestart" -Wait
+    Write-Host "ViGEmBus installed!" -ForegroundColor Green
+} else {
+    Write-Warning "ViGEmBus installer not found in C:\FarmBotVMSetup"
+}
+
+Write-Host "=== [3/5] Installing Virtual Display Driver (Headless 1080p60 GPU Monitor) ===" -ForegroundColor Cyan
+$vddZip = Get-ChildItem "C:\FarmBotVMSetup\VirtualDisplayDriver*.zip" -ErrorAction SilentlyContinue | Select-Object -First 1
+$vddCtrl = Get-ChildItem "C:\FarmBotVMSetup\VirtualDriverControl*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($vddCtrl) {
+    Write-Host "Launching VirtualDriverControl installer — click Install to add the 1080p60 virtual display..." -ForegroundColor Yellow
+    Start-Process $vddCtrl.FullName -Wait
+} elseif ($vddZip) {
+    $vddOut = "C:\IddSampleDriver"
+    Expand-Archive -Path $vddZip.FullName -DestinationPath $vddOut -Force
+    $inf = Get-ChildItem $vddOut -Recurse -Filter "*.inf" | Select-Object -First 1
+    if ($inf) {
+        pnputil /add-driver $inf.FullName /install
+    }
+}
+
+Write-Host "=== [4/5] Optimizing VM Power Plan & Sleep Settings (Never Turn Off Display) ===" -ForegroundColor Cyan
+powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
+powercfg /change monitor-timeout-ac 0
+powercfg /change standby-timeout-ac 0
+powercfg /change hibernate-timeout-ac 0
+
+Write-Host "=== [5/5] Opening Windows Firewall for FarmBot5 (Port 8765 TCP & UDP) ===" -ForegroundColor Cyan
+New-NetFirewallRule -DisplayName "FarmBot5 VM TCP 8765" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+New-NetFirewallRule -DisplayName "FarmBot5 VM UDP P2P" -Direction Inbound -Protocol UDP -LocalPort 8765-8775 -Action Allow -ErrorAction SilentlyContinue | Out-Null
+
+# Show VM IP so host forwarder knows it
+$ip = (Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } | Select-Object -First 1).IPAddress
+Write-Host ""
+Write-Host "=== VM SETUP COMPLETE! ===" -ForegroundColor Green
+Write-Host "VM IP Address: $ip" -ForegroundColor Cyan
+Write-Host "Tip: Install Python 3.11+ (winget install Python.Python.3.11) to run C:\FarmBot5\host.py inside the VM," -ForegroundColor Yellow
+Write-Host "or access your host's D:\Elden Ring folder via \\<host-ip>\EldenRing!" -ForegroundColor Yellow

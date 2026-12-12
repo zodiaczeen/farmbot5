@@ -1854,6 +1854,51 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertIn('installed', vdd)
         self.assertIn('recommended_driver_url', vdd)
 
+    def test_gamepad_singleton_threadsafe_and_explicit_vigem_unplug(self):
+        """Concurrent _gp() calls return one singleton, and _unplug_slot_unlocked explicitly removes ViGEm targets."""
+        import concurrent.futures
+        import gamepad_bridge as gb
+
+        # 1. Verify _gp() double-checked locking returns identical singleton across concurrent threads
+        orig_gp = host._GAMEPAD_BRIDGE
+        try:
+            host._GAMEPAD_BRIDGE = None
+            with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(lambda _: host._gp(), range(16)))
+            first = results[0]
+            for r in results:
+                self.assertIs(r, first)
+        finally:
+            host._GAMEPAD_BRIDGE = orig_gp
+
+        # 2. Verify _unplug_slot_unlocked clears cmp_func and explicitly calls vigem_target_remove even if pad is still referenced
+        pool = gb.MultiGamepadPool(max_slots=2)
+        removed = []
+
+        class _FakePad:
+            def __init__(self):
+                self._busp = 111
+                self._devicep = 222
+                self.cmp_func = object()
+                self.unregistered = False
+                self.reset_called = False
+            def reset(self): self.reset_called = True
+            def update(self): pass
+            def unregister_notification(self): self.unregistered = True
+
+        fake_pad = _FakePad()
+        pool._pads[1] = fake_pad
+        fake_vcli = mock.MagicMock()
+        fake_vcli.vigem_target_remove.side_effect = lambda b, d: removed.append((b, d))
+        with mock.patch.dict(sys.modules, {'vgamepad': mock.MagicMock(), 'vgamepad.win': mock.MagicMock(), 'vgamepad.win.vigem_client': fake_vcli}):
+            pool.unplug_all()
+
+        self.assertTrue(fake_pad.reset_called)
+        self.assertTrue(fake_pad.unregistered)
+        self.assertIsNone(fake_pad.cmp_func)
+        self.assertEqual(removed, [(111, 222)])
+        self.assertEqual(pool._pads, {})
+
 
 if __name__ == '__main__':
     unittest.main()
