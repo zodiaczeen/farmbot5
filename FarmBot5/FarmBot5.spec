@@ -5,7 +5,7 @@ from pathlib import Path
 bin_dir = Path(SPECPATH) / 'bin'
 media_binaries = [
     (str(bin_dir / name), 'bin')
-    for name in ('go2rtc.exe', 'ffmpeg.exe', 'cloudflared.exe')
+    for name in ('go2rtc.exe', 'ffmpeg.exe', 'cloudflared.exe', 'farmbot7_nvenc.exe')
     if (bin_dir / name).is_file()
 ]
 
@@ -26,6 +26,7 @@ a = Analysis(
         ('wgc_capture.py', '.'),
         ('fast_touch.py', '.'),
         ('h264_streamer.py', '.'),
+        ('native_nvenc_encoder.py', '.'),
         ('gaming_room.py', '.'),
         ('game_catalog.py', '.'),
         ('session_report.py', '.'),

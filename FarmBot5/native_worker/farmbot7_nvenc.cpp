@@ -1,0 +1,906 @@
+// FarmBot 7 Dedicated Native C++ D3D11 Capture + GPU Scale + Native NVENC Worker
+//
+// Zero Python pixel copies, zero cv2.cvtColor, zero FFmpeg stdin pipe!
+// - Same-adapter monitors (e.g. RTX HDMI Monitor 2): 100% GPU-to-GPU zero-copy
+//   DXGI Desktop Duplication -> D3D11 GPU shader scale -> Native nvEncodeAPI64.dll!
+// - Cross-adapter Optimus monitors (e.g. Intel UHD Laptop Screen): Direct DXGI
+//   staging -> RTX D3D11 dynamic upload -> Native NVENC (zero Python/NumPy/FFmpeg overhead).
+// - True 0-restart instant on-demand IDR keyframes via stdin JSON {"cmd":"idr"}.
+// - Live bitrate reconfiguration via stdin JSON {"cmd":"bitrate","kbps":N}.
+//
+// Build (LLVM-MinGW x86_64):
+//   x86_64-w64-mingw32-clang++ -O3 -std=c++17 farmbot7_nvenc.cpp -o ../bin/farmbot7_nvenc.exe ^
+//       -Ithird_party -ld3d11 -ldxgi -ld3dcompiler -lwinmm -luser32 -static-libgcc -static-libstdc++
+
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#define _WIN32_WINNT 0x0A00
+#include <windows.h>
+#include <mmsystem.h>
+#include <d3d11.h>
+#include <dxgi1_2.h>
+#include <d3dcompiler.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <io.h>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "nvEncodeAPI.h"
+
+using Microsoft::WRL::ComPtr;
+
+// -------------------- Helpers --------------------
+
+static int64_t now_us() {
+    static LARGE_INTEGER freq = []() {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        return f;
+    }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return (c.QuadPart * 1000000LL) / freq.QuadPart;
+}
+
+static std::string wide_to_utf8(const wchar_t* ws) {
+    if (!ws || !ws[0]) return "";
+    int len = WideCharToMultiByte(CP_UTF8, 0, ws, -1, nullptr, 0, nullptr, nullptr);
+    if (len <= 1) return "";
+    std::string out(len - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws, -1, &out[0], len, nullptr, nullptr);
+    return out;
+}
+
+static std::string json_escape(const std::string& s) {
+    std::string o;
+    o.reserve(s.size() + 8);
+    for (unsigned char c : s) {
+        if (c == '\\') o += "\\\\";
+        else if (c == '"') o += "\\\"";
+        else if (c >= 0x20) o.push_back((char)c);
+    }
+    return o;
+}
+
+static std::mutex g_stderr_mtx;
+static void emit_json(const std::string& line) {
+    std::lock_guard<std::mutex> lk(g_stderr_mtx);
+    std::fwrite(line.data(), 1, line.size(), stderr);
+    std::fwrite("\n", 1, 1, stderr);
+    std::fflush(stderr);
+}
+
+static void emit_error(const std::string& msg) {
+    emit_json(std::string("{\"type\":\"error\",\"error\":\"") + json_escape(msg) + "\"}");
+}
+
+// Write one framed Access Unit to binary stdout:
+//   [4B len][1B flags][4B pts_ms][2B cap_10us][2B enc_10us][payload...]
+static bool write_au_packet(const uint8_t* data, uint32_t len, uint8_t flags,
+                            uint32_t pts_ms, uint16_t cap_10us, uint16_t enc_10us) {
+    uint8_t hdr[13];
+    hdr[0] = (uint8_t)((len >> 24) & 0xFF);
+    hdr[1] = (uint8_t)((len >> 16) & 0xFF);
+    hdr[2] = (uint8_t)((len >> 8) & 0xFF);
+    hdr[3] = (uint8_t)(len & 0xFF);
+    hdr[4] = flags;
+    hdr[5] = (uint8_t)((pts_ms >> 24) & 0xFF);
+    hdr[6] = (uint8_t)((pts_ms >> 16) & 0xFF);
+    hdr[7] = (uint8_t)((pts_ms >> 8) & 0xFF);
+    hdr[8] = (uint8_t)(pts_ms & 0xFF);
+    hdr[9] = (uint8_t)((cap_10us >> 8) & 0xFF);
+    hdr[10] = (uint8_t)(cap_10us & 0xFF);
+    hdr[11] = (uint8_t)((enc_10us >> 8) & 0xFF);
+    hdr[12] = (uint8_t)(enc_10us & 0xFF);
+
+    if (std::fwrite(hdr, 1, sizeof(hdr), stdout) != sizeof(hdr)) return false;
+    if (len > 0 && std::fwrite(data, 1, len, stdout) != len) return false;
+    std::fflush(stdout);
+    return true;
+}
+
+// -------------------- Monitor Enumeration (matches fast_capture.list_monitors order) --------------------
+
+struct MonitorDesc {
+    std::wstring deviceName;
+    RECT rect{};
+    bool primary = false;
+};
+
+static BOOL CALLBACK enum_mon_cb(HMONITOR hMon, HDC, LPRECT, LPARAM lParam) {
+    auto* list = reinterpret_cast<std::vector<MonitorDesc>*>(lParam);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hMon, &mi)) {
+        MonitorDesc d;
+        d.deviceName = mi.szDevice;
+        d.rect = mi.rcMonitor;
+        d.primary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        list->push_back(d);
+    }
+    return TRUE;
+}
+
+static std::vector<MonitorDesc> list_win32_monitors() {
+    std::vector<MonitorDesc> mons;
+    EnumDisplayMonitors(nullptr, nullptr, enum_mon_cb, reinterpret_cast<LPARAM>(&mons));
+    // Sort primary first, then by x,y (matching fast_capture.py ordering!)
+    std::vector<MonitorDesc> sorted;
+    for (auto& m : mons) if (m.primary) sorted.push_back(m);
+    for (auto& m : mons) if (!m.primary) sorted.push_back(m);
+    return sorted;
+}
+
+// -------------------- D3D11 GPU Bilinear Scaler Shader --------------------
+
+static const char* kScaleVS = R"(
+struct VSOut { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+VSOut main(uint vid : SV_VertexID) {
+    VSOut o;
+    float2 p = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? -3.0 : 1.0);
+    o.pos = float4(p, 0.0, 1.0);
+    o.uv  = float2((p.x + 1.0) * 0.5, (1.0 - p.y) * 0.5);
+    return o;
+}
+)";
+
+static const char* kScalePS = R"(
+Texture2D srcTex : register(t0);
+SamplerState linSamp : register(s0);
+float4 main(float4 pos : SV_Position, float2 uv : TEXCOORD0) : SV_Target {
+    return srcTex.Sample(linSamp, uv);
+}
+)";
+
+struct GpuScaler {
+    ComPtr<ID3D11VertexShader> vs;
+    ComPtr<ID3D11PixelShader> ps;
+    ComPtr<ID3D11SamplerState> samp;
+    bool ready = false;
+
+    bool init(ID3D11Device* dev) {
+        ComPtr<ID3DBlob> vsBlob, psBlob, err;
+        if (FAILED(D3DCompile(kScaleVS, std::strlen(kScaleVS), nullptr, nullptr, nullptr,
+                              "main", "vs_5_0", 0, 0, &vsBlob, &err))) return false;
+        if (FAILED(D3DCompile(kScalePS, std::strlen(kScalePS), nullptr, nullptr, nullptr,
+                              "main", "ps_5_0", 0, 0, &psBlob, &err))) return false;
+        if (FAILED(dev->CreateVertexShader(vsBlob->GetBufferPointer(), vsBlob->GetBufferSize(), nullptr, &vs))) return false;
+        if (FAILED(dev->CreatePixelShader(psBlob->GetBufferPointer(), psBlob->GetBufferSize(), nullptr, &ps))) return false;
+        D3D11_SAMPLER_DESC sd{};
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        if (FAILED(dev->CreateSamplerState(&sd, &samp))) return false;
+        ready = true;
+        return true;
+    }
+
+    bool blit(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+              ID3D11Texture2D* src, ID3D11Texture2D* dst, int dstW, int dstH) {
+        if (!ready || !src || !dst) return false;
+        ComPtr<ID3D11ShaderResourceView> srv;
+        ComPtr<ID3D11RenderTargetView> rtv;
+        if (FAILED(dev->CreateShaderResourceView(src, nullptr, &srv))) return false;
+        if (FAILED(dev->CreateRenderTargetView(dst, nullptr, &rtv))) return false;
+        D3D11_VIEWPORT vp{};
+        vp.Width = (float)dstW;
+        vp.Height = (float)dstH;
+        vp.MaxDepth = 1.0f;
+        ctx->RSSetViewports(1, &vp);
+        ID3D11RenderTargetView* rtvs[1] = { rtv.Get() };
+        ctx->OMSetRenderTargets(1, rtvs, nullptr);
+        ctx->IASetInputLayout(nullptr);
+        ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        ctx->VSSetShader(vs.Get(), nullptr, 0);
+        ctx->PSSetShader(ps.Get(), nullptr, 0);
+        ID3D11ShaderResourceView* srvs[1] = { srv.Get() };
+        ID3D11SamplerState* samps[1] = { samp.Get() };
+        ctx->PSSetShaderResources(0, 1, srvs);
+        ctx->PSSetSamplers(0, 1, samps);
+        ctx->Draw(3, 0);
+        ID3D11ShaderResourceView* nullSrv[1] = { nullptr };
+        ctx->PSSetShaderResources(0, 1, nullSrv);
+        ID3D11RenderTargetView* nullRtv[1] = { nullptr };
+        ctx->OMSetRenderTargets(1, nullRtv, nullptr);
+        return true;
+    }
+};
+
+// -------------------- Native NVENC Wrapper (Dynamic nvEncodeAPI64.dll) --------------------
+
+typedef NVENCSTATUS (NVENCAPI* PFN_NvEncodeAPICreateInstance)(NV_ENCODE_API_FUNCTION_LIST*);
+typedef NVENCSTATUS (NVENCAPI* PFN_NvEncodeAPIGetMaxSupportedVersion)(uint32_t*);
+
+struct NvencSession {
+    HMODULE dll = nullptr;
+    NV_ENCODE_API_FUNCTION_LIST fn{};
+    void* encoder = nullptr;
+    GUID codecGuid{};
+    GUID presetGuid{};
+    NV_ENC_INITIALIZE_PARAMS initParams{};
+    NV_ENC_CONFIG encConfig{};
+    NV_ENC_OUTPUT_PTR bitstreamBuf = nullptr;
+    bool isHevc = false;
+    int width = 1920;
+    int height = 1080;
+    int fps = 60;
+    int bitrateKbps = 12000;
+
+    static constexpr int kRingSize = 3;
+    ComPtr<ID3D11Texture2D> ringTex[kRingSize];
+    NV_ENC_REGISTERED_PTR ringReg[kRingSize]{};
+
+    bool init(ID3D11Device* dev, int w, int h, int targetFps, int kbps, bool hevc, int gop, bool isLan) {
+        width = w;
+        height = h;
+        fps = targetFps;
+        bitrateKbps = kbps;
+        isHevc = hevc;
+
+        dll = LoadLibraryW(L"nvEncodeAPI64.dll");
+        if (!dll) {
+            emit_error("nvEncodeAPI64.dll not found");
+            return false;
+        }
+        auto createFn = reinterpret_cast<PFN_NvEncodeAPICreateInstance>(
+            GetProcAddress(dll, "NvEncodeAPICreateInstance"));
+        if (!createFn) {
+            emit_error("NvEncodeAPICreateInstance symbol missing");
+            return false;
+        }
+        std::memset(&fn, 0, sizeof(fn));
+        fn.version = NV_ENCODE_API_FUNCTION_LIST_VER;
+        NVENCSTATUS st = createFn(&fn);
+        if (st != NV_ENC_SUCCESS) {
+            emit_error("NvEncodeAPICreateInstance failed status=" + std::to_string((int)st));
+            return false;
+        }
+
+        NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS openParams{};
+        openParams.version = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER;
+        openParams.deviceType = NV_ENC_DEVICE_TYPE_DIRECTX;
+        openParams.device = dev;
+        openParams.apiVersion = NVENCAPI_VERSION;
+        st = fn.nvEncOpenEncodeSessionEx(&openParams, &encoder);
+        if (st != NV_ENC_SUCCESS) {
+            emit_error("nvEncOpenEncodeSessionEx failed status=" + std::to_string((int)st));
+            return false;
+        }
+
+        codecGuid = isHevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+        presetGuid = NV_ENC_PRESET_P1_GUID;
+
+        NV_ENC_PRESET_CONFIG presetCfg{};
+        presetCfg.version = NV_ENC_PRESET_CONFIG_VER;
+        presetCfg.presetCfg.version = NV_ENC_CONFIG_VER;
+        st = fn.nvEncGetEncodePresetConfigEx(
+            encoder, codecGuid, presetGuid, NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &presetCfg);
+        if (st != NV_ENC_SUCCESS) {
+            emit_error("nvEncGetEncodePresetConfigEx failed status=" + std::to_string((int)st));
+            return false;
+        }
+
+        encConfig = presetCfg.presetCfg;
+        encConfig.version = NV_ENC_CONFIG_VER;
+        encConfig.gopLength = (uint32_t)(gop > 0 ? gop : NVENC_INFINITE_GOPLENGTH);
+        encConfig.frameIntervalP = 1; // Zero B-frames!
+        encConfig.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+        encConfig.rcParams.averageBitRate = (uint32_t)kbps * 1000U;
+        encConfig.rcParams.maxBitRate = (uint32_t)kbps * 1000U;
+        uint32_t singleFrameBits = ((uint32_t)kbps * 1000U) / (uint32_t)(fps > 0 ? fps : 60);
+        encConfig.rcParams.vbvBufferSize = singleFrameBits * (isLan ? 2U : 1U);
+        encConfig.rcParams.vbvInitialDelay = encConfig.rcParams.vbvBufferSize;
+        encConfig.rcParams.zeroReorderDelay = 1;
+        encConfig.rcParams.lowDelayKeyFrameScale = 1;
+
+        if (isHevc) {
+            encConfig.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+            encConfig.encodeCodecConfig.hevcConfig.idrPeriod = encConfig.gopLength;
+            encConfig.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
+            encConfig.encodeCodecConfig.hevcConfig.outputAUD = 1;
+            encConfig.encodeCodecConfig.hevcConfig.chromaFormatIDC = 1;
+        } else {
+            encConfig.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+            encConfig.encodeCodecConfig.h264Config.idrPeriod = encConfig.gopLength;
+            encConfig.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
+            encConfig.encodeCodecConfig.h264Config.outputAUD = 1;
+            encConfig.encodeCodecConfig.h264Config.chromaFormatIDC = 1;
+        }
+
+        std::memset(&initParams, 0, sizeof(initParams));
+        initParams.version = NV_ENC_INITIALIZE_PARAMS_VER;
+        initParams.encodeGUID = codecGuid;
+        initParams.presetGUID = presetGuid;
+        initParams.tuningInfo = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        initParams.encodeWidth = (uint32_t)width;
+        initParams.encodeHeight = (uint32_t)height;
+        initParams.darWidth = (uint32_t)width;
+        initParams.darHeight = (uint32_t)height;
+        initParams.frameRateNum = (uint32_t)fps;
+        initParams.frameRateDen = 1;
+        initParams.enablePTD = 1;
+        initParams.encodeConfig = &encConfig;
+        initParams.maxEncodeWidth = (uint32_t)width;
+        initParams.maxEncodeHeight = (uint32_t)height;
+
+        st = fn.nvEncInitializeEncoder(encoder, &initParams);
+        if (st != NV_ENC_SUCCESS) {
+            emit_error("nvEncInitializeEncoder failed status=" + std::to_string((int)st));
+            return false;
+        }
+
+        NV_ENC_CREATE_BITSTREAM_BUFFER bsParams{};
+        bsParams.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+        st = fn.nvEncCreateBitstreamBuffer(encoder, &bsParams);
+        if (st != NV_ENC_SUCCESS) {
+            emit_error("nvEncCreateBitstreamBuffer failed status=" + std::to_string((int)st));
+            return false;
+        }
+        bitstreamBuf = bsParams.bitstreamBuffer;
+
+        // Allocate & pre-register bounded 3-surface GPU ring (BGRA -> NV_ENC_BUFFER_FORMAT_ARGB)
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)width;
+        td.Height = (UINT)height;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+        for (int i = 0; i < kRingSize; ++i) {
+            if (FAILED(dev->CreateTexture2D(&td, nullptr, &ringTex[i]))) {
+                emit_error("Failed creating NVENC GPU surface ring");
+                return false;
+            }
+            NV_ENC_REGISTER_RESOURCE reg{};
+            reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+            reg.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+            reg.width = (uint32_t)width;
+            reg.height = (uint32_t)height;
+            reg.resourceToRegister = ringTex[i].Get();
+            reg.bufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
+            reg.bufferUsage = NV_ENC_INPUT_IMAGE;
+            st = fn.nvEncRegisterResource(encoder, &reg);
+            if (st != NV_ENC_SUCCESS) {
+                emit_error("nvEncRegisterResource failed status=" + std::to_string((int)st));
+                return false;
+            }
+            ringReg[i] = reg.registeredResource;
+        }
+        return true;
+    }
+
+    bool reconfigure_bitrate(int newKbps, bool isLan) {
+        if (!encoder || newKbps < 300 || newKbps > 60000) return false;
+        bitrateKbps = newKbps;
+        encConfig.rcParams.averageBitRate = (uint32_t)newKbps * 1000U;
+        encConfig.rcParams.maxBitRate = (uint32_t)newKbps * 1000U;
+        uint32_t singleFrameBits = ((uint32_t)newKbps * 1000U) / (uint32_t)(fps > 0 ? fps : 60);
+        encConfig.rcParams.vbvBufferSize = singleFrameBits * (isLan ? 2U : 1U);
+        encConfig.rcParams.vbvInitialDelay = encConfig.rcParams.vbvBufferSize;
+        NV_ENC_RECONFIGURE_PARAMS rc{};
+        rc.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        rc.reInitEncodeParams = initParams;
+        rc.reInitEncodeParams.encodeConfig = &encConfig;
+        rc.forceIDR = 0;
+        return fn.nvEncReconfigureEncoder(encoder, &rc) == NV_ENC_SUCCESS;
+    }
+
+    bool encode_slot(int slotIdx, uint64_t ptsUs, bool forceIdr,
+                     std::vector<uint8_t>& outBytes, bool& outIsKey) {
+        outBytes.clear();
+        outIsKey = false;
+        NV_ENC_MAP_INPUT_RESOURCE mapRes{};
+        mapRes.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
+        mapRes.registeredResource = ringReg[slotIdx];
+        if (fn.nvEncMapInputResource(encoder, &mapRes) != NV_ENC_SUCCESS) return false;
+
+        NV_ENC_PIC_PARAMS pic{};
+        pic.version = NV_ENC_PIC_PARAMS_VER;
+        pic.inputWidth = (uint32_t)width;
+        pic.inputHeight = (uint32_t)height;
+        pic.inputPitch = (uint32_t)width;
+        pic.inputBuffer = mapRes.mappedResource;
+        pic.outputBitstream = bitstreamBuf;
+        pic.bufferFmt = mapRes.mappedBufferFmt;
+        pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        pic.inputTimeStamp = ptsUs;
+        if (forceIdr) {
+            pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+        }
+        NVENCSTATUS st = fn.nvEncEncodePicture(encoder, &pic);
+        if (st == NV_ENC_SUCCESS) {
+            NV_ENC_LOCK_BITSTREAM lockBs{};
+            lockBs.version = NV_ENC_LOCK_BITSTREAM_VER;
+            lockBs.outputBitstream = bitstreamBuf;
+            if (fn.nvEncLockBitstream(encoder, &lockBs) == NV_ENC_SUCCESS) {
+                outIsKey = (lockBs.pictureType == NV_ENC_PIC_TYPE_IDR || lockBs.pictureType == NV_ENC_PIC_TYPE_I);
+                if (lockBs.bitstreamSizeInBytes > 0 && lockBs.bitstreamBufferPtr) {
+                    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(lockBs.bitstreamBufferPtr);
+                    outBytes.assign(ptr, ptr + lockBs.bitstreamSizeInBytes);
+                }
+                fn.nvEncUnlockBitstream(encoder, bitstreamBuf);
+            }
+        }
+        fn.nvEncUnmapInputResource(encoder, mapRes.mappedResource);
+        return st == NV_ENC_SUCCESS && !outBytes.empty();
+    }
+
+    void close() {
+        if (encoder) {
+            for (int i = 0; i < kRingSize; ++i) {
+                if (ringReg[i]) {
+                    fn.nvEncUnregisterResource(encoder, ringReg[i]);
+                    ringReg[i] = nullptr;
+                }
+                ringTex[i].Reset();
+            }
+            if (bitstreamBuf) {
+                fn.nvEncDestroyBitstreamBuffer(encoder, bitstreamBuf);
+                bitstreamBuf = nullptr;
+            }
+            fn.nvEncDestroyEncoder(encoder);
+            encoder = nullptr;
+        }
+        if (dll) {
+            FreeLibrary(dll);
+            dll = nullptr;
+        }
+    }
+};
+
+// -------------------- DXGI Capture (Same-Adapter Zero-Copy OR Cross-Adapter Staging) --------------------
+
+struct CapturePipeline {
+    ComPtr<ID3D11Device> capDev;
+    ComPtr<ID3D11DeviceContext> capCtx;
+    ComPtr<IDXGIOutputDuplication> dupl;
+    ComPtr<ID3D11Texture2D> lastCapTex;      // On capDev (last valid frame for static repeats)
+    ComPtr<ID3D11Texture2D> stagingRead;     // Only used when cross-adapter (Intel -> RTX)
+    ComPtr<ID3D11Texture2D> rtxUploadTex;    // Only used when cross-adapter (on rtxDev)
+    bool sameAdapter = false;
+    bool hasValidFrame = false;
+    int srcW = 0;
+    int srcH = 0;
+    std::string capAdapterName;
+    std::wstring targetDeviceName;
+
+    bool attach(ID3D11Device* rtxDev, ID3D11DeviceContext* rtxCtx,
+                const LUID& rtxLuid, const std::wstring& devName) {
+        targetDeviceName = devName;
+        dupl.Reset();
+        lastCapTex.Reset();
+        stagingRead.Reset();
+        rtxUploadTex.Reset();
+        hasValidFrame = false;
+
+        ComPtr<IDXGIFactory1> fac;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) return false;
+
+        ComPtr<IDXGIAdapter1> foundAdapter;
+        ComPtr<IDXGIOutput> foundOutput;
+        DXGI_ADAPTER_DESC1 foundDesc{};
+
+        for (UINT ai = 0; ; ++ai) {
+            ComPtr<IDXGIAdapter1> ad;
+            if (fac->EnumAdapters1(ai, &ad) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 desc{};
+            ad->GetDesc1(&desc);
+            for (UINT oi = 0; ; ++oi) {
+                ComPtr<IDXGIOutput> out;
+                if (ad->EnumOutputs(oi, &out) == DXGI_ERROR_NOT_FOUND) break;
+                DXGI_OUTPUT_DESC od{};
+                out->GetDesc(&od);
+                if (devName.empty() || _wcsicmp(od.DeviceName, devName.c_str()) == 0) {
+                    foundAdapter = ad;
+                    foundOutput = out;
+                    foundDesc = desc;
+                    break;
+                }
+            }
+            if (foundOutput) break;
+        }
+        if (!foundOutput) return false;
+
+        capAdapterName = wide_to_utf8(foundDesc.Description);
+        sameAdapter = (foundDesc.AdapterLuid.LowPart == rtxLuid.LowPart &&
+                       foundDesc.AdapterLuid.HighPart == rtxLuid.HighPart);
+
+        if (sameAdapter) {
+            capDev = rtxDev;
+            capCtx = rtxCtx;
+        } else {
+            D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+            UINT flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+            if (FAILED(D3D11CreateDevice(foundAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                         flags, &fl, 1, D3D11_SDK_VERSION, &capDev, nullptr, &capCtx))) {
+                return false;
+            }
+        }
+
+        ComPtr<IDXGIOutput1> out1;
+        if (FAILED(foundOutput.As(&out1))) return false;
+        HRESULT hr = out1->DuplicateOutput(capDev.Get(), &dupl);
+        if (FAILED(hr)) {
+            return false;
+        }
+        DXGI_OUTDUPL_DESC dd{};
+        dupl->GetDesc(&dd);
+        srcW = (int)dd.ModeDesc.Width;
+        srcH = (int)dd.ModeDesc.Height;
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)srcW;
+        td.Height = (UINT)srcH;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(capDev->CreateTexture2D(&td, nullptr, &lastCapTex))) return false;
+
+        if (!sameAdapter) {
+            D3D11_TEXTURE2D_DESC st{};
+            st = td;
+            st.Usage = D3D11_USAGE_STAGING;
+            st.BindFlags = 0;
+            st.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (FAILED(capDev->CreateTexture2D(&st, nullptr, &stagingRead))) return false;
+
+            D3D11_TEXTURE2D_DESC up{};
+            up = td;
+            up.Usage = D3D11_USAGE_DYNAMIC;
+            up.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            up.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+            if (FAILED(rtxDev->CreateTexture2D(&up, nullptr, &rtxUploadTex))) return false;
+        }
+        return true;
+    }
+
+    // Grab latest desktop texture onto rtxDev target slot (returns: 1=fresh, 0=repeat, -1=need_reattach)
+    int grab_to_rtx(ID3D11Device* rtxDev, ID3D11DeviceContext* rtxCtx, GpuScaler& scaler,
+                    ID3D11Texture2D* nvencDst, int dstW, int dstH, UINT timeoutMs) {
+        if (!dupl) return -1;
+        ComPtr<IDXGIResource> res;
+        DXGI_OUTDUPL_FRAME_INFO fi{};
+        HRESULT hr = dupl->AcquireNextFrame(timeoutMs, &fi, &res);
+        bool fresh = false;
+        if (hr == S_OK) {
+            ComPtr<ID3D11Texture2D> frameTex;
+            if (SUCCEEDED(res.As(&frameTex))) {
+                capCtx->CopyResource(lastCapTex.Get(), frameTex.Get());
+                hasValidFrame = true;
+                fresh = (fi.LastPresentTime.QuadPart != 0 || fi.AccumulatedFrames > 0);
+            }
+            dupl->ReleaseFrame();
+        } else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
+            if (!hasValidFrame) return 0;
+            fresh = false;
+        } else {
+            // Access lost / mode change -> signal reattach
+            dupl.Reset();
+            return -1;
+        }
+
+        if (!hasValidFrame) return 0;
+
+        if (sameAdapter) {
+            // 100% ZERO-COPY GPU PATH!
+            if (srcW == dstW && srcH == dstH) {
+                rtxCtx->CopyResource(nvencDst, lastCapTex.Get());
+            } else {
+                scaler.blit(rtxDev, rtxCtx, lastCapTex.Get(), nvencDst, dstW, dstH);
+            }
+        } else {
+            // Cross-adapter Optimus path: only copy pixels when a fresh frame arrived!
+            if (fresh) {
+                capCtx->CopyResource(stagingRead.Get(), lastCapTex.Get());
+                D3D11_MAPPED_SUBRESOURCE srcMap{}, dstMap{};
+                if (SUCCEEDED(capCtx->Map(stagingRead.Get(), 0, D3D11_MAP_READ, 0, &srcMap))) {
+                    if (SUCCEEDED(rtxCtx->Map(rtxUploadTex.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &dstMap))) {
+                        const uint8_t* sp = reinterpret_cast<const uint8_t*>(srcMap.pData);
+                        uint8_t* dp = reinterpret_cast<uint8_t*>(dstMap.pData);
+                        const size_t rowBytes = (size_t)srcW * 4;
+                        if (srcMap.RowPitch == dstMap.RowPitch) {
+                            std::memcpy(dp, sp, (size_t)srcMap.RowPitch * (size_t)srcH);
+                        } else {
+                            for (int y = 0; y < srcH; ++y) {
+                                std::memcpy(dp + (size_t)y * dstMap.RowPitch,
+                                            sp + (size_t)y * srcMap.RowPitch, rowBytes);
+                            }
+                        }
+                        rtxCtx->Unmap(rtxUploadTex.Get(), 0);
+                    }
+                    capCtx->Unmap(stagingRead.Get(), 0);
+                }
+            }
+            if (srcW == dstW && srcH == dstH) {
+                rtxCtx->CopyResource(nvencDst, rtxUploadTex.Get());
+            } else {
+                scaler.blit(rtxDev, rtxCtx, rtxUploadTex.Get(), nvencDst, dstW, dstH);
+            }
+        }
+        return fresh ? 1 : 0;
+    }
+};
+
+// -------------------- Main --------------------
+
+static std::atomic<bool> g_stop{false};
+static std::atomic<bool> g_force_idr{false};
+static std::atomic<int64_t> g_idr_req_us{0};
+static std::atomic<int> g_pending_bitrate{0};
+
+static void stdin_control_thread() {
+    std::string line;
+    while (!g_stop.load() && std::getline(std::cin, line)) {
+        if (line.find("\"stop\"") != std::string::npos) {
+            g_stop.store(true);
+            break;
+        }
+        if (line.find("\"idr\"") != std::string::npos) {
+            g_idr_req_us.store(now_us());
+            g_force_idr.store(true);
+        }
+        auto pos = line.find("\"kbps\"");
+        if (pos != std::string::npos) {
+            auto colon = line.find(':', pos);
+            if (colon != std::string::npos) {
+                int val = std::atoi(line.c_str() + colon + 1);
+                if (val >= 300 && val <= 60000) g_pending_bitrate.store(val);
+            }
+        }
+    }
+    // EOF on stdin (parent closed pipe) -> clean exit!
+    g_stop.store(true);
+}
+
+int main(int argc, char** argv) {
+    if (auto u32 = GetModuleHandleW(L"user32.dll")) {
+        using PFN_SetDpi = BOOL (WINAPI*)(HANDLE);
+        if (auto fnDpi = reinterpret_cast<PFN_SetDpi>(GetProcAddress(u32, "SetProcessDpiAwarenessContext"))) {
+            fnDpi(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
+        }
+    }
+    timeBeginPeriod(1);
+    _setmode(_fileno(stdout), _O_BINARY);
+
+    int monitorIdx = 0;
+    std::wstring explicitDevice;
+    int width = 1920;
+    int height = 1080;
+    int fps = 60;
+    int bitrateKbps = 12000;
+    int gop = 60;
+    bool isHevc = true;
+    bool isLan = true;
+
+    for (int i = 1; i + 1 < argc; i += 2) {
+        std::string k = argv[i];
+        std::string v = argv[i + 1];
+        if (k == "--monitor") monitorIdx = std::atoi(v.c_str());
+        else if (k == "--device") {
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, v.c_str(), -1, nullptr, 0);
+            if (wlen > 1) {
+                explicitDevice.assign(wlen - 1, L'\0');
+                MultiByteToWideChar(CP_UTF8, 0, v.c_str(), -1, &explicitDevice[0], wlen);
+            }
+        }
+        else if (k == "--width") width = std::atoi(v.c_str());
+        else if (k == "--height") height = std::atoi(v.c_str());
+        else if (k == "--fps") fps = std::atoi(v.c_str());
+        else if (k == "--bitrate") bitrateKbps = std::atoi(v.c_str());
+        else if (k == "--gop") gop = std::atoi(v.c_str());
+        else if (k == "--codec") isHevc = (v == "hevc" || v == "h265");
+        else if (k == "--lan") isLan = (v == "1" || v == "true");
+    }
+
+    // 1. Find NVIDIA GPU adapter for NVENC
+    ComPtr<IDXGIFactory1> fac;
+    if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&fac)))) {
+        emit_error("CreateDXGIFactory1 failed");
+        timeEndPeriod(1);
+        return 2;
+    }
+    ComPtr<IDXGIAdapter1> nvAdapter;
+    DXGI_ADAPTER_DESC1 nvDesc{};
+    for (UINT i = 0; ; ++i) {
+        ComPtr<IDXGIAdapter1> ad;
+        if (fac->EnumAdapters1(i, &ad) == DXGI_ERROR_NOT_FOUND) break;
+        DXGI_ADAPTER_DESC1 d{};
+        ad->GetDesc1(&d);
+        if (d.VendorId == 0x10DE) { // NVIDIA
+            nvAdapter = ad;
+            nvDesc = d;
+            break;
+        }
+    }
+    if (!nvAdapter) {
+        emit_error("No NVIDIA GPU adapter found for native NVENC");
+        timeEndPeriod(1);
+        return 3;
+    }
+
+    ComPtr<ID3D11Device> rtxDev;
+    ComPtr<ID3D11DeviceContext> rtxCtx;
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    if (FAILED(D3D11CreateDevice(nvAdapter.Get(), D3D_DRIVER_TYPE_UNKNOWN, nullptr,
+                                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, &fl, 1,
+                                 D3D11_SDK_VERSION, &rtxDev, nullptr, &rtxCtx))) {
+        emit_error("D3D11CreateDevice on NVIDIA adapter failed");
+        timeEndPeriod(1);
+        return 4;
+    }
+
+    GpuScaler scaler;
+    scaler.init(rtxDev.Get());
+
+    // 2. Resolve target monitor device name (prefer exact --device from fast_capture.list_monitors!)
+    std::wstring targetDevName = explicitDevice;
+    if (targetDevName.empty()) {
+        auto mons = list_win32_monitors();
+        if (!mons.empty()) {
+            int clamped = (monitorIdx >= 0 && monitorIdx < (int)mons.size()) ? monitorIdx : 0;
+            targetDevName = mons[clamped].deviceName;
+        }
+    }
+
+    CapturePipeline cap;
+    if (!cap.attach(rtxDev.Get(), rtxCtx.Get(), nvDesc.AdapterLuid, targetDevName)) {
+        emit_error("DXGI DuplicateOutput attach failed on monitor " + std::to_string(monitorIdx));
+        timeEndPeriod(1);
+        return 5;
+    }
+
+    // 3. Initialize native NVENC session directly on rtxDev
+    NvencSession enc;
+    if (!enc.init(rtxDev.Get(), width, height, fps, bitrateKbps, isHevc, gop, isLan)) {
+        timeEndPeriod(1);
+        return 6;
+    }
+
+    std::string backendName = isHevc ? "nvenc_d3d11_hevc" : "nvenc_d3d11_h264";
+    std::string nvName = wide_to_utf8(nvDesc.Description);
+    emit_json(
+        std::string("{\"type\":\"ready\",\"backend\":\"") + backendName +
+        "\",\"codec\":\"" + (isHevc ? "hevc" : "h264") +
+        "\",\"adapter\":\"" + json_escape(nvName) +
+        "\",\"cap_adapter\":\"" + json_escape(cap.capAdapterName) +
+        "\",\"zero_copy\":" + (cap.sameAdapter ? "true" : "false") +
+        ",\"width\":" + std::to_string(width) +
+        ",\"height\":" + std::to_string(height) +
+        ",\"fps\":" + std::to_string(fps) + "}"
+    );
+
+    std::thread ctrlThread(stdin_control_thread);
+
+    const int64_t tStartUs = now_us();
+    const int64_t periodUs = 1000000LL / (fps > 0 ? fps : 60);
+    int64_t nextTickUs = tStartUs;
+    uint32_t lastPtsMs = 0;
+    int ringIdx = 0;
+    int reattachFails = 0;
+    bool firstFrame = true;
+
+    int64_t statStartUs = tStartUs;
+    int statFresh = 0, statRep = 0, statEnc = 0;
+    double statCapMaxMs = 0.0, statEncMaxMs = 0.0, lastIdrMs = 0.0;
+    std::vector<uint8_t> auBuf;
+    auBuf.reserve(262144);
+
+    while (!g_stop.load()) {
+        int reqKbps = g_pending_bitrate.exchange(0);
+        if (reqKbps > 0) {
+            enc.reconfigure_bitrate(reqKbps, isLan);
+        }
+
+        int64_t tc0 = now_us();
+        int grabRes = cap.grab_to_rtx(
+            rtxDev.Get(), rtxCtx.Get(), scaler,
+            enc.ringTex[ringIdx].Get(), width, height, firstFrame ? 100 : 1);
+        int64_t tc1 = now_us();
+
+        if (grabRes < 0) {
+            ++reattachFails;
+            if (reattachFails > 15) {
+                emit_error("DXGI capture lost permanently");
+                break;
+            }
+            Sleep(50);
+            if (cap.attach(rtxDev.Get(), rtxCtx.Get(), nvDesc.AdapterLuid, targetDevName)) {
+                reattachFails = 0;
+            }
+            continue;
+        }
+        reattachFails = 0;
+        if (!cap.hasValidFrame) {
+            Sleep(2);
+            continue;
+        }
+
+        bool isFresh = (grabRes == 1);
+        if (isFresh) ++statFresh; else ++statRep;
+        double capMs = (double)(tc1 - tc0) / 1000.0;
+        if (capMs > statCapMaxMs) statCapMaxMs = capMs;
+
+        bool wantIdr = firstFrame || g_force_idr.exchange(false);
+        firstFrame = false;
+
+        uint32_t ptsMs = (uint32_t)((tc1 - tStartUs) / 1000LL);
+        if (ptsMs <= lastPtsMs && statEnc > 0) ptsMs = lastPtsMs + 1;
+        lastPtsMs = ptsMs;
+
+        int64_t te0 = now_us();
+        bool outKey = false;
+        bool okEnc = enc.encode_slot(ringIdx, (uint64_t)ptsMs * 1000ULL, wantIdr, auBuf, outKey);
+        int64_t te1 = now_us();
+        ringIdx = (ringIdx + 1) % NvencSession::kRingSize;
+
+        if (okEnc) {
+            ++statEnc;
+            double encMs = (double)(te1 - te0) / 1000.0;
+            if (encMs > statEncMaxMs) statEncMaxMs = encMs;
+            if (outKey) {
+                int64_t reqUs = g_idr_req_us.exchange(0);
+                if (reqUs > 0 && te1 > reqUs) {
+                    lastIdrMs = (double)(te1 - reqUs) / 1000.0;
+                }
+            }
+            uint8_t flags = (outKey ? 1 : 0) | (isFresh ? 2 : 0);
+            uint16_t cap10 = (uint16_t)std::min<int64_t>(65535, (tc1 - tc0) / 10);
+            uint16_t enc10 = (uint16_t)std::min<int64_t>(65535, (te1 - te0) / 10);
+            if (!write_au_packet(auBuf.data(), (uint32_t)auBuf.size(), flags, ptsMs, cap10, enc10)) {
+                break;
+            }
+        }
+
+        int64_t now = now_us();
+        if (now - statStartUs >= 1000000LL) {
+            double dt = (double)(now - statStartUs) / 1000000.0;
+            char buf[384];
+            std::snprintf(
+                buf, sizeof(buf),
+                "{\"type\":\"stats\",\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
+                "\"cap_ms_max\":%.2f,\"enc_ms_max\":%.2f,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s}",
+                statFresh / dt, statRep / dt, statEnc / dt,
+                statCapMaxMs, statEncMaxMs, lastIdrMs,
+                cap.sameAdapter ? "true" : "false"
+            );
+            emit_json(buf);
+            statStartUs = now;
+            statFresh = statRep = statEnc = 0;
+            statCapMaxMs = statEncMaxMs = 0.0;
+        }
+
+        nextTickUs += periodUs;
+        int64_t remUs = nextTickUs - now_us();
+        if (remUs < -periodUs * 2) {
+            nextTickUs = now_us();
+        } else if (remUs > 1500) {
+            Sleep((DWORD)((remUs - 1000) / 1000));
+        }
+        while (!g_stop.load() && now_us() < nextTickUs) {
+            SwitchToThread();
+        }
+    }
+
+    g_stop.store(true);
+    enc.close();
+    if (ctrlThread.joinable()) ctrlThread.detach();
+    timeEndPeriod(1);
+    return 0;
+}

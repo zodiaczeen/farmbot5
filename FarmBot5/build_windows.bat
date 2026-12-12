@@ -13,11 +13,11 @@ if not exist ".venv\Scripts\python.exe" (
 .venv\Scripts\python.exe -m pip install PySide6 pyinstaller || exit /b 1
 .venv\Scripts\python.exe -m PyInstaller --noconfirm --clean FarmBot5.spec || exit /b 1
 
-for %%F in (host.py host_service.py stream_runtime.py access_sessions.py audio_streamer.py gamepad_bridge.py gaming_room.py game_catalog.py session_report.py udp_p2p.py remote_gpu_profile.py benchmark_gaming.py cloudflare_tunnel.py mini_qr.py fast_capture.py wgc_capture.py fast_touch.py h264_streamer.py webrtc_media.py webrtc_source.py install_bg_service.bat uninstall_bg_service.bat FarmBot5.apk FarmBot5.apk.json) do (
+for %%F in (host.py host_service.py stream_runtime.py access_sessions.py audio_streamer.py gamepad_bridge.py gaming_room.py game_catalog.py session_report.py udp_p2p.py remote_gpu_profile.py benchmark_gaming.py cloudflare_tunnel.py mini_qr.py fast_capture.py wgc_capture.py fast_touch.py h264_streamer.py native_nvenc_encoder.py webrtc_media.py webrtc_source.py install_bg_service.bat uninstall_bg_service.bat FarmBot5.apk FarmBot5.apk.json) do (
   if exist "%%F" copy /y "%%F" "dist\FarmBot5\%%F" >nul || exit /b 1
 )
 xcopy /e /i /y web dist\FarmBot5\web >nul || exit /b 1
-for %%F in (go2rtc.exe ffmpeg.exe cloudflared.exe) do (
+for %%F in (go2rtc.exe ffmpeg.exe cloudflared.exe farmbot7_nvenc.exe) do (
   if exist "bin\%%F" (
     if not exist "dist\FarmBot5\bin" (
       mkdir "dist\FarmBot5\bin" || exit /b 1

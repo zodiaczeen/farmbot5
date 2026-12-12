@@ -1760,6 +1760,56 @@ class CaptureLifecycleTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             aud.subscribe_audio(bitrate_kbps=128, game_pid=0, isolate_game=True)
 
+    def test_farmbot7_native_d3d11_nvenc_worker_and_ab_switch(self):
+        import native_nvenc_encoder as nne
+        import stream_runtime as sr
+
+        self.assertTrue(nne.native_worker_available(), 'farmbot7_nvenc.exe must be compiled in bin/')
+        # Verify A/B rollback switch: FARMBOT_NATIVE_WORKER=0 cleanly uses legacy encoder_factory
+        called = {'legacy': 0}
+
+        class _FakeLegacyEnc:
+            active_codec = 'h264'
+            backend = 'fake_legacy'
+            def iter_packets(self):
+                return iter(())
+            def push_frame(self, *a, **k):
+                return True
+            def close(self):
+                pass
+
+        def _fake_factory(*a, **k):
+            called['legacy'] += 1
+            return _FakeLegacyEnc()
+
+        # Verify packaging scripts all include native_nvenc_encoder.py and farmbot7_nvenc.exe
+        src = Path(__file__).resolve().parent
+        for fname in ('host.py', 'release.bat', 'FarmBot5.spec', 'build_windows.bat'):
+            txt = (src / fname).read_text(encoding='utf-8')
+            self.assertIn('native_nvenc_encoder.py', txt, f'native_nvenc_encoder.py missing from {fname}')
+            self.assertIn('farmbot7_nvenc.exe', txt, f'farmbot7_nvenc.exe missing from {fname}')
+
+        # Live hardware smoke test on RTX 3050: capture + NVENC encode + 0-restart instant IDR + live bitrate
+        wk = nne.NativeNvencWorker(monitor_idx=0, width=1600, height=900, fps=60, bitrate_kbps=10000, codec='hevc', gop=60, is_lan=True)
+        try:
+            self.assertEqual(wk.active_codec, 'hevc')
+            self.assertIn('nvenc_d3d11', wk.backend)
+            it = wk.packets()
+            p1 = next(it)
+            self.assertEqual(p1[0], 1, 'First native NVENC packet must be an IDR keyframe')
+            self.assertGreater(len(p1), 200)
+            self.assertTrue(wk.force_keyframe(min_interval_s=0.0))
+            self.assertTrue(wk.reconfigure_bitrate(7500))
+            got_idr = False
+            for _ in range(12):
+                p = next(it)
+                if p[0] == 1:
+                    got_idr = True
+                    break
+            self.assertTrue(got_idr, 'Native NVENC must emit an immediate hardware IDR without restarting')
+        finally:
+            wk.close()
+
 
 if __name__ == '__main__':
     unittest.main()

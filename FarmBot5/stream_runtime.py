@@ -250,6 +250,160 @@ def _adaptive_wan_bitrate(base_kbps, scale):
     return max(400, int(round(float(base_kbps) * max(0.35, min(1.0, float(scale))))))
 
 
+def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_lan, is_gaming, on_status=None):
+    """FarmBot 7 Native C++ D3D11 + NVENC worker path (0 Python pixel copy, 0-restart IDR, live bitrate)."""
+    import native_nvenc_encoder as _nne
+    target = str(state.get('target') or '')
+    if not target.startswith('monitor:') or not _nne.native_worker_available():
+        return False
+    try:
+        mon_idx = int(target.split(':', 1)[1])
+    except (ValueError, IndexError):
+        return False
+    gen = state['gen']
+    quality = state['quality']
+    gop = max(15, int(fps)) if is_lan else max(20, int(fps))
+    wk = None
+    try:
+        wk = _nne.NativeNvencWorker(
+            monitor_idx=mon_idx, width=w, height=h, fps=fps,
+            bitrate_kbps=kbps, codec=state['codec'], gop=gop, is_lan=is_lan,
+        )
+    except Exception:
+        return False
+
+    on_enc = state.get('_on_encoder')
+    if callable(on_enc):
+        try:
+            on_enc(wk)
+        except Exception:
+            pass
+
+    send(json.dumps({
+        'type': 'stream_info',
+        'codec': wk.active_codec,
+        'codec_string': 'avc1.64002a' if wk.active_codec == 'h264' else '',
+        'backend': wk.backend,
+        'adapter': wk.adapter,
+        'cap_adapter': wk.cap_adapter,
+        'zero_copy': wk.zero_copy,
+        'width': w,
+        'height': h,
+        'fps': fps,
+        'quality': quality,
+        'bitrate_kbps': kbps,
+        'session_id': state.get('session_id', ''),
+        'link': 'lan' if is_lan else 'wan',
+    }), opcode=1)
+
+    stop_local = threading.Event()
+
+    def _watch_stop():
+        while not stop_local.is_set():
+            if closed.is_set() or state['gen'] != gen:
+                wk.close()
+                return
+            stop_local.wait(0.05)
+
+    wt = threading.Thread(target=_watch_stop, daemon=True)
+    wt.start()
+
+    last_st = time.monotonic()
+    pkts_out = 0
+    max_send_ms = 0.0
+    wan_scale = 1.0
+    wan_high = 0
+    wan_clean = 0
+    cur_kbps = kbps
+    cap_mode = 'd3d11_zero_copy' if wk.zero_copy else 'd3d11_cross_adapter'
+    ran_ok = False
+    try:
+        for packet in wk.packets():
+            if closed.is_set() or state['gen'] != gen:
+                break
+            ran_ok = True
+            t_s = time.perf_counter()
+            send(packet, opcode=2)
+            dt_ms = (time.perf_counter() - t_s) * 1000.0
+            pkts_out += 1
+            if dt_ms > max_send_ms:
+                max_send_ms = dt_ms
+            now = time.monotonic()
+            if now - last_st >= 1.0:
+                st = wk.latest_stats()
+                get_v_ms = state.get('_get_player_send_ms')
+                eff_ms = max_send_ms
+                if callable(get_v_ms):
+                    try:
+                        v_ms = float(get_v_ms() or 0.0)
+                        if v_ms > eff_ms:
+                            eff_ms = round(v_ms, 2)
+                    except Exception:
+                        pass
+                status = {
+                    'type': 'stream_status',
+                    'target': target,
+                    'codec': wk.active_codec,
+                    'backend': wk.backend,
+                    'quality': quality,
+                    'fps': fps,
+                    'enc_fps': round(float(st.get('enc_fps') or pkts_out), 1),
+                    'enc_in_fps': round(float(st.get('enc_fps') or pkts_out), 1),
+                    'fresh_cap_fps': round(float(st.get('fresh_fps') or 0.0), 1),
+                    'repeat_fps': round(float(st.get('rep_fps') or 0.0), 1),
+                    'gdi_pct': 0.0,
+                    'cap_ms_avg': round(float(st.get('cap_ms_max') or 0.0), 2),
+                    'cap_ms_max': round(float(st.get('cap_ms_max') or 0.0), 2),
+                    'enc_ms_max': round(float(st.get('enc_ms_max') or 0.0), 2),
+                    'max_send_ms': round(max_send_ms, 2),
+                    'hub_send_ms_max': round(max_send_ms, 2),
+                    'effective_player_send_ms': round(eff_ms, 2),
+                    'idr_req_to_out_ms': round(float(st.get('idr_req_to_out_ms') or wk.idr_req_to_out_ms), 2),
+                    'cap_mode': cap_mode,
+                    'zero_copy': wk.zero_copy,
+                    'dxgi_err': '',
+                    'dxgi_fails': 0,
+                    'retries': 0,
+                    'link': 'lan' if is_lan else 'wan',
+                    'bitrate_kbps': cur_kbps,
+                    'wan_scale': round(wan_scale, 2),
+                }
+                if on_status:
+                    on_status(status)
+                send(json.dumps(status), opcode=1)
+                last_st = now
+                pkts_out = 0
+                max_send_ms = 0.0
+                # Live WAN bitrate adaptation via NVENC nvEncReconfigureEncoder (0 restarts!)
+                if not is_lan and quality != '360':
+                    if eff_ms >= 65.0:
+                        wan_high += 1
+                        wan_clean = 0
+                        if wan_high >= 2 and wan_scale > 0.40:
+                            wan_scale = max(0.38, round(wan_scale - 0.18, 2))
+                            new_kbps = _adaptive_wan_bitrate(kbps, wan_scale)
+                            if new_kbps != cur_kbps and wk.reconfigure_bitrate(new_kbps):
+                                cur_kbps = new_kbps
+                            wan_high = 0
+                    elif eff_ms < 25.0:
+                        wan_high = 0
+                        if wan_scale < 1.0:
+                            wan_clean += 1
+                            if wan_clean >= 6:
+                                wan_scale = min(1.0, round(wan_scale + 0.15, 2))
+                                new_kbps = _adaptive_wan_bitrate(kbps, wan_scale)
+                                if new_kbps != cur_kbps and wk.reconfigure_bitrate(new_kbps):
+                                    cur_kbps = new_kbps
+                                wan_clean = 0
+    except (OSError, ValueError):
+        closed.set()
+    finally:
+        stop_local.set()
+        wk.close()
+        wt.join(timeout=0.3)
+    return ran_ok
+
+
 def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, disconnect=None):
     """Return False to use JPEG after bounded encoder failures; never overlap captures."""
     _enable_1ms_timer()
@@ -288,6 +442,23 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
             }
         w, h, base_kbps = presets.get(quality, (1920, 1080, 3200 if is_hevc else 4200))
         kbps = base_kbps if is_lan else _adaptive_wan_bitrate(base_kbps, wan_scale)
+        # FarmBot 7 A/B Native C++ D3D11 + NVENC worker (0 Python pixel copies, instant hardware IDR!)
+        env_nw = os.environ.get('FARMBOT_NATIVE_WORKER', '').strip().lower()
+        use_native = (
+            target.startswith('monitor:')
+            and quality != '360'
+            and failures == 0
+            and env_nw not in ('0', 'false', 'off', 'no')
+            and (
+                state.get('native_worker') is True
+                or (state.get('native_worker') is None and getattr(encoder_factory, '__name__', '') == 'H264Encoder')
+            )
+        )
+        if use_native:
+            if _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_lan, is_gaming, on_status=on_status):
+                if closed.is_set() or state['gen'] != gen:
+                    continue
+            # Native worker unavailable or exited -> fall back cleanly to proven v6 Python/FFmpeg path!
         stop = threading.Event()
         enc = None
         threads = []
@@ -740,11 +911,23 @@ class _SharedVideoChannel:
             sub.push_packet(packet, is_key=is_key)
 
     def _run(self):
-        if len(self.key) >= 6:
+        if len(self.key) >= 7:
+            target, quality, fps, codec, is_lan, is_gaming, native_worker = self.key[:7]
+        elif len(self.key) >= 6:
             target, quality, fps, codec, is_lan, is_gaming = self.key[:6]
+            native_worker = None
         else:
             target, quality, fps, codec, is_lan = self.key[:5]
             is_gaming = False
+            native_worker = None
+
+        def _register_encoder(enc_obj):
+            with self.lock:
+                self.enc_gen += 1
+                self._active_encoder = enc_obj
+                self.last_key_packet = None
+                self.delta_since_key = []
+
         state = {
             'target': target,
             'quality': quality,
@@ -752,8 +935,10 @@ class _SharedVideoChannel:
             'codec': codec,
             'is_lan': is_lan,
             'gaming': is_gaming,
+            'native_worker': native_worker,
             'gen': 0,
             '_get_player_send_ms': self.effective_player_send_ms,
+            '_on_encoder': _register_encoder,
         }
         with self.lock:
             self._state = state
@@ -843,7 +1028,7 @@ class VideoBroadcastHub:
 _VIDEO_HUB = VideoBroadcastHub()
 
 
-def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, encoder_factory, on_status=None, is_spectator=False):
+def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, encoder_factory, on_status=None, is_spectator=False, native_worker=None):
     """Subscribe an external transport (e.g. Direct UDP P2P) to the shared 1-to-N NVENC hub."""
     key = (
         str(target),
@@ -852,6 +1037,7 @@ def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, 
         str(codec),
         bool(is_lan),
         bool(gaming),
+        native_worker,
     )
     return _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status, is_spectator=is_spectator)
 
@@ -869,6 +1055,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
             state['codec'],
             bool(state.get('is_lan', False)),
             bool(state.get('gaming', False)),
+            state.get('native_worker', None),
         )
         sub, ch = _VIDEO_HUB.subscribe(
             ctrl, key, encoder_factory, on_status=None,

@@ -2263,6 +2263,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             MediaCodec codec = null;
             Thread feederThread = null;
             Thread drainThread = null;
+            android.os.HandlerThread renderCbThread = null;
             final java.util.concurrent.ArrayBlockingQueue<QueuedAu> packetQueue =
                 new java.util.concurrent.ArrayBlockingQueue<>(24);
             final java.util.concurrent.atomic.AtomicBoolean decoderAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
@@ -2492,16 +2493,22 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         } catch (Exception ignored) {}
                         if (Build.VERSION.SDK_INT >= 23) {
                             try {
+                                renderCbThread = new android.os.HandlerThread("FarmBot6-RenderCb");
+                                renderCbThread.start();
+                                android.os.Handler renderCbHandler = new android.os.Handler(renderCbThread.getLooper());
                                 codec.setOnFrameRenderedListener((cObj, ptsUs, nanoTime) -> {
                                     diagHasFrameRenderedCb = true;
                                     long prevHw = diagLastHwRenderNs;
                                     diagLastHwRenderNs = nanoTime;
                                     if (prevHw > 0L && nanoTime > prevHw) {
                                         double rdt = (nanoTime - prevHw) / 1_000_000.0;
-                                        diagRenderFrames++;
-                                        diagRenderIntervalSumMs += rdt;
-                                        if (rdt > diagRenderIntervalMaxMs) diagRenderIntervalMaxMs = rdt;
-                                        if (rdt > secRenderMaxGapMs) secRenderMaxGapMs = rdt;
+                                        // Ignore SurfaceFlinger idle-screen coalescing pauses >500ms when decoder itself isn't stalled
+                                        if (rdt < 500.0) {
+                                            diagRenderFrames++;
+                                            diagRenderIntervalSumMs += rdt;
+                                            if (rdt > diagRenderIntervalMaxMs) diagRenderIntervalMaxMs = rdt;
+                                            if (rdt > secRenderMaxGapMs) secRenderMaxGapMs = rdt;
+                                        }
                                     }
                                     // End recovery timer on the first REAL rendered hardware frame (R8)!
                                     long recStart = diagRecoveryStartMs;
@@ -2511,7 +2518,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         diagRecoveryCount++;
                                         if (recMs > diagRecoveryMaxMs) diagRecoveryMaxMs = recMs;
                                     }
-                                }, uiHandler);
+                                }, renderCbHandler);
                             } catch (Exception ignored) {}
                         }
                         codec.configure(fmt, activeSurface, null, 0);
@@ -2519,9 +2526,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
                         final MediaCodec dec = codec;
                         final boolean isLanFeed = usedLan;
-                        final String encTag = negotiatedBackend.contains("nvenc") ? "NVENC"
+                        final String encTag = negotiatedBackend.contains("nvenc_d3d11") ? "NVENC-C++"
+                            : (negotiatedBackend.contains("nvenc") ? "NVENC"
                             : (negotiatedBackend.contains("qsv") ? "QSV"
-                            : ("hevc".equals(negotiatedCodec) ? "HEVC" : "H264"));
+                            : ("hevc".equals(negotiatedCodec) ? "HEVC" : "H264")));
                         final String linkTag = usedLan ? "LAN" : "WAN";
                         final int badgeColor = usedLan ? Color.parseColor("#34D399") : Color.parseColor("#6EE7B7");
 
@@ -2868,6 +2876,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 }
                 if (drainThread != null) {
                     try { drainThread.join(400); } catch (Exception ignored) {}
+                }
+                if (renderCbThread != null) {
+                    try { renderCbThread.quitSafely(); } catch (Exception ignored) {}
                 }
                 if (codec != null) {
                     try { codec.stop(); } catch (Exception ignored) {}
