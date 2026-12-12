@@ -169,7 +169,7 @@ class MultiGamepadPool:
             import vgamepad.win.vigem_client as vcli
             idx = ctypes.c_ulong(0xFFFFFFFF)
             err = vcli.vigem_target_x360_get_user_index(pad._busp, pad._devicep, ctypes.byref(idx))
-            if err == 0 and idx.value < 4:
+            if err in (0, 0x20000000) and idx.value < 4:
                 return int(idx.value)
         except Exception:
             pass

@@ -982,9 +982,9 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertIsInstance(fc.get_capture_mode(0), str)
         try:
             import dxcam
-            old_factory = dxcam.__factory
+            old_factory = getattr(dxcam, '__factory', None)
             fc.reset_capture()
-            self.assertIsNot(dxcam.__factory, old_factory)
+            self.assertIsNot(getattr(dxcam, '__factory', None), old_factory)
         except ImportError:
             pass
 
@@ -1857,6 +1857,7 @@ class CaptureLifecycleTests(unittest.TestCase):
     def test_gamepad_singleton_threadsafe_and_explicit_vigem_unplug(self):
         """Concurrent _gp() calls return one singleton, and _unplug_slot_unlocked explicitly removes ViGEm targets."""
         import concurrent.futures
+        from unittest import mock
         import gamepad_bridge as gb
 
         # 1. Verify _gp() double-checked locking returns identical singleton across concurrent threads
@@ -1890,7 +1891,11 @@ class CaptureLifecycleTests(unittest.TestCase):
         pool._pads[1] = fake_pad
         fake_vcli = mock.MagicMock()
         fake_vcli.vigem_target_remove.side_effect = lambda b, d: removed.append((b, d))
-        with mock.patch.dict(sys.modules, {'vgamepad': mock.MagicMock(), 'vgamepad.win': mock.MagicMock(), 'vgamepad.win.vigem_client': fake_vcli}):
+        fake_win = mock.MagicMock()
+        fake_win.vigem_client = fake_vcli
+        fake_vg = mock.MagicMock()
+        fake_vg.win = fake_win
+        with mock.patch.dict(sys.modules, {'vgamepad': fake_vg, 'vgamepad.win': fake_win, 'vgamepad.win.vigem_client': fake_vcli}):
             pool.unplug_all()
 
         self.assertTrue(fake_pad.reset_called)
