@@ -390,6 +390,7 @@ class VmGamingBridge:
                     chosen_mb = 2048
                 startup_bytes = int(chosen_mb) * 1024 * 1024
                 ps = (
+                    f"Set-VM -Name '{self.vm_name}' -AutomaticStartAction Nothing -ErrorAction SilentlyContinue; "
                     f"Set-VMProcessor -VMName '{self.vm_name}' -Count 6 -Maximum 70 -RelativeWeight 50 -ErrorAction SilentlyContinue; "
                     f"Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $false -StartupBytes {startup_bytes} -ErrorAction SilentlyContinue; "
                     f"Start-VM -Name '{self.vm_name}'"
