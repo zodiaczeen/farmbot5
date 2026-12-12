@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
   Smart 1-Click Gaming Mode Launcher (Pool A Dual-Monitor Priority + Pool B 5-10GB Auto-Sized Gaming VM).
   1. Non-destructively trims inactive background apps (NEVER closes your tabs/VS Code or touches active screen!).
@@ -72,5 +72,5 @@ for ($i = 0; $i -lt 12; $i++) {
     Start-Sleep -Seconds 2
 }
 if (-not $forwarded) {
-    Write-Host "VM is still booting (or Windows Setup is running) — run 4_Forward-VMLan.ps1 once booted to Desktop." -ForegroundColor Yellow
+    Write-Host "VM is still booting (or Windows Setup is running) - run 4_Forward-VMLan.ps1 once booted to Desktop." -ForegroundColor Yellow
 }

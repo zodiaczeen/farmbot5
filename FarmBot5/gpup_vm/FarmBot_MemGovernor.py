@@ -130,6 +130,59 @@ def _enum_pids():
     return [int(arr[i]) for i in range(count) if arr[i] > 4]
 
 
+def _enable_privilege(priv_name):
+    """Enable a Windows token privilege (e.g. SeProfileSingleProcessPrivilege) when running elevated."""
+    try:
+        advapi32 = ctypes.windll.advapi32
+        TOKEN_ADJUST_PRIVILEGES = 0x20
+        TOKEN_QUERY = 0x08
+        SE_PRIVILEGE_ENABLED = 0x02
+
+        class LUID(ctypes.Structure):
+            _fields_ = [('LowPart', wt.DWORD), ('HighPart', wt.LONG)]
+
+        class LUID_AND_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [('Luid', LUID), ('Attributes', wt.DWORD)]
+
+        class TOKEN_PRIVILEGES(ctypes.Structure):
+            _fields_ = [('PrivilegeCount', wt.DWORD), ('Privileges', LUID_AND_ATTRIBUTES * 1)]
+
+        htok = wt.HANDLE()
+        if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, ctypes.byref(htok)):
+            return False
+        try:
+            luid = LUID()
+            if not advapi32.LookupPrivilegeValueW(None, priv_name, ctypes.byref(luid)):
+                return False
+            tp = TOKEN_PRIVILEGES()
+            tp.PrivilegeCount = 1
+            tp.Privileges[0].Luid = luid
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED
+            advapi32.AdjustTokenPrivileges(htok, False, ctypes.byref(tp), 0, None, None)
+            return kernel32.GetLastError() == 0
+        finally:
+            kernel32.CloseHandle(htok)
+    except Exception:
+        return False
+
+
+def purge_windows_file_cache():
+    """Flush Windows Modified & Standby file cache lists (same official API as Sysinternals RAMMap)
+    so Hyper-V can allocate contiguous GPU-P RAM immediately after heavy disk I/O without closing apps."""
+    if not _enable_privilege('SeProfileSingleProcessPrivilege'):
+        return False
+    try:
+        ntdll = ctypes.windll.ntdll
+        SystemMemoryListInformation = 80
+        # 3 = MemoryFlushModifiedList, 4 = MemoryPurgeStandbyList
+        for cmd_val in (3, 4):
+            cmd = ctypes.c_int(cmd_val)
+            ntdll.NtSetSystemInformation(SystemMemoryListInformation, ctypes.byref(cmd), ctypes.sizeof(cmd))
+        return True
+    except Exception:
+        return False
+
+
 def trim_inactive_processes(protect_visible=True, min_ws_mb=40.0):
     """Non-destructively flush unused RAM pages of inactive background apps (Pool A priority!)."""
     before = get_memory_stats()
@@ -175,7 +228,8 @@ def trim_inactive_processes(protect_visible=True, min_ws_mb=40.0):
         finally:
             kernel32.CloseHandle(h)
 
-    time.sleep(0.35)
+    purged_cache = purge_windows_file_cache()
+    time.sleep(0.5)
     after = get_memory_stats()
     return {
         'before_avail_mb': before['avail_mb'],
@@ -183,6 +237,7 @@ def trim_inactive_processes(protect_visible=True, min_ws_mb=40.0):
         'freed_avail_mb': max(0, after['avail_mb'] - before['avail_mb']),
         'trimmed_procs': trimmed_count,
         'reclaimed_ws_mb': round(reclaimed_est_mb, 1),
+        'purged_standby_cache': purged_cache,
         'protected_fg_names': sorted(protected_names - PROTECTED_PROCS),
     }
 
