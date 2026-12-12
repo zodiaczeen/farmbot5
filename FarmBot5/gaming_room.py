@@ -1080,7 +1080,7 @@ class GamingRoomManager:
                                     last_move_at = time.monotonic()
                                 else:
                                     last_move_at = 0.0
-                            elif last_move_at and (time.monotonic() - last_move_at) >= 12.0:
+                            elif last_move_at and (time.monotonic() - last_move_at) >= 35.0:
                                 return
 
                     def _pid_alive(pid):

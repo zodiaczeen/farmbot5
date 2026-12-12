@@ -983,6 +983,7 @@ class _SharedVideoChannel:
                 self.last_key_packet = None
                 self.delta_since_key = []
             return enc
+        _wrapped_factory.__name__ = getattr(self.encoder_factory, '__name__', '_wrapped_factory')
 
         ok_run = True
         try:
