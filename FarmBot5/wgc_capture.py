@@ -244,6 +244,11 @@ class WgcMonitorCapturer:
         finally:
             _com_release(dxgi_dev)
 
+        # Pin GraphicsCapture.dll in process memory so WinRT teardown never unloads it while a frame callback drains (prevents 0xc0000005).
+        try:
+            ctypes.windll.kernel32.LoadLibraryW('GraphicsCapture.dll')
+        except Exception:
+            pass
         # 2. Create GraphicsCaptureItem for this HMONITOR
         interop = _ro_factory(combase, 'Windows.Graphics.Capture.GraphicsCaptureItem', IID_IGraphicsCaptureItemInterop)
         try:
@@ -438,6 +443,7 @@ class WgcMonitorCapturer:
             self._session = None
             _com_close_and_release(self._pool)
             self._pool = None
+            time.sleep(0.05)
             _com_release(self._item)
             self._item = None
             _com_release(self._staging)

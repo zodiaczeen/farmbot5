@@ -717,7 +717,11 @@ class GamingRoomManager:
                 'last_seen_mono': time.monotonic(),
             }
         # Pre-plug requested Xbox 360 controllers right away so Windows sees them before game starts!
-        prep = self.prepare_controllers()
+        # When targeting headless vm:gaming, controllers live inside the VM — never plug zombie controllers on Host!
+        if self.monitor == 'vm:gaming':
+            prep = {'mode': 'vm', 'xinput_ready': True, 'plugged_slots': []}
+        else:
+            prep = self.prepare_controllers()
         self._broadcast_event({'type': 'gaming_room_update', 'room': self.snapshot()})
         return {'ok': True, 'room': self.snapshot(), 'controllers': prep}
 

@@ -1177,7 +1177,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void sendScroll(int amount, float nx, float ny) {
-        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return;
+        if (!isPcOrVmTarget(currentTarget) || !allowPcControl) return;
         try {
             JSONObject j = new JSONObject();
             j.put("type", "scroll");
@@ -1189,7 +1189,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void sendSmoothScroll(int dyUnits, int dxUnits, float nx, float ny) {
-        if (!currentTarget.startsWith("monitor:") || !allowPcControl) return;
+        if (!isPcOrVmTarget(currentTarget) || !allowPcControl) return;
         if (dyUnits == 0 && dxUnits == 0) return;
         try {
             JSONObject j = new JSONObject();
@@ -3278,7 +3278,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         float ny = Math.max(0f, Math.min(1f, ev.getY() / (float) h));
 
         // 1. Native S Pen / Stylus Path (120 Hz Windows Ink Pressure + Tilt + Barrel + Eraser!)
-        if (isStylusEvent(ev) && currentTarget.startsWith("monitor:")) {
+        if (isStylusEvent(ev) && isPcOrVmTarget(currentTarget)) {
             cancelDirectTouch();
             lastStylusEventMs = System.currentTimeMillis();
             int act = ev.getActionMasked();
@@ -3302,7 +3302,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         for (int i = 0; i < ev.getPointerCount(); i++) {
             if (ev.getToolType(i) == MotionEvent.TOOL_TYPE_FINGER) { hasFinger = true; break; }
         }
-        if (hostTouchscreen && directTouchMode && currentTarget.startsWith("monitor:") && hasFinger) {
+        if (hostTouchscreen && directTouchMode && isPcOrVmTarget(currentTarget) && hasFinger) {
             if (!penOnlyMode && System.currentTimeMillis() - lastStylusEventMs >= 700L) {
                 forwardTouchContacts(ev, w, h);
             } else {
@@ -3379,7 +3379,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     applyViewportTransform();
                     prevMidX = ((ev.getX(0) + ev.getX(1)) * 0.5f) * viewScale + viewPanX;
                     prevMidY = ((ev.getY(0) + ev.getY(1)) * 0.5f) * viewScale + viewPanY;
-                } else if (currentTarget.startsWith("monitor:")) {
+                } else if (isPcOrVmTarget(currentTarget)) {
                     // Normal 1.0x view: 2-finger natural mobile vertical scroll on PC!
                     scrollAccumY += dMidY;
                     float step = dp(18);
@@ -3401,7 +3401,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 multiGestureActive = false;
                 multiFingerMaxCount = 0;
                 pinching = false;
-                if (!moved && dur < 380L && currentTarget.startsWith("monitor:")) {
+                if (!moved && dur < 380L && isPcOrVmTarget(currentTarget)) {
                     if (fingers == 2) {
                         sendHotkey("ctrl", "z");
                         Toast.makeText(this, "Undo (Ctrl+Z)", Toast.LENGTH_SHORT).show();
@@ -3415,7 +3415,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
 
         // 3. True Palm Rejection: ignore finger/palm touches while S Pen is active OR in Pen Only mode!
-        if (currentTarget.startsWith("monitor:") && (penOnlyMode || (System.currentTimeMillis() - lastStylusEventMs) < 700L)) {
+        if (isPcOrVmTarget(currentTarget) && (penOnlyMode || (System.currentTimeMillis() - lastStylusEventMs) < 700L)) {
             return true;
         }
 
@@ -3455,7 +3455,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                             try {
                                 JSONObject j = new JSONObject();
-                                if (currentTarget.startsWith("monitor:")) {
+                                if (isPcOrVmTarget(currentTarget)) {
                                     // Smart cursor-aware long-press: opens half-screen virtual keyboard on text/I-beam cursors, right-click otherwise!
                                     j.put("type", "long_press");
                                     j.put("x", nx);
@@ -3485,7 +3485,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 }
                 if (scrollVelocity != null) scrollVelocity.addMovement(ev);
                 float dist = (float) Math.hypot(ev.getX() - downX, ev.getY() - downY);
-                if (currentTarget.startsWith("monitor:") && singleFingerScrollMode) {
+                if (isPcOrVmTarget(currentTarget) && singleFingerScrollMode) {
                     // Seamless Phone-YouTube Precision Scroll (sub-notch pixel-smooth + natural direction + kinetic fling!)
                     if (!singleScrolling && dist > dp(8)) {
                         singleScrolling = true;
@@ -3551,7 +3551,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (longPressRunnable != null) uiHandler.removeCallbacks(longPressRunnable);
                 leftEdgePullActive = false;
                 if (singleScrolling) {
-                    if (act == MotionEvent.ACTION_UP && scrollVelocity != null && currentTarget.startsWith("monitor:") && singleFingerScrollMode) {
+                    if (act == MotionEvent.ACTION_UP && scrollVelocity != null && isPcOrVmTarget(currentTarget) && singleFingerScrollMode) {
                         scrollVelocity.computeCurrentVelocity(1000, 6000f);
                         float vy = scrollVelocity.getYVelocity();
                         float vx = scrollVelocity.getXVelocity();
@@ -3581,7 +3581,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     } catch (Exception ignored) {}
                 } else if (!longPressTriggered) {
                     long nowTap = System.currentTimeMillis();
-                    boolean isDoubleTap = currentTarget.startsWith("monitor:")
+                    boolean isDoubleTap = isPcOrVmTarget(currentTarget)
                         && (nowTap - lastTapMs) < 280L
                         && Math.hypot(ev.getX() - lastTapX, ev.getY() - lastTapY) < dp(36);
                     lastTapMs = isDoubleTap ? 0L : nowTap;
@@ -3676,7 +3676,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void sendGamepadState(boolean immediate) {
-        if (!currentTarget.startsWith("monitor:") || (!allowPcControl && !allowGamingBuddy)) return;
+        if (!isPcOrVmTarget(currentTarget) || (!allowPcControl && !allowGamingBuddy)) return;
         long now = System.currentTimeMillis();
         long dt = now - lastGpSendMs;
         if (!immediate && dt < 4L) {
@@ -3721,7 +3721,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     @Override
     public boolean dispatchKeyEvent(KeyEvent event) {
-        if (currentTarget.startsWith("monitor:") && (allowPcControl || allowGamingBuddy) && isGamepadSource(event.getSource())) {
+        if (isPcOrVmTarget(currentTarget) && (allowPcControl || allowGamingBuddy) && isGamepadSource(event.getSource())) {
             if (gamingMode && virtualPadVisible && !userToggledVpadManually) {
                 setVirtualPadVisible(false);
             }
@@ -3752,7 +3752,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     @Override
     public boolean dispatchGenericMotionEvent(MotionEvent ev) {
-        if (currentTarget.startsWith("monitor:") && (allowPcControl || allowGamingBuddy)
+        if (isPcOrVmTarget(currentTarget) && (allowPcControl || allowGamingBuddy)
                 && ev.getAction() == MotionEvent.ACTION_MOVE
                 && (ev.getSource() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK) {
             if (gamingMode && virtualPadVisible && !userToggledVpadManually) {

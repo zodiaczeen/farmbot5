@@ -97,9 +97,9 @@ if (-not (Test-Path $pyExe)) {
     }
 }
 if (Test-Path $pyExe) {
-    Write-Host "Installing FarmBot5 Python packages (numpy, pillow, vgamepad, av, psutil)..." -ForegroundColor Cyan
+    Write-Host "Installing FarmBot5 Python packages (numpy, pillow, vgamepad, av, psutil, PyAudioWPatch)..." -ForegroundColor Cyan
     & $pyExe -m pip install --quiet --upgrade pip
-    & $pyExe -m pip install --quiet numpy pillow vgamepad av psutil
+    & $pyExe -m pip install --quiet numpy pillow vgamepad av psutil PyAudioWPatch
     # Create clean 1-click launcher on VM Desktop + Startup
     $bat = @"
 @echo off
