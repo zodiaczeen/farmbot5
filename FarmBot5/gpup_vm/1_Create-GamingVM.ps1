@@ -6,11 +6,12 @@
 [CmdletBinding()]
 param(
     [string]$VMName = "FarmBotGamingVM",
-    [string]$VMRoot = "D:\HyperV\FarmBotGamingVM",
+    [string]$VMRoot = "C:\HyperV\FarmBotGamingVM",
     [string]$IsoPath = "",
     [int]$CpuCount = 8,
-    [int]$RamGB = 8,
-    [int]$DiskGB = 60
+    [int]$RamGB = 6,
+    [int]$DiskGB = 60,
+    [switch]$Recreate
 )
 
 $ErrorActionPreference = "Stop"
@@ -52,9 +53,21 @@ if (-not $rtxGpu) {
 Write-Host "Found RTX GPU-P Adapter: $($rtxGpu.Name)" -ForegroundColor Green
 
 # Check if VM already exists
-if (Get-VM -Name $VMName -ErrorAction SilentlyContinue) {
-    Write-Warning "VM '$VMName' already exists! Remove it in Hyper-V Manager first if you want to recreate it."
-    exit 1
+$existing = Get-VM -Name $VMName -ErrorAction SilentlyContinue
+if ($existing) {
+    if ($Recreate) {
+        Write-Host "Removing existing '$VMName' to recreate cleanly on $VMRoot..." -ForegroundColor Yellow
+        if ($existing.State -ne "Off") { Stop-VM -Name $VMName -TurnOff -Force -ErrorAction SilentlyContinue }
+        $oldVhds = (Get-VMHardDiskDrive -VMName $VMName -ErrorAction SilentlyContinue).Path
+        Remove-VM -Name $VMName -Force
+        foreach ($p in $oldVhds) {
+            if ($p -and (Test-Path $p)) { Remove-Item $p -Force -ErrorAction SilentlyContinue }
+        }
+        if (Test-Path "D:\HyperV\FarmBotGamingVM") { Remove-Item "D:\HyperV\FarmBotGamingVM" -Recurse -Force -ErrorAction SilentlyContinue }
+    } else {
+        Write-Warning "VM '$VMName' already exists! Re-run with -Recreate to move/recreate it cleanly on $VMRoot."
+        exit 1
+    }
 }
 
 New-Item -ItemType Directory -Path $VMRoot -Force | Out-Null

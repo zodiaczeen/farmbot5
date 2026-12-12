@@ -42,13 +42,36 @@ if ($vddCtrl) {
     }
 }
 
-Write-Host "=== [4/5] Optimizing VM Power Plan & Sleep Settings (Never Turn Off Display) ===" -ForegroundColor Cyan
+Write-Host "=== [4/6] Optimizing VM Power Plan, RAM Debloat (~1.2GB idle) & 12GB NVMe Pagefile ===" -ForegroundColor Cyan
 powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c 2>$null
 powercfg /change monitor-timeout-ac 0
 powercfg /change standby-timeout-ac 0
 powercfg /change hibernate-timeout-ac 0
 
-Write-Host "=== [5/5] Opening Windows Firewall for FarmBot5 (Port 8765 TCP & UDP) ===" -ForegroundColor Cyan
+# Disable background RAM-hungry Windows services unnecessary in a headless Gaming VM
+foreach ($svc in @('WSearch', 'SysMain', 'DiagTrack', 'MapsBroker', 'RetailDemo', 'WMPNetworkSvc')) {
+    Stop-Service -Name $svc -Force -ErrorAction SilentlyContinue
+    Set-Service -Name $svc -StartupType Disabled -ErrorAction SilentlyContinue
+}
+
+# Configure 12 GB NVMe pagefile so Elden Ring never hits OOM on 6-7 GB static RAM
+try {
+    $cs = Get-CimInstance Win32_ComputerSystem
+    if ($cs.AutomaticManagedPagefile) {
+        Set-CimInstance -InputObject $cs -Property @{ AutomaticManagedPagefile = $false }
+    }
+    $pf = Get-CimInstance Win32_PageFileSetting -Filter "Name='C:\\pagefile.sys'" -ErrorAction SilentlyContinue
+    if ($pf) {
+        Set-CimInstance -InputObject $pf -Property @{ InitialSize = 8192; MaximumSize = 12288 }
+    } else {
+        New-CimInstance -ClassName Win32_PageFileSetting -Property @{ Name = 'C:\pagefile.sys'; InitialSize = 8192; MaximumSize = 12288 } | Out-Null
+    }
+    Write-Host "Configured 8-12 GB NVMe pagefile cleanly!" -ForegroundColor Green
+} catch {
+    Write-Warning "Pagefile tuning skipped: $($_.Exception.Message)"
+}
+
+Write-Host "=== [5/6] Opening Windows Firewall for FarmBot5 (Port 8765 TCP & UDP) ===" -ForegroundColor Cyan
 New-NetFirewallRule -DisplayName "FarmBot5 VM TCP 8765" -Direction Inbound -Protocol TCP -LocalPort 8765 -Action Allow -ErrorAction SilentlyContinue | Out-Null
 New-NetFirewallRule -DisplayName "FarmBot5 VM UDP P2P" -Direction Inbound -Protocol UDP -LocalPort 8765-8775 -Action Allow -ErrorAction SilentlyContinue | Out-Null
 
