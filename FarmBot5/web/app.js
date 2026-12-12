@@ -4717,8 +4717,12 @@ function renderGamingRoom(rm, isAdmin) {
       const running = vmInfo.state === 'Running';
       vmLine.hidden = false;
       vmBtn.hidden = false;
+      const orch = vmInfo.orchestrator || {};
+      const orchTag = (running && orch.active && orch.mode)
+        ? ` · Auto-Scheduler: ${orch.mode} (VM CPU ${orch.vm_cpu_max || 70}%, ${orch.eco_parked_count || 0} bg EcoQoS)`
+        : '';
       vmLine.textContent = running
-        ? `🖥 Headless Gaming VM: RUNNING (${vmInfo.ram_gb || '?'} GB · ${vmInfo.farmbot_ready ? 'RTX 3050 Ready' : 'Starting FarmBot...'}) — Host 2 monitors stay 100% free`
+        ? `🖥 Headless Gaming VM: RUNNING (${vmInfo.ram_gb || '?'} GB · ${vmInfo.farmbot_ready ? 'RTX 3050 Ready' : 'Starting FarmBot...'}${orchTag}) — Host 2 monitors stay 100% free`
         : '🖥 Headless Gaming VM: OFF (0 MB RAM used · auto-boots on Play, auto-stops on End Session)';
       vmBtn.textContent = running ? '⏹ Stop VM (Free RAM)' : '⚡ Pre-Warm VM';
       vmBtn.dataset.action = running ? 'stop' : 'start';

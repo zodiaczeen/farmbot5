@@ -54,6 +54,11 @@ class VmGamingBridge:
         self._auto_shutdown_enabled = True
         self._idle_shutdown_sec = 45.0
         self._governor_proc = None
+        try:
+            import vm_governor as _vmg
+            self._orchestrator = _vmg.DualOsResourceOrchestrator(vm_name=self.vm_name)
+        except Exception:
+            self._orchestrator = None
 
     def _run_ps(self, cmd, timeout=15):
         if os.name != 'nt':
@@ -132,17 +137,29 @@ class VmGamingBridge:
                 info['booting'] = False
                 if isinstance(health, dict):
                     info['vm_version'] = health.get('version', '')
+        if info['state'] == 'Off' and self._orchestrator is not None and self._orchestrator.snapshot().get('active'):
+            self._stop_memory_governor()
+        if self._orchestrator is not None:
+            info['orchestrator'] = self._orchestrator.snapshot()
 
         self._cache = dict(info)
         self._cache_ts = time.monotonic()
         return info
 
     def _start_memory_governor(self):
-        """Disabled: periodic EmptyWorkingSet loops cause Windows hard page-fault thrashing & audio/cursor stalls."""
-        return
+        """Start safe Dual-OS CPU Priority & EcoQoS Orchestrator (zero EmptyWorkingSet / zero page-thrashing)."""
+        if self._orchestrator is not None:
+            try:
+                self._orchestrator.start()
+            except Exception:
+                pass
 
     def _stop_memory_governor(self):
-        return
+        if self._orchestrator is not None:
+            try:
+                self._orchestrator.stop()
+            except Exception:
+                pass
 
     def cancel_auto_shutdown(self):
         with self._lock:
@@ -196,6 +213,7 @@ class VmGamingBridge:
         if not st.get('available'):
             return {'ok': False, 'error': f"Hyper-V VM '{self.vm_name}' is not installed", 'status': st}
         if st.get('state') == 'Running' and st.get('farmbot_ready'):
+            self._start_memory_governor()
             return {'ok': True, 'already_running': True, 'ip': st['ip'], 'status': st}
 
         with self._lock:

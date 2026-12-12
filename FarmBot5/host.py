@@ -29,8 +29,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 650
-APK_VERSION_NAME = '6.0.0-alpha51'
+APK_VERSION_CODE = 651
+APK_VERSION_NAME = '6.0.0-alpha52'
 _WOL_CACHE = None
 
 
@@ -1987,7 +1987,7 @@ class Controller:
             'stream_runtime.py', 'h264_streamer.py', 'native_nvenc_encoder.py', 'audio_streamer.py',
             'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
             'gaming_room.py', 'game_catalog.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py',
-            'udp_p2p.py', 'remote_gpu_profile.py', 'benchmark_gaming.py', 'vm_bridge.py',
+            'udp_p2p.py', 'remote_gpu_profile.py', 'benchmark_gaming.py', 'vm_bridge.py', 'vm_governor.py',
             'webrtc_media.py', 'webrtc_source.py',
             'bin/farmbot7_nvenc.exe',
             'FarmBot5.apk', 'FarmBot5.apk.json',

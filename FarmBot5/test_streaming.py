@@ -1983,6 +1983,56 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertTrue(received)
         self.assertIn('target=monitor%3A0', received[0])
         self.assertIn('token=tok123', received[0])
+        # Verify cross-origin header is stripped and master token is injected cleanly
+        self.assertNotIn('Origin:', received[0])
+
+    def test_alpha52_dual_os_orchestrator_and_packaging(self):
+        """Dual-OS CPU/EcoQoS Orchestrator policy, hysteresis, safety allowlist, and EXE/APK packaging coverage."""
+        import vm_governor as vmg
+
+        # 1. Policy state machine + hysteresis
+        self.assertEqual(vmg.select_orchestrator_mode(1.0, 15.0, 'code.exe', 'GUEST_BURST'), 'HOST_CODING')
+        self.assertEqual(vmg.select_orchestrator_mode(9.0, 20.0, 'code.exe', 'BALANCED'), 'HOST_CODING')
+        self.assertEqual(vmg.select_orchestrator_mode(10.0, 60.0, 'chrome.exe', 'GUEST_BURST'), 'HOST_CODING')
+        self.assertEqual(vmg.select_orchestrator_mode(10.0, 20.0, 'chrome.exe', 'HOST_CODING'), 'BALANCED')
+        self.assertEqual(vmg.select_orchestrator_mode(25.0, 18.0, 'explorer.exe', 'BALANCED'), 'GUEST_BURST')
+        # Hysteresis keeps GUEST_BURST at 14s idle & 38% CPU instead of flapping back to BALANCED
+        self.assertEqual(vmg.select_orchestrator_mode(14.0, 38.0, 'explorer.exe', 'GUEST_BURST'), 'GUEST_BURST')
+
+        # 2. Strict EcoQoS allowlist NEVER touches critical interactive/system apps
+        for forbidden in ('code.exe', 'dwm.exe', 'audiodg.exe', 'explorer.exe', 'farmbot5.exe', 'python.exe', 'vmmem'):
+            self.assertNotIn(forbidden, vmg.ECO_QOS_ALLOWLIST)
+
+        # 3. Orchestrator applies Set-VMProcessor only on transitions and cleans up cleanly on stop()
+        applied = []
+        orch = vmg.DualOsResourceOrchestrator(
+            vm_name='TestVM',
+            apply_vm_cpu_fn=lambda name, cnt, mx, wt: (applied.append((name, cnt, mx, wt)) or True),
+        )
+        with patch.object(vmg, 'get_host_idle_sec', return_value=1.0), \
+             patch.object(vmg, 'get_foreground_app_name', return_value='code.exe'), \
+             patch.object(vmg, 'get_host_ram_stats', return_value=(5.5, 65)), \
+             patch.object(vmg, '_enum_allowlisted_pids', return_value=[]):
+            orch._active = True
+            orch.step_once()
+            snap = orch.snapshot()
+            self.assertEqual(snap['mode'], 'HOST_CODING')
+            self.assertEqual(snap['vm_cpu_max'], 60)
+            self.assertEqual(snap['vm_cpu_weight'], 40)
+            self.assertEqual(len(applied), 1)
+            # Second identical step does NOT re-invoke PowerShell
+            orch.step_once()
+            self.assertEqual(len(applied), 1)
+        orch.stop()
+        self.assertFalse(orch.snapshot()['active'])
+        self.assertEqual(orch.snapshot()['mode'], 'IDLE')
+
+        # 4. Packaging coverage: vm_bridge.py & vm_governor.py present in all build/update manifests
+        src = Path(__file__).resolve().parent
+        for fname in ('host.py', 'build_windows.bat', 'FarmBot5.spec', 'release.bat'):
+            txt = (src / fname).read_text(encoding='utf-8')
+            self.assertIn('vm_bridge.py', txt, f'vm_bridge.py missing from {fname}')
+            self.assertIn('vm_governor.py', txt, f'vm_governor.py missing from {fname}')
 
 
 if __name__ == '__main__':
