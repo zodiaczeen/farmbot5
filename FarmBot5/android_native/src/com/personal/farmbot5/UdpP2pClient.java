@@ -68,6 +68,9 @@ public class UdpP2pClient {
     private volatile boolean notifiedConnected = false;
     private volatile String pendingInfoJson = "";
     private final java.util.ArrayDeque<Long> lossEpisodeTimestamps = new java.util.ArrayDeque<>();
+    private final java.util.TreeMap<Long, byte[]> reorderPending = new java.util.TreeMap<>();
+    private int reorderedRepaired = 0;
+    private int latePacketsDropped = 0;
     private int ctrlSeq = 0;
 
     private static final class FecGroup {
@@ -88,6 +91,7 @@ public class UdpP2pClient {
         final int chunkCnt;
         final boolean isKey;
         final int tsMs;
+        final long createdMs = System.currentTimeMillis();
         final byte[][] chunks;
         int received = 0;
         final List<FecGroup> fecs = new ArrayList<>(4);
@@ -522,19 +526,32 @@ public class UdpP2pClient {
                 System.arraycopy(c, 0, framed, p, c.length);
                 p += c.length;
             }
+            long now = System.currentTimeMillis();
+            // N5: Allow a short 12ms reorder window for an immediately preceding incomplete frame before declaring loss!
+            if (!slot.isKey && lastEmittedFrameId >= 0L && slot.frameId == lastEmittedFrameId + 2L) {
+                FrameSlot prevIncomplete = slots.get(lastEmittedFrameId + 1L);
+                if (prevIncomplete != null && (now - prevIncomplete.createdMs) < 12L && reorderPending.size() < 2) {
+                    reorderPending.put(slot.frameId, framed);
+                    slots.remove(slot.frameId);
+                    return;
+                }
+            }
             boolean skippedIncomplete = false;
             List<Long> stale = new ArrayList<>();
             for (Long k : slots.keySet()) {
                 if (k <= slot.frameId) {
-                    if (k < slot.frameId) skippedIncomplete = true;
+                    if (k < slot.frameId) {
+                        skippedIncomplete = true;
+                        latePacketsDropped++;
+                    }
                     stale.add(k);
                 }
             }
             for (Long k : stale) slots.remove(k);
             boolean frameGap = (lastEmittedFrameId >= 0L && slot.frameId > lastEmittedFrameId + 1L) || skippedIncomplete;
             lastEmittedFrameId = slot.frameId;
-            long now = System.currentTimeMillis();
             if (slot.isKey) {
+                reorderPending.clear();
                 awaitingKeyframe = false;
                 awaitingKeyframeSinceMs = 0L;
                 // N2: Only commit UDP active and pause WebSocket AFTER proving UDP delivered a usable IDR keyframe!
@@ -546,6 +563,7 @@ public class UdpP2pClient {
                     }
                 }
             } else if (frameGap) {
+                reorderPending.clear();
                 // N4: Sliding 10s loss-episode counter (never cleared by a single keyframe!)
                 if (!awaitingKeyframe) {
                     awaitingKeyframe = true;
@@ -580,6 +598,14 @@ public class UdpP2pClient {
             }
             lastVideoProgressMs = now;
             if (listener != null) listener.onVideoPacket(framed);
+            // Flush any buffered next frame that arrived slightly out-of-order (N5)!
+            while (!reorderPending.isEmpty() && reorderPending.firstKey() == lastEmittedFrameId + 1L) {
+                long nextFid = reorderPending.firstKey();
+                byte[] nextFramed = reorderPending.remove(nextFid);
+                lastEmittedFrameId = nextFid;
+                reorderedRepaired++;
+                if (listener != null && nextFramed != null) listener.onVideoPacket(nextFramed);
+            }
         }
     }
 

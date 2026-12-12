@@ -14,6 +14,40 @@ from datetime import datetime
 from pathlib import Path
 
 
+def _percentile(vals, pct):
+    """Return linear-interpolated percentile for finite numeric values, or None when empty."""
+    xs = sorted(float(v) for v in (vals or []) if v is not None)
+    if not xs:
+        return None
+    if len(xs) == 1:
+        return round(xs[0], 2)
+    k = (len(xs) - 1) * (max(0.0, min(100.0, float(pct))) / 100.0)
+    lo = int(k)
+    hi = min(len(xs) - 1, lo + 1)
+    frac = k - lo
+    return round(xs[lo] + (xs[hi] - xs[lo]) * frac, 2)
+
+
+def _compute_stage_stats(record):
+    """R2: Compute per-stage p50/p95/p99 intervals and >=33ms/>=50ms gap counts from timelines."""
+    c_tl = record.get('client_timeline') or []
+    h_tl = record.get('host_timeline') or []
+    pkt_v = [float(w['pkt_max_ms']) for w in c_tl if w.get('pkt_max_ms') is not None]
+    dec_v = [float(w['dec_max_ms']) for w in c_tl if w.get('dec_max_ms') is not None]
+    ren_v = [float(w['ren_max_ms']) for w in c_tl if w.get('ren_max_ms') is not None]
+    cap_v = [float(w['cap_max']) for w in h_tl if w.get('cap_max') is not None]
+    ws_v = [float(w['ws_max']) for w in h_tl if w.get('ws_max') is not None]
+    return {
+        'pkt_ms': {'p50': _percentile(pkt_v, 50), 'p95': _percentile(pkt_v, 95), 'p99': _percentile(pkt_v, 99)},
+        'dec_ms': {'p50': _percentile(dec_v, 50), 'p95': _percentile(dec_v, 95), 'p99': _percentile(dec_v, 99)},
+        'ren_ms': {'p50': _percentile(ren_v, 50), 'p95': _percentile(ren_v, 95), 'p99': _percentile(ren_v, 99)},
+        'cap_ms': {'p50': _percentile(cap_v, 50), 'p95': _percentile(cap_v, 95), 'p99': _percentile(cap_v, 99)},
+        'ws_ms': {'p50': _percentile(ws_v, 50), 'p95': _percentile(ws_v, 95), 'p99': _percentile(ws_v, 99)},
+        'ren_windows_ge_33ms': sum(1 for v in ren_v if v >= 33.3),
+        'ren_windows_ge_50ms': sum(1 for v in ren_v if v >= 50.0),
+    }
+
+
 def _safe_slug(text, fallback='device'):
     s = re.sub(r'[^a-zA-Z0-9_-]+', '_', str(text or '').strip()).strip('_')
     return (s or fallback)[:32]
@@ -215,13 +249,33 @@ def format_report_text(record):
         or int(actual.get('frames_skipped') or 0) > 0
         or float(actual.get('recovery_max_ms') or 0) > 0.0
     ):
+        tsrc = actual.get('timing_source') or 'legacy_release_vsync_proxy'
+        hz_s = f' | Display {actual.get("display_refresh_hz")}Hz' if actual.get('display_refresh_hz') else ''
+        qage_s = f' | QAge p95/max {actual.get("queue_age_p95_ms", 0)}/{actual.get("queue_age_max_ms", 0)}ms' if actual.get('queue_age_max_ms') else ''
         lines.append(
             f'Render / Recov  : Render avg {actual.get("render_interval_avg_ms", 0)}ms '
-            f'(max {actual.get("render_interval_max_ms", 0)}ms) | '
+            f'(max {actual.get("render_interval_max_ms", 0)}ms, src={tsrc}){hz_s}{qage_s} | '
             f'Skipped {actual.get("frames_skipped", 0)} | '
             f'QueueOvf {actual.get("queue_overflows", 0)} | '
             f'DecTimeouts {actual.get("decoder_timeouts", 0)} | '
             f'Recovery max {actual.get("recovery_max_ms", 0)}ms'
+        )
+    st_stats = record.get('stage_percentiles') or _compute_stage_stats(record)
+    if st_stats and st_stats.get('ren_ms', {}).get('p95') is not None:
+        rm = st_stats['ren_ms']
+        pm = st_stats['pkt_ms']
+        dm = st_stats['dec_ms']
+        lines.append(
+            f'Stage p50/95/99 : pkt={pm["p50"]}/{pm["p95"]}/{pm["p99"]}ms | '
+            f'dec={dm["p50"]}/{dm["p95"]}/{dm["p99"]}ms | '
+            f'ren={rm["p50"]}/{rm["p95"]}/{rm["p99"]}ms '
+            f'(>=33ms: {st_stats["ren_windows_ge_33ms"]}, >=50ms: {st_stats["ren_windows_ge_50ms"]})'
+        )
+    csync = record.get('clock_sync') or actual.get('clock_sync')
+    if isinstance(csync, dict) and csync.get('rtt_ms') is not None:
+        lines.append(
+            f'Clock Sync (NTP): offset={csync.get("offset_ms")}ms | rtt={csync.get("rtt_ms")}ms | '
+            f'uncertainty=+/-{csync.get("uncertainty_ms", "?")}ms | samples={csync.get("samples", 0)}'
         )
     if actual.get('transport') == 'webrtc' or actual.get('webrtc_packets_lost') or actual.get('webrtc_jitter_buf_ms'):
         lines.append(
@@ -296,7 +350,7 @@ def format_report_text(record):
 class SessionReportStore:
     """Thread-safe bounded report store on disk (<root>/session_reports/)."""
 
-    def __init__(self, root_dir, max_files=30):
+    def __init__(self, root_dir, max_files=60):
         self.dir = Path(root_dir) / 'session_reports'
         self.max_files = max(5, int(max_files))
         self._lock = threading.Lock()
@@ -304,8 +358,27 @@ class SessionReportStore:
         self._host_by_session = {}
         self._timeline_by_target = {}
         self._timeline_by_session = {}
+        self._bookmarks_by_session = {}
         self._client_sids = {}
         self._host_files_by_sid = {}
+
+    def record_bookmark(self, session_id='', target='', note='Manual stutter mark'):
+        """R2: Record a user-triggered stutter bookmark attached to the active session without pausing play."""
+        sid = str(session_id or '').strip()
+        tgt = str(target or '').strip()
+        entry = {
+            'wall_time': datetime.now().strftime('%H:%M:%S.%f')[:-3],
+            'mono_s': round(time.monotonic(), 3),
+            'target': tgt,
+            'note': str(note or 'Manual stutter mark')[:120],
+        }
+        key = (sid, tgt) if sid else ('', tgt)
+        with self._lock:
+            lst = self._bookmarks_by_session.setdefault(key, [])
+            lst.append(entry)
+            if len(lst) > 32:
+                del lst[:-32]
+        return {'ok': True, 'bookmark': entry}
 
     def has_client_report(self, session_id, target=''):
         full_sid = str(session_id or '').strip()
@@ -374,6 +447,20 @@ class SessionReportStore:
                     htl = self._timeline_by_target.get(tgt)
                 if htl:
                     record['host_timeline'] = list(htl)
+            # R2: Preserve raw timelines separately and attach bookmarks + stage percentiles!
+            if record.get('host_timeline') and 'raw_host_timeline' not in record:
+                record['raw_host_timeline'] = list(record['host_timeline'])
+            if record.get('client_timeline') and 'raw_client_timeline' not in record:
+                record['raw_client_timeline'] = list(record['client_timeline'])
+            bms = self._bookmarks_by_session.pop((raw_sid, tgt), None) or self._bookmarks_by_session.pop(('', tgt), None)
+            if bms:
+                record['bookmarks'] = bms
+                anoms = list(record.get('anomalies') or [])
+                for bm in bms:
+                    anoms.append(f'[{bm["wall_time"]}] BOOKMARK: {bm["note"]}')
+                record['anomalies'] = anoms
+            record['stage_percentiles'] = _compute_stage_stats(record)
+            record['schema_version'] = 2
             record['verdicts'] = analyze_verdicts(record)
             text = format_report_text(record)
             self.dir.mkdir(parents=True, exist_ok=True)
@@ -444,11 +531,15 @@ class SessionReportStore:
                 except OSError:
                     pass
 
-    def list_reports(self, limit=15):
+    def list_reports(self, limit=15, offset=0, target='', symptom=''):
+        limit = max(1, min(100, int(limit or 15)))
+        offset = max(0, int(offset or 0))
+        want_tgt = str(target or '').strip().lower()
+        want_sym = str(symptom or '').strip().lower()
         with self._lock:
             if not self.dir.exists():
                 return []
-            txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)[:max(limit * 3, 45)]
+            txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)
             parsed = []
             client_keys = set()
             for p in txts:
@@ -456,12 +547,14 @@ class SessionReportStore:
                 src = ''
                 sid = ''
                 tgt = ''
+                verdicts_all = ''
                 jp = p.with_suffix('.json')
                 if jp.exists():
                     try:
                         j = json.loads(jp.read_text(encoding='utf-8'))
                         vs = j.get('verdicts') or []
                         summary = vs[0] if vs else ''
+                        verdicts_all = ' '.join(str(v) for v in vs).lower()
                         src = str(j.get('source') or '').lower()
                         sid = str(j.get('session_id') or '').strip()
                         tgt = str((j.get('intended') or {}).get('target') or '').strip()
@@ -469,23 +562,27 @@ class SessionReportStore:
                         pass
                 if src and src != 'pc-host' and sid:
                     client_keys.add((sid, tgt))
-                parsed.append((p, summary, src, sid, tgt))
+                parsed.append((p, summary, src, sid, tgt, verdicts_all))
             out = []
-            for p, summary, src, sid, tgt in parsed:
+            for p, summary, src, sid, tgt, verdicts_all in parsed:
                 if src == 'pc-host':
                     if sid and ((sid, tgt) in client_keys or (not tgt and any(k[0] == sid for k in client_keys))):
                         continue
                     if summary.startswith('NO MEASUREMENTS:'):
                         continue
+                if want_tgt and tgt.lower() != want_tgt:
+                    continue
+                if want_sym and want_sym not in verdicts_all:
+                    continue
                 out.append({
                     'file': p.name,
                     'mtime': p.stat().st_mtime,
                     'size': p.stat().st_size,
+                    'target': tgt,
+                    'source': src,
                     'summary': summary,
                 })
-                if len(out) >= limit:
-                    break
-            return out
+            return out[offset:offset + limit]
 
     def read_report(self, filename):
         name = Path(str(filename or '')).name

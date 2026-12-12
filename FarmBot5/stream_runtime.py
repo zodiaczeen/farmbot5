@@ -423,13 +423,25 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                               'cap_mode': cap_mode, 'dxgi_err': dxgi_err,
                               'dxgi_fails': dxgi_fails_delta,
                               'link': 'lan' if is_lan else 'wan'}
+                    # S2: Use real per-viewer network send delay (excluding slow spectators) when running inside VideoBroadcastHub!
+                    get_viewer_ms = state.get('_get_player_send_ms')
+                    eff_send_ms = max_s_ms
+                    if callable(get_viewer_ms):
+                        try:
+                            v_ms = float(get_viewer_ms() or 0.0)
+                            if v_ms > eff_send_ms:
+                                eff_send_ms = round(v_ms, 2)
+                        except Exception:
+                            pass
+                    status['effective_player_send_ms'] = eff_send_ms
+                    status['idr_req_to_out_ms'] = round(float(getattr(enc, 'idr_req_to_out_ms', 0.0) or 0.0), 2)
                     if on_status:
                         on_status(status)
                     send(json.dumps(status), opcode=1)
                     last_status = now
-                    # Adaptive WAN Bitrate Controller: smoothly step down on cellular congestion & recover when clear!
+                    # Adaptive WAN Bitrate Controller: smoothly step down on real player congestion & recover when clear!
                     if not is_lan and quality != '360' and cur_pkts > 0:
-                        if max_s_ms >= 65.0:
+                        if eff_send_ms >= 65.0:
                             wan_high_ticks += 1
                             wan_clean_ticks = 0
                             if wan_high_ticks >= 2 and wan_scale > 0.40:
@@ -504,7 +516,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
 class _SharedVideoSubscriber:
     """Keyframe-safe per-client queue subscribed to a single shared NVENC broadcast hub."""
 
-    def __init__(self, hub_key, hub, on_need_keyframe=None, max_live=6):
+    def __init__(self, hub_key, hub, on_need_keyframe=None, max_live=6, is_spectator=False):
         self.hub_key = hub_key
         self._hub = hub
         self._on_need_keyframe = on_need_keyframe
@@ -512,23 +524,53 @@ class _SharedVideoSubscriber:
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._q = collections.deque()
+        self._q_ts = collections.deque()
         self._needs_key = True
         self._seeded_cap = self._max_live
         self._closed = False
         self.info_payload = None
         self.dropped_to_key = 0
+        self.is_spectator = bool(is_spectator)
+        self.last_send_ms = 0.0
+        self.win_send_max_ms = 0.0
+        self.last_queue_age_ms = 0.0
+        self.win_queue_age_max_ms = 0.0
+
+    def record_delivery(self, send_ms, queue_age_ms=0.0):
+        """S2: Record real per-viewer socket/UDP send latency & queue age."""
+        s = max(0.0, float(send_ms or 0.0))
+        q = max(0.0, float(queue_age_ms or 0.0))
+        with self._lock:
+            self.last_send_ms = s
+            if s > self.win_send_max_ms:
+                self.win_send_max_ms = s
+            self.last_queue_age_ms = q
+            if q > self.win_queue_age_max_ms:
+                self.win_queue_age_max_ms = q
+
+    def drain_delivery_window(self):
+        with self._lock:
+            s_max = self.win_send_max_ms
+            q_max = self.win_queue_age_max_ms
+            self.win_send_max_ms = 0.0
+            self.win_queue_age_max_ms = 0.0
+        return s_max, q_max
 
     def seed_gop(self, key_packet, deltas):
         """Atomically seed a fresh viewer with [keyframe, *deltas] without ever evicting the keyframe."""
         if not key_packet:
             return False
+        now = time.monotonic()
         with self._cond:
             if self._closed:
                 return False
             self._q.clear()
+            self._q_ts.clear()
             self._q.append(key_packet)
+            self._q_ts.append(now)
             for pkt in deltas:
                 self._q.append(pkt)
+                self._q_ts.append(now)
             # Allow the initial seed burst to drain before applying the live max_live cap
             self._seeded_cap = max(self._max_live, len(self._q) + self._max_live)
             self._needs_key = False
@@ -537,18 +579,22 @@ class _SharedVideoSubscriber:
 
     def push_packet(self, packet, is_key=False):
         need_kf = False
+        now = time.monotonic()
         with self._cond:
             if self._closed:
                 return
             if packet is None:
                 self._q.append(None)
+                self._q_ts.append(now)
                 self._cond.notify_all()
                 return
             if self._needs_key:
                 if not is_key:
                     return
                 self._q.clear()
+                self._q_ts.clear()
                 self._q.append(packet)
+                self._q_ts.append(now)
                 self._needs_key = False
                 self._seeded_cap = self._max_live
                 self._cond.notify_all()
@@ -558,11 +604,14 @@ class _SharedVideoSubscriber:
             if len(self._q) >= cap:
                 if is_key:
                     self._q.clear()
+                    self._q_ts.clear()
                     self._q.append(packet)
+                    self._q_ts.append(now)
                     self._seeded_cap = self._max_live
                 else:
                     # Slow viewer fell behind: clear broken sequence and resume cleanly on a fresh keyframe!
                     self._q.clear()
+                    self._q_ts.clear()
                     self._needs_key = True
                     self._seeded_cap = self._max_live
                     self.dropped_to_key += 1
@@ -570,6 +619,7 @@ class _SharedVideoSubscriber:
                 self._cond.notify_all()
             else:
                 self._q.append(packet)
+                self._q_ts.append(now)
                 self._cond.notify_all()
         if need_kf and self._on_need_keyframe:
             try:
@@ -584,6 +634,12 @@ class _SharedVideoSubscriber:
             if not self._q:
                 return None
             pkt = self._q.popleft()
+            enq_at = self._q_ts.popleft() if self._q_ts else time.monotonic()
+            if pkt is not None:
+                age_ms = max(0.0, (time.monotonic() - enq_at) * 1000.0)
+                self.last_queue_age_ms = age_ms
+                if age_ms > self.win_queue_age_max_ms:
+                    self.win_queue_age_max_ms = age_ms
             if len(self._q) <= self._max_live:
                 self._seeded_cap = self._max_live
             return pkt
@@ -621,11 +677,24 @@ class _SharedVideoChannel:
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
+    def effective_player_send_ms(self):
+        """S2: Aggregate real per-viewer network send latency for active players only (slow spectators isolated!)."""
+        with self.lock:
+            subs = list(self.subs)
+        players = [s for s in subs if not getattr(s, 'is_spectator', False)]
+        pool = players if players else subs
+        worst = 0.0
+        for s in pool:
+            s_max, _ = s.drain_delivery_window()
+            if s_max > worst:
+                worst = s_max
+        return worst
+
     def request_keyframe(self):
-        """Request an in-band keyframe if supported, WITHOUT restarting the shared encoder for other viewers."""
+        """S1: Request an in-band keyframe (rate-limited), NEVER restarting the shared encoder for other viewers."""
         with self.lock:
             now = time.monotonic()
-            if now - self._last_kf_req < 1.5:
+            if now - self._last_kf_req < 0.35:
                 return False
             self._last_kf_req = now
             enc = getattr(self, '_active_encoder', None)
@@ -684,6 +753,7 @@ class _SharedVideoChannel:
             'is_lan': is_lan,
             'gaming': is_gaming,
             'gen': 0,
+            '_get_player_send_ms': self.effective_player_send_ms,
         }
         with self.lock:
             self._state = state
@@ -707,6 +777,7 @@ class _SharedVideoChannel:
                         for sub in targets:
                             with sub._cond:
                                 sub._q.clear()
+                                sub._q_ts.clear()
                                 sub._needs_key = True
                                 sub._seeded_cap = sub._max_live
                             sub.info_payload = tagged
@@ -750,13 +821,13 @@ class VideoBroadcastHub:
         self._lock = threading.Lock()
         self._channels = {}
 
-    def subscribe(self, ctrl, key, encoder_factory, on_status=None):
+    def subscribe(self, ctrl, key, encoder_factory, on_status=None, is_spectator=False):
         with self._lock:
             ch = self._channels.get(key)
             if ch is None or ch.stop.is_set():
                 ch = _SharedVideoChannel(key, ctrl, encoder_factory, on_status=on_status)
                 self._channels[key] = ch
-            sub = _SharedVideoSubscriber(key, self, on_need_keyframe=ch.request_keyframe)
+            sub = _SharedVideoSubscriber(key, self, on_need_keyframe=ch.request_keyframe, is_spectator=is_spectator)
             info = ch.add_subscriber(sub)
             if info:
                 sub.info_payload = info
@@ -772,7 +843,7 @@ class VideoBroadcastHub:
 _VIDEO_HUB = VideoBroadcastHub()
 
 
-def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, encoder_factory, on_status=None):
+def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, encoder_factory, on_status=None, is_spectator=False):
     """Subscribe an external transport (e.g. Direct UDP P2P) to the shared 1-to-N NVENC hub."""
     key = (
         str(target),
@@ -782,7 +853,7 @@ def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, 
         bool(is_lan),
         bool(gaming),
     )
-    return _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status)
+    return _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=on_status, is_spectator=is_spectator)
 
 
 def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None):
@@ -799,7 +870,10 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
             bool(state.get('is_lan', False)),
             bool(state.get('gaming', False)),
         )
-        sub, ch = _VIDEO_HUB.subscribe(ctrl, key, encoder_factory, on_status=None)
+        sub, ch = _VIDEO_HUB.subscribe(
+            ctrl, key, encoder_factory, on_status=None,
+            is_spectator=bool(state.get('is_spectator', False)),
+        )
         state['on_req_kf'] = ch.request_keyframe
         sent_info = ''
         last_st = 0.0
@@ -828,6 +902,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
             base['ws_send_ms_win_max'] = win_max
             base['ws_send_ms_max'] = round(max(ws_send_session_max, win_max), 2)
             base['max_send_ms'] = round(max(ws_send_session_max, win_max), 2)
+            base['viewer_queue_age_ms'] = round(float(getattr(sub, 'last_queue_age_ms', 0.0) or 0.0), 2)
             base['host_overflows'] = int(sub.dropped_to_key)
             ws_send_sum_ms = 0.0
             ws_send_cnt = 0
@@ -856,6 +931,7 @@ def run_shared_video(ctrl, state, closed, send, encoder_factory, on_status=None)
                     t_ws = time.perf_counter()
                     send(pkt, opcode=2)
                     dt_ws = (time.perf_counter() - t_ws) * 1000.0
+                    sub.record_delivery(dt_ws, sub.last_queue_age_ms)
                     ws_send_sum_ms += dt_ws
                     ws_send_cnt += 1
                     if dt_ws > ws_send_max_ms:

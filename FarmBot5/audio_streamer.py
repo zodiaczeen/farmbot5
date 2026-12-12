@@ -24,6 +24,7 @@ def _find_ffmpeg():
 
 _SAVED_PC_VOL = None
 _SAVED_PC_MUTE = None
+_SAVED_ENDPOINT_ID = None
 _PC_SILENCED_BY_US = False
 _PC_MUTED_BY_US = False
 
@@ -61,6 +62,10 @@ def _get_endpoint_volume():
                       (['in'], c_uint, 'dwClsCtx'),
                       (['in'], c_void_p, 'pActivationParams'),
                       (['out'], POINTER(c_void_p), 'ppInterface')),
+            COMMETHOD([], ctypes.HRESULT, 'OpenPropertyStore',
+                      (['in'], c_uint, 'stgmAccess'), (['out'], POINTER(c_void_p), 'ppProperties')),
+            COMMETHOD([], ctypes.HRESULT, 'GetId',
+                      (['out'], POINTER(ctypes.c_wchar_p), 'ppstrId')),
         ]
 
     class IMMDeviceEnumerator(IUnknown):
@@ -79,6 +84,336 @@ def _get_endpoint_volume():
     iid = IAudioEndpointVolume._iid_
     ptr = dev.Activate(ctypes.byref(iid), CLSCTX_ALL, None)
     return ctypes.cast(ptr, POINTER(IAudioEndpointVolume))
+
+
+def _get_default_endpoint_id():
+    try:
+        import ctypes
+        from ctypes import POINTER, c_int, c_uint, c_void_p, c_wchar_p
+        import comtypes
+        from comtypes import CLSCTX_ALL, COMMETHOD, GUID, IUnknown
+
+        class _IMMDev(IUnknown):
+            _iid_ = GUID('{D666063F-1587-4E43-81F1-B948E807363F}')
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, 'Activate', (['in'], POINTER(GUID), 'iid'), (['in'], c_uint, 'dwClsCtx'), (['in'], c_void_p, 'pActivationParams'), (['out'], POINTER(c_void_p), 'ppInterface')),
+                COMMETHOD([], ctypes.HRESULT, 'OpenPropertyStore', (['in'], c_uint, 'stgmAccess'), (['out'], POINTER(c_void_p), 'ppProperties')),
+                COMMETHOD([], ctypes.HRESULT, 'GetId', (['out'], POINTER(c_wchar_p), 'ppstrId')),
+            ]
+
+        class _IMMEnum(IUnknown):
+            _iid_ = GUID('{A95664D2-9614-4F35-A746-DE8DB63617E6}')
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, 'EnumAudioEndpoints', (['in'], c_int, 'dataFlow'), (['in'], c_uint, 'dwStateMask'), (['out'], POINTER(c_void_p), 'ppDevices')),
+                COMMETHOD([], ctypes.HRESULT, 'GetDefaultAudioEndpoint', (['in'], c_int, 'dataFlow'), (['in'], c_int, 'role'), (['out'], POINTER(POINTER(_IMMDev)), 'ppEndpoint')),
+            ]
+
+        comtypes.CoInitialize()
+        enum = comtypes.CoCreateInstance(GUID('{BCDE0395-E52F-467C-8E3D-C4579291692E}'), interface=_IMMEnum, clsctx=CLSCTX_ALL)
+        dev = enum.GetDefaultAudioEndpoint(0, 1)
+        return str(dev.GetId() or '')
+    except Exception:
+        return ''
+
+
+def process_loopback_supported():
+    """Return True on Windows 10 20348+ / Windows 11 where WASAPI Process-Tree Loopback is available."""
+    if os.name != 'nt':
+        return False
+    try:
+        import sys
+        ver = sys.getwindowsversion()
+        return int(getattr(ver, 'build', 0)) >= 20348
+    except Exception:
+        return False
+
+
+class ProcessLoopbackAudioStreamer:
+    """A2: Windows 10/11 WASAPI Process-Tree Audio Loopback -> AAC-LC (ADTS) streamer.
+
+    Captures ONLY the target game's process tree (excluding unrelated desktop apps/browser/calls).
+    Never silently substitutes full-system loopback if process activation fails.
+    """
+
+    def __init__(self, target_pid, bitrate_kbps=128):
+        self.target_pid = int(target_pid or 0)
+        if self.target_pid <= 0:
+            raise RuntimeError('Process-tree audio isolation requires a valid target game PID')
+        if not process_loopback_supported():
+            raise RuntimeError('Windows build does not support WASAPI process-tree loopback (requires build >= 20348)')
+        self.ffmpeg = _find_ffmpeg()
+        if not self.ffmpeg:
+            raise RuntimeError('ffmpeg unavailable for process-tree audio streaming')
+        self.bitrate = max(64, min(192, int(bitrate_kbps)))
+        self.rate = 48000
+        self.channels = 2
+        self.device_name = f'ProcessLoopback(pid={self.target_pid})'
+        self.isolated = True
+        self.closed = False
+        self._close_lock = threading.Lock()
+        self._pcm_q = queue.Queue(maxsize=24)
+        self._ready_ev = threading.Event()
+        self._init_err = None
+        self._device_changed = False
+
+        cmd = [
+            self.ffmpeg,
+            '-hide_banner', '-loglevel', 'error',
+            '-fflags', 'nobuffer', '-flags', 'low_delay',
+            '-f', 's16le', '-ar', str(self.rate), '-ac', str(self.channels),
+            '-i', 'pipe:0',
+            '-c:a', 'aac', '-ar', '48000', '-ac', '2', '-b:a', f'{self.bitrate}k',
+            '-flush_packets', '1', '-f', 'adts', 'pipe:1',
+        ]
+        self.proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            bufsize=0,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        self._stdin_fd = self.proc.stdin.fileno()
+        self._cap_thread = threading.Thread(target=self._wasapi_process_loop, daemon=True)
+        self._cap_thread.start()
+        self._ready_ev.wait(timeout=3.0)
+        if self._init_err is not None:
+            self.close()
+            raise RuntimeError(f'Process-tree audio loopback failed for PID {self.target_pid}: {self._init_err}')
+        self._pump_thread = threading.Thread(target=self._pump_loop, daemon=True)
+        self._pump_thread.start()
+
+    def _wasapi_process_loop(self):
+        import ctypes
+        import time as _t
+        from ctypes import POINTER, Structure, byref, c_int, c_long, c_ubyte, c_uint, c_uint16, c_uint32, c_uint64, c_ushort, c_void_p, c_wchar_p
+        import comtypes
+        from comtypes import COMMETHOD, GUID, IUnknown
+
+        class WAVEFORMATEX(Structure):
+            _fields_ = [
+                ('wFormatTag', c_ushort), ('nChannels', c_ushort),
+                ('nSamplesPerSec', c_uint32), ('nAvgBytesPerSec', c_uint32),
+                ('nBlockAlign', c_ushort), ('wBitsPerSample', c_ushort), ('cbSize', c_ushort),
+            ]
+
+        class AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS(Structure):
+            _fields_ = [('TargetProcessId', c_uint32), ('ProcessLoopbackMode', c_uint32)]
+
+        class AUDIOCLIENT_ACTIVATION_PARAMS(Structure):
+            _fields_ = [('ActivationType', c_uint32), ('ProcessLoopbackParams', AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS)]
+
+        class BLOB(Structure):
+            _fields_ = [('cbSize', c_uint32), ('pBlobData', c_void_p)]
+
+        class PROPVARIANT_BLOB(Structure):
+            _fields_ = [
+                ('vt', c_ushort), ('wReserved1', c_ushort), ('wReserved2', c_ushort), ('wReserved3', c_ushort),
+                ('blob', BLOB),
+            ]
+
+        IID_IAudioClient = GUID('{1CB9AD4C-DBFA-4c32-B178-C2F568A703B2}')
+        IID_IAudioCaptureClient = GUID('{C8ADBD64-E71E-48a0-A4DE-185C395CD317}')
+        IID_IActivateCompletion = GUID('{41D949AB-9862-444A-80F6-C261334DA5EB}')
+        IID_IAgileObject = GUID('{94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90}')
+
+        class IActivateAudioInterfaceAsyncOperation(IUnknown):
+            _iid_ = GUID('{72A22D78-CDE4-431D-B8CC-843A71199B6D}')
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, 'GetActivateResult',
+                          (['out'], POINTER(ctypes.HRESULT), 'activateResult'),
+                          (['out'], POINTER(POINTER(IUnknown)), 'activatedInterface')),
+            ]
+
+        class IAudioClient(IUnknown):
+            _iid_ = IID_IAudioClient
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, 'Initialize',
+                          (['in'], c_uint32, 'ShareMode'), (['in'], c_uint32, 'StreamFlags'),
+                          (['in'], c_uint64, 'hnsBufferDuration'), (['in'], c_uint64, 'hnsPeriodicity'),
+                          (['in'], POINTER(WAVEFORMATEX), 'pFormat'), (['in'], c_void_p, 'AudioSessionGuid')),
+                COMMETHOD([], ctypes.HRESULT, 'GetBufferSize', (['out'], POINTER(c_uint32), 'pNumBufferFrames')),
+                COMMETHOD([], ctypes.HRESULT, 'GetStreamLatency', (['out'], POINTER(c_uint64), 'phnsLatency')),
+                COMMETHOD([], ctypes.HRESULT, 'GetCurrentPadding', (['out'], POINTER(c_uint32), 'pNumPaddingFrames')),
+                COMMETHOD([], ctypes.HRESULT, 'IsFormatSupported', (['in'], c_uint32, 'ShareMode'), (['in'], POINTER(WAVEFORMATEX), 'pFormat'), (['out'], POINTER(c_void_p), 'ppClosestMatch')),
+                COMMETHOD([], ctypes.HRESULT, 'GetMixFormat', (['out'], POINTER(c_void_p), 'ppDeviceFormat')),
+                COMMETHOD([], ctypes.HRESULT, 'GetDevicePeriod', (['out'], POINTER(c_uint64), 'phnsDefault'), (['out'], POINTER(c_uint64), 'phnsMin')),
+                COMMETHOD([], ctypes.HRESULT, 'Start'),
+                COMMETHOD([], ctypes.HRESULT, 'Stop'),
+                COMMETHOD([], ctypes.HRESULT, 'Reset'),
+                COMMETHOD([], ctypes.HRESULT, 'SetEventHandle', (['in'], c_void_p, 'eventHandle')),
+                COMMETHOD([], ctypes.HRESULT, 'GetService', (['in'], POINTER(GUID), 'riid'), (['out'], POINTER(c_void_p), 'ppv')),
+            ]
+
+        class IAudioCaptureClient(IUnknown):
+            _iid_ = IID_IAudioCaptureClient
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, 'GetBuffer',
+                          (['out'], POINTER(c_void_p), 'ppData'), (['out'], POINTER(c_uint32), 'pNumFramesToRead'),
+                          (['out'], POINTER(c_uint32), 'pdwFlags'), (['out'], POINTER(c_uint64), 'pu64DevicePosition'),
+                          (['out'], POINTER(c_uint64), 'pu64QPCPosition')),
+                COMMETHOD([], ctypes.HRESULT, 'ReleaseBuffer', (['in'], c_uint32, 'NumFramesRead')),
+                COMMETHOD([], ctypes.HRESULT, 'GetNextPacketSize', (['out'], POINTER(c_uint32), 'pNumFramesInNextPacket')),
+            ]
+
+        class IActivateAudioInterfaceCompletionHandler(IUnknown):
+            _iid_ = IID_IActivateCompletion
+            _methods_ = [
+                COMMETHOD([], ctypes.HRESULT, 'ActivateCompleted', (['in'], POINTER(IActivateAudioInterfaceAsyncOperation), 'activateOperation')),
+            ]
+
+        done_ev = threading.Event()
+        res_holder = {'hr': -1, 'unk': None}
+
+        class IAgileObject(IUnknown):
+            _iid_ = IID_IAgileObject
+            _methods_ = []
+
+        class _Handler(comtypes.COMObject):
+            _com_interfaces_ = [IActivateAudioInterfaceCompletionHandler, IAgileObject]
+
+            def ActivateCompleted(self, this, op):
+                try:
+                    hr, unk = op.GetActivateResult()
+                    res_holder['hr'] = int(hr)
+                    res_holder['unk'] = unk
+                except Exception as exc:
+                    res_holder['err'] = exc
+                finally:
+                    done_ev.set()
+                return 0
+
+        com_inited = False
+        audio_client = None
+        try:
+            ctypes.windll.ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+            com_inited = True
+            params = AUDIOCLIENT_ACTIVATION_PARAMS()
+            params.ActivationType = 1  # AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+            params.ProcessLoopbackParams.TargetProcessId = self.target_pid
+            params.ProcessLoopbackParams.ProcessLoopbackMode = 0  # INCLUDE_TARGET_PROCESS_TREE
+
+            pv = PROPVARIANT_BLOB()
+            pv.vt = 65  # VT_BLOB
+            pv.blob.cbSize = ctypes.sizeof(params)
+            pv.blob.pBlobData = ctypes.addressof(params)
+
+            handler = _Handler()
+            handler_ptr = handler.QueryInterface(IActivateAudioInterfaceCompletionHandler)
+            mmdev = ctypes.windll.mmdevapi
+            mmdev.ActivateAudioInterfaceAsync.argtypes = [
+                c_wchar_p, POINTER(GUID), POINTER(PROPVARIANT_BLOB),
+                POINTER(IActivateAudioInterfaceCompletionHandler), POINTER(POINTER(IActivateAudioInterfaceAsyncOperation)),
+            ]
+            mmdev.ActivateAudioInterfaceAsync.restype = ctypes.HRESULT
+            async_op = POINTER(IActivateAudioInterfaceAsyncOperation)()
+            hr_call = mmdev.ActivateAudioInterfaceAsync(
+                'VAD\\Process_Loopback', byref(IID_IAudioClient), byref(pv), handler_ptr, byref(async_op),
+            )
+            if hr_call < 0:
+                raise OSError(f'ActivateAudioInterfaceAsync HRESULT=0x{hr_call & 0xFFFFFFFF:08X}')
+            if not done_ev.wait(timeout=2.5):
+                raise TimeoutError('ActivateAudioInterfaceAsync timed out')
+            if res_holder.get('err') is not None:
+                raise res_holder['err']
+            if res_holder['hr'] < 0 or res_holder['unk'] is None:
+                raise OSError(f'Process loopback activation failed HRESULT=0x{res_holder["hr"] & 0xFFFFFFFF:08X}')
+
+            audio_client = res_holder['unk'].QueryInterface(IAudioClient)
+            wfx = WAVEFORMATEX()
+            wfx.wFormatTag = 1  # WAVE_FORMAT_PCM
+            wfx.nChannels = 2
+            wfx.nSamplesPerSec = 48000
+            wfx.wBitsPerSample = 16
+            wfx.nBlockAlign = 4
+            wfx.nAvgBytesPerSec = 48000 * 4
+            wfx.cbSize = 0
+            # AUDCLNT_STREAMFLAGS_LOOPBACK (0x00020000) | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM (0x80000000) | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY (0x08000000)
+            flags = 0x00020000 | 0x80000000 | 0x08000000
+            audio_client.Initialize(0, flags, 200000, 0, byref(wfx), None)  # 20ms buffer
+            cap_ptr = audio_client.GetService(byref(IID_IAudioCaptureClient))
+            cap = ctypes.cast(cap_ptr, POINTER(IAudioCaptureClient))
+            audio_client.Start()
+            self._ready_ev.set()
+
+            while not self.closed:
+                pkt_frames = int(cap.GetNextPacketSize())
+                if pkt_frames <= 0:
+                    _t.sleep(0.008)
+                    continue
+                while pkt_frames > 0 and not self.closed:
+                    data_ptr, num_frames, buf_flags, _, _ = cap.GetBuffer()
+                    n_bytes = int(num_frames) * 4
+                    if n_bytes > 0:
+                        if buf_flags & 0x2:  # AUDCLNT_BUFFERFLAGS_SILENT
+                            chunk = b'\x00' * n_bytes
+                        else:
+                            chunk = ctypes.string_at(data_ptr, n_bytes)
+                        try:
+                            self._pcm_q.put_nowait(chunk)
+                        except queue.Full:
+                            try:
+                                self._pcm_q.get_nowait()
+                                self._pcm_q.put_nowait(chunk)
+                            except queue.Empty:
+                                pass
+                    cap.ReleaseBuffer(num_frames)
+                    pkt_frames = int(cap.GetNextPacketSize())
+        except Exception as exc:
+            self._init_err = exc
+            self._ready_ev.set()
+        finally:
+            if audio_client is not None:
+                try:
+                    audio_client.Stop()
+                except Exception:
+                    pass
+            if com_inited:
+                try:
+                    ctypes.windll.ole32.CoUninitialize()
+                except Exception:
+                    pass
+
+    def _pump_loop(self):
+        silence = b'\x00' * (960 * 4)  # 20ms of 48kHz stereo s16le
+        while not self.closed and self.proc.poll() is None:
+            try:
+                data = self._pcm_q.get(timeout=0.025)
+            except queue.Empty:
+                data = silence
+            if self.closed:
+                break
+            try:
+                os.write(self._stdin_fd, data)
+            except OSError:
+                break
+
+    def iter_adts_frames(self):
+        return WasapiAudioStreamer.iter_adts_frames(self)
+
+    def close(self):
+        with self._close_lock:
+            if self.closed:
+                return
+            self.closed = True
+        try:
+            if self.proc.stdin:
+                self.proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            self.proc.terminate()
+            self.proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+        try:
+            if self.proc.stdout:
+                self.proc.stdout.close()
+        except Exception:
+            pass
 
 
 def set_pc_audio_route(mode):
@@ -487,8 +822,19 @@ class AudioBroadcastHub:
 
 
 _AUDIO_HUB = AudioBroadcastHub()
+_PROC_AUDIO_HUBS = {}
+_PROC_HUB_LOCK = threading.Lock()
 
 
-def subscribe_audio(bitrate_kbps=128):
-    """Subscribe a client WebSocket to the shared multi-phone WASAPI audio broadcast hub."""
+def subscribe_audio(bitrate_kbps=128, game_pid=0, isolate_game=False):
+    """Subscribe a client WebSocket to shared system WASAPI or A2 process-tree game audio.
+
+    When isolate_game=True (and game_pid > 0), captures ONLY that game's process tree and
+    NEVER silently substitutes full-system audio on failure!
+    """
+    pid = int(game_pid or 0)
+    if isolate_game:
+        if pid <= 0:
+            raise RuntimeError('Game-only audio requested but no verified game PID is active')
+        return ProcessLoopbackAudioStreamer(target_pid=pid, bitrate_kbps=bitrate_kbps)
     return _AUDIO_HUB.subscribe(bitrate_kbps=bitrate_kbps)

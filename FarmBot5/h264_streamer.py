@@ -418,6 +418,21 @@ class H264Encoder:
             creationflags=self.creationflags,
         )
         self._stdin_fd = self.proc.stdin.fileno()
+        self._idr_req_at = 0.0
+        self._idr_last_forced = 0.0
+        self.idr_req_to_out_ms = 0.0
+        self.idr_forced_count = 0
+        self._frames_since_key = 0
+
+    def force_keyframe(self, min_interval_s=0.35):
+        """S1: Rate-limited keyframe request hook; records request time to measure real IDR latency."""
+        now = time.monotonic()
+        if now - getattr(self, '_idr_last_forced', 0.0) < float(min_interval_s):
+            return False
+        self._idr_last_forced = now
+        self._idr_req_at = now
+        self.idr_forced_count = getattr(self, 'idr_forced_count', 0) + 1
+        return True
 
     def push_frame(self, frame, cap_ts=None):
         """Send BGRA directly to NVENC (BT.709 HD) or pre-allocated YUV420p (zero per-frame heap churn!)."""
@@ -482,6 +497,14 @@ class H264Encoder:
     def _pack_au(self, au, is_key=None):
         codec = self.active_codec
         key_flag = (1 if is_key else 0) if is_key is not None else (1 if _is_keyframe_au(au, codec=codec) else 0)
+        if key_flag:
+            self._frames_since_key = 0
+            req_at = getattr(self, '_idr_req_at', 0.0)
+            if req_at > 0.0:
+                self.idr_req_to_out_ms = round((time.monotonic() - req_at) * 1000.0, 2)
+                self._idr_req_at = 0.0
+        else:
+            self._frames_since_key = getattr(self, '_frames_since_key', 0) + 1
         pts_q = getattr(self, '_pts_queue', None)
         if pts_q:
             ts_ms = pts_q.popleft()

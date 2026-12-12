@@ -351,7 +351,9 @@ class UdpP2pSession:
                         except Exception:
                             pass
                 elif mtype == 'room_ping':
-                    self._send_control_reply({'type': 'room_pong', 't': msg.get('t', 0)})
+                    t1_ms = int(time.monotonic() * 1000.0)
+                    t2_ms = int(time.monotonic() * 1000.0)
+                    self._send_control_reply({'type': 'room_pong', 't': msg.get('t', 0), 't1': t1_ms, 't2': t2_ms})
                 elif not self.is_buddy_only:
                     if self.gaming and rm.active and rm.locked_no_touch:
                         if mtype != 'audio_route' or not (self.perms.get('admin') or self.perms.get('pc_control')):
@@ -416,11 +418,24 @@ class UdpP2pSession:
                         pass
                     continue
                 drop_until_key = False
-                pace = len(dgrams) > 4
-                for idx_d, dg in enumerate(dgrams):
+                # N5: Byte-paced UDP burst smoothing (scales to bitrate instead of hardcoded 4-packet sleep!)
+                t_send0 = time.perf_counter()
+                bytes_paced = 0
+                target_bps = 45_000_000.0 if is_lan else 14_000_000.0  # bits/sec pacing ceiling
+                bytes_per_sec = target_bps / 8.0
+                for dg in dgrams:
                     self._send_raw(dg)
-                    if pace and (idx_d & 3) == 3:
-                        time.sleep(0.00025)
+                    bytes_paced += len(dg)
+                    if len(dgrams) > 6:
+                        want_elapsed = bytes_paced / bytes_per_sec
+                        actual_elapsed = time.perf_counter() - t_send0
+                        if want_elapsed - actual_elapsed >= 0.00025:
+                            time.sleep(min(0.002, want_elapsed - actual_elapsed))
+                dt_udp_ms = (time.perf_counter() - t_send0) * 1000.0
+                try:
+                    sub.record_delivery(dt_udp_ms, sub.last_queue_age_ms)
+                except Exception:
+                    pass
         finally:
             try:
                 sub.close()

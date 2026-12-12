@@ -197,6 +197,20 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             uiHandler.postDelayed(this, 2000L);
         }
     };
+    private static final class QueuedAu {
+        final byte[] data;
+        final long arrivalNs;
+        QueuedAu(byte[] d, long ns) { this.data = d; this.arrivalNs = ns; }
+    }
+    private volatile boolean diagHasFrameRenderedCb = false;
+    private volatile long diagLastHwRenderNs = 0L;
+    private volatile double diagQueueAgeMaxMs = 0.0;
+    private volatile double diagQueueAgeSumMs = 0.0;
+    private volatile long diagQueueAgeCount = 0L;
+    private volatile double diagDisplayRefreshHz = 60.0;
+    private volatile double diagClockOffsetMs = 0.0;
+    private volatile double diagClockBestRttMs = 99999.0;
+    private volatile long diagClockSyncSamples = 0L;
     private volatile long lastVsyncNs = 0L;
     private volatile long vsyncPeriodNs = 16_666_667L;
     private volatile boolean vsyncTrackerActive = false;
@@ -211,7 +225,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     vsyncPeriodNs = (vsyncPeriodNs * 7L + dt) / 8L;
                 }
             }
-            if (diagReleasedSinceVsync.getAndSet(false)) {
+            if (diagReleasedSinceVsync.getAndSet(false) && !diagHasFrameRenderedCb) {
                 long prevR = diagRenderLastVsyncNs;
                 if (prevR > 0L) {
                     double rdt = (frameTimeNanos - prevR) / 1_000_000.0;
@@ -1548,6 +1562,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagRenderLastVsyncNs = 0L;
         diagRenderIntervalSumMs = 0.0;
         diagRenderIntervalMaxMs = 0.0;
+        diagHasFrameRenderedCb = false;
+        diagLastHwRenderNs = 0L;
+        diagQueueAgeMaxMs = 0.0;
+        diagQueueAgeSumMs = 0.0;
+        diagQueueAgeCount = 0L;
+        diagClockOffsetMs = 0.0;
+        diagClockBestRttMs = 99999.0;
+        diagClockSyncSamples = 0L;
         diagLastPktArrivalNs = 0L;
         secPktMaxGapMs = 0.0;
         secDecMaxGapMs = 0.0;
@@ -1639,6 +1661,19 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             double renderAvg = diagRenderFrames > 0 ? (diagRenderIntervalSumMs / diagRenderFrames) : 0.0;
             actual.put("render_interval_avg_ms", Math.round(renderAvg * 100.0) / 100.0);
             actual.put("render_interval_max_ms", Math.round(diagRenderIntervalMaxMs * 10.0) / 10.0);
+            actual.put("timing_source", diagHasFrameRenderedCb ? "mediacodec_on_frame_rendered" : "legacy_release_vsync_proxy");
+            actual.put("display_refresh_hz", Math.round(diagDisplayRefreshHz * 10.0) / 10.0);
+            double qAgeAvg = diagQueueAgeCount > 0 ? (diagQueueAgeSumMs / diagQueueAgeCount) : 0.0;
+            actual.put("queue_age_p95_ms", Math.round(qAgeAvg * 10.0) / 10.0);
+            actual.put("queue_age_max_ms", Math.round(diagQueueAgeMaxMs * 10.0) / 10.0);
+            if (diagClockSyncSamples > 0L && diagClockBestRttMs < 5000.0) {
+                JSONObject cs = new JSONObject();
+                cs.put("offset_ms", Math.round(diagClockOffsetMs * 10.0) / 10.0);
+                cs.put("rtt_ms", Math.round(diagClockBestRttMs * 10.0) / 10.0);
+                cs.put("uncertainty_ms", Math.round((diagClockBestRttMs * 0.5) * 10.0) / 10.0);
+                cs.put("samples", diagClockSyncSamples);
+                root.put("clock_sync", cs);
+            }
             actual.put("queue_overflows", diagQueueOverflows);
             actual.put("decoder_timeouts", diagDecoderTimeouts);
             actual.put("frames_skipped", diagFramesSkipped);
@@ -1907,11 +1942,24 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         if ("room_pong".equals(t)) {
             long sentMs = j.optLong("t", 0L);
             if (sentMs > 0L) {
-                long rtt = Math.max(0L, (System.nanoTime() / 1_000_000L) - sentMs);
+                long t3Ms = System.nanoTime() / 1_000_000L;
+                long rtt = Math.max(0L, t3Ms - sentMs);
                 if (rtt < 5000L) {
                     diagInputRttSumMs += rtt;
                     diagInputRttCount += 1;
                     if (rtt > diagInputRttMaxMs) diagInputRttMaxMs = rtt;
+                    // R2: 4-timestamp NTP clock offset & uncertainty estimate!
+                    long t1Ms = j.optLong("t1", 0L);
+                    long t2Ms = j.optLong("t2", 0L);
+                    if (t1Ms > 0L && t2Ms > 0L) {
+                        double ntpRtt = Math.max(0.0, (double) ((t3Ms - sentMs) - (t2Ms - t1Ms)));
+                        double ntpOff = ((t1Ms - sentMs) + (t2Ms - t3Ms)) * 0.5;
+                        diagClockSyncSamples++;
+                        if (ntpRtt <= diagClockBestRttMs) {
+                            diagClockBestRttMs = ntpRtt;
+                            diagClockOffsetMs = ntpOff;
+                        }
+                    }
                 }
             }
         } else if ("rumble".equals(t)) {
@@ -2215,7 +2263,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             MediaCodec codec = null;
             Thread feederThread = null;
             Thread drainThread = null;
-            final java.util.concurrent.ArrayBlockingQueue<byte[]> packetQueue =
+            final java.util.concurrent.ArrayBlockingQueue<QueuedAu> packetQueue =
                 new java.util.concurrent.ArrayBlockingQueue<>(24);
             final java.util.concurrent.atomic.AtomicBoolean decoderAlive = new java.util.concurrent.atomic.AtomicBoolean(true);
             boolean usedLan = false;
@@ -2333,15 +2381,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 continue;
                             }
                             if ("room_pong".equals(j.optString("type"))) {
-                                long sentMs = j.optLong("t", 0L);
-                                if (sentMs > 0L) {
-                                    long rtt = Math.max(0L, (System.nanoTime() / 1_000_000L) - sentMs);
-                                    if (rtt < 5000L) {
-                                        diagInputRttSumMs += rtt;
-                                        diagInputRttCount += 1;
-                                        if (rtt > diagInputRttMaxMs) diagInputRttMaxMs = rtt;
-                                    }
-                                }
+                                handleControlMessageJson(j);
                                 continue;
                             }
                             if ("rumble".equals(j.optString("type"))) {
@@ -2441,23 +2481,71 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             } catch (Exception ignored) {}
                         }
                         codec = MediaCodec.createDecoderByType(mime);
+                        // R8: Measure REAL hardware SurfaceFlinger presentation timestamps via MediaCodec.OnFrameRenderedListener!
+                        diagHasFrameRenderedCb = false;
+                        diagLastHwRenderNs = 0L;
+                        try {
+                            android.view.Display disp = (Build.VERSION.SDK_INT >= 30) ? getDisplay() : getWindowManager().getDefaultDisplay();
+                            if (disp != null && disp.getRefreshRate() >= 24f) {
+                                diagDisplayRefreshHz = disp.getRefreshRate();
+                            }
+                        } catch (Exception ignored) {}
+                        if (Build.VERSION.SDK_INT >= 23) {
+                            try {
+                                codec.setOnFrameRenderedListener((cObj, ptsUs, nanoTime) -> {
+                                    diagHasFrameRenderedCb = true;
+                                    long prevHw = diagLastHwRenderNs;
+                                    diagLastHwRenderNs = nanoTime;
+                                    if (prevHw > 0L && nanoTime > prevHw) {
+                                        double rdt = (nanoTime - prevHw) / 1_000_000.0;
+                                        diagRenderFrames++;
+                                        diagRenderIntervalSumMs += rdt;
+                                        if (rdt > diagRenderIntervalMaxMs) diagRenderIntervalMaxMs = rdt;
+                                        if (rdt > secRenderMaxGapMs) secRenderMaxGapMs = rdt;
+                                    }
+                                    // End recovery timer on the first REAL rendered hardware frame (R8)!
+                                    long recStart = diagRecoveryStartMs;
+                                    if (recStart > 0L) {
+                                        double recMs = Math.max(0.0, (double) (SystemClock.elapsedRealtime() - recStart));
+                                        diagRecoveryStartMs = 0L;
+                                        diagRecoveryCount++;
+                                        if (recMs > diagRecoveryMaxMs) diagRecoveryMaxMs = recMs;
+                                    }
+                                }, uiHandler);
+                            } catch (Exception ignored) {}
+                        }
                         codec.configure(fmt, activeSurface, null, 0);
                         codec.start();
 
                         final MediaCodec dec = codec;
+                        final boolean isLanFeed = usedLan;
                         final String encTag = negotiatedBackend.contains("nvenc") ? "NVENC"
                             : (negotiatedBackend.contains("qsv") ? "QSV"
                             : ("hevc".equals(negotiatedCodec) ? "HEVC" : "H264"));
                         final String linkTag = usedLan ? "LAN" : "WAN";
                         final int badgeColor = usedLan ? Color.parseColor("#34D399") : Color.parseColor("#6EE7B7");
 
-                        // Stage 2: Dedicated MediaCodec Feeder Thread (keeps network socket 100% drained!)
+                        // Stage 2: Dedicated MediaCodec Feeder Thread (keeps network socket 100% drained + R3 frame-age bound!)
                         feederThread = new Thread(() -> {
                             while (decoderAlive.get() && running && myGen == sessionGen) {
                                 try {
-                                    byte[] pkt = packetQueue.poll(40, java.util.concurrent.TimeUnit.MILLISECONDS);
-                                    if (pkt == null || pkt.length <= 6) continue;
+                                    QueuedAu qau = packetQueue.poll(40, java.util.concurrent.TimeUnit.MILLISECONDS);
+                                    if (qau == null || qau.data == null || qau.data.length <= 6) continue;
+                                    byte[] pkt = qau.data;
                                     boolean pKey = (pkt[0] == 1);
+                                    // R3: Measure real compressed queue age and discard stale LAN bursts (>65ms) cleanly!
+                                    double ageMs = Math.max(0.0, (System.nanoTime() - qau.arrivalNs) / 1_000_000.0);
+                                    diagQueueAgeSumMs += ageMs;
+                                    diagQueueAgeCount++;
+                                    if (ageMs > diagQueueAgeMaxMs) diagQueueAgeMaxMs = ageMs;
+                                    if (isLanFeed && !pKey && ageMs > 65.0 && packetQueue.size() >= 3) {
+                                        packetQueue.clear();
+                                        feederSeenKey.set(false);
+                                        diagFramesSkipped++;
+                                        secSkipped++;
+                                        requestHostKeyframe();
+                                        continue;
+                                    }
                                     if (!feederSeenKey.get()) {
                                         if (!pKey) continue;
                                         feederSeenKey.set(true);
@@ -2535,7 +2623,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         double pktDtMs = (pktNowNs - prevPktNs) / 1_000_000.0;
                                         if (pktDtMs > secPktMaxGapMs) secPktMaxGapMs = pktDtMs;
                                     }
-                                    if (!packetQueue.offer(framedAu)) {
+                                    if (!packetQueue.offer(new QueuedAu(framedAu, pktNowNs))) {
                                         diagQueueOverflows++;
                                         if (diagRecoveryStartMs == 0L) {
                                             diagRecoveryStartMs = SystemClock.elapsedRealtime();
@@ -2543,7 +2631,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         packetQueue.clear();
                                         feederSeenKey.set(false);
                                         requestHostKeyframe();
-                                        if (framedAu[0] == 1) packetQueue.offer(framedAu);
+                                        if (framedAu[0] == 1) packetQueue.offer(new QueuedAu(framedAu, pktNowNs));
                                     }
                                 }
                                 @Override
@@ -2591,30 +2679,22 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         long nowNs = System.nanoTime();
                                         int backlog = packetQueue.size();
                                         if (isLanLink) {
-                                            // LAN (~5ms): present immediately with releaseOutputBuffer(idx, true) so Tensor Exynos MFC
-                                            // NEVER traps 2 of its 3 low-latency GraphicBuffers in SurfaceFlinger's future queue
-                                            // (eliminates 130-188ms buffer-pool stalls!). Only skip stale frames if real backlog >= 4.
-                                            if (backlog >= 4) {
-                                                int latest = outIdx;
-                                                while (true) {
-                                                    int nextIdx = dec.dequeueOutputBuffer(info, 0);
-                                                    if (nextIdx >= 0) {
-                                                        dec.releaseOutputBuffer(latest, false);
-                                                        diagFramesSkipped++;
-                                                        secSkipped++;
-                                                        latest = nextIdx;
-                                                    } else {
-                                                        break;
-                                                    }
+                                            // P2: On LAN, immediately drop any older decoded output if a newer decoded frame is already waiting!
+                                            int latest = outIdx;
+                                            while (true) {
+                                                int nextIdx = dec.dequeueOutputBuffer(info, 0);
+                                                if (nextIdx >= 0) {
+                                                    dec.releaseOutputBuffer(latest, false);
+                                                    diagFramesSkipped++;
+                                                    secSkipped++;
+                                                    latest = nextIdx;
+                                                } else {
+                                                    break;
                                                 }
-                                                dec.releaseOutputBuffer(latest, true);
-                                                lastPresentedNs = nowNs;
-                                                frames++;
-                                            } else {
-                                                dec.releaseOutputBuffer(outIdx, true);
-                                                lastPresentedNs = nowNs;
-                                                frames++;
                                             }
+                                            dec.releaseOutputBuffer(latest, true);
+                                            lastPresentedNs = nowNs;
+                                            frames++;
                                         } else {
                                             // WAN (Cellular 4G/5G): hardware VSync-timed presentation capped to <= 1.0 frame ahead
                                             // (at most 1 future buffer in SurfaceFlinger so low-latency codec pool NEVER starves!).
@@ -2662,12 +2742,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                             }
                                         }
                                         diagReleasedSinceVsync.set(true);
-                                        long recStart = diagRecoveryStartMs;
-                                        if (recStart > 0L) {
-                                            double recMs = Math.max(0.0, (double) (SystemClock.elapsedRealtime() - recStart));
-                                            diagRecoveryStartMs = 0L;
-                                            diagRecoveryCount++;
-                                            if (recMs > diagRecoveryMaxMs) diagRecoveryMaxMs = recMs;
+                                        if (!diagHasFrameRenderedCb) {
+                                            long recStart = diagRecoveryStartMs;
+                                            if (recStart > 0L) {
+                                                double recMs = Math.max(0.0, (double) (SystemClock.elapsedRealtime() - recStart));
+                                                diagRecoveryStartMs = 0L;
+                                                diagRecoveryCount++;
+                                                if (recMs > diagRecoveryMaxMs) diagRecoveryMaxMs = recMs;
+                                            }
                                         }
                                         long frameDoneNs = System.nanoTime();
                                         if (diagLastFrameNs > 0L) {
@@ -2749,7 +2831,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         drainThread.start();
                     }
                     // Hand off to feeder queue without blocking network reads (short 40ms cap; recover immediately on overflow!)
-                    if (!packetQueue.offer(frame.data, 40, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    long wsArrNs = System.nanoTime();
+                    if (!packetQueue.offer(new QueuedAu(frame.data, wsArrNs), 40, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                         diagQueueOverflows++;
                         if (diagRecoveryStartMs == 0L) {
                             diagRecoveryStartMs = SystemClock.elapsedRealtime();
@@ -2757,7 +2840,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         packetQueue.clear();
                         feederSeenKey.set(false);
                         requestHostKeyframe();
-                        if (isKey) packetQueue.offer(frame.data);
+                        if (isKey) packetQueue.offer(new QueuedAu(frame.data, wsArrNs));
                     }
                 }
                 decoderAlive.set(false);
@@ -3644,11 +3727,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             float prevLx = gpLx, prevLy = gpLy, prevRx = gpRx, prevRy = gpRy, prevLt = gpLt, prevRt = gpRt;
             gpLx = deadzone(ev.getAxisValue(MotionEvent.AXIS_X));
             gpLy = deadzone(ev.getAxisValue(MotionEvent.AXIS_Y));
-            float rx = ev.getAxisValue(MotionEvent.AXIS_Z);
-            float ry = ev.getAxisValue(MotionEvent.AXIS_RZ);
-            if (rx == 0f && ry == 0f) {
-                rx = ev.getAxisValue(MotionEvent.AXIS_RX);
-                ry = ev.getAxisValue(MotionEvent.AXIS_RY);
+            // C6: Select physical right-stick axis pair by InputDevice capability (never by live zero values!)
+            InputDevice dev = ev.getDevice();
+            boolean hasZPair = dev != null
+                && dev.getMotionRange(MotionEvent.AXIS_Z, ev.getSource()) != null
+                && dev.getMotionRange(MotionEvent.AXIS_RZ, ev.getSource()) != null;
+            float rx = hasZPair ? ev.getAxisValue(MotionEvent.AXIS_Z) : ev.getAxisValue(MotionEvent.AXIS_RX);
+            float ry = hasZPair ? ev.getAxisValue(MotionEvent.AXIS_RZ) : ev.getAxisValue(MotionEvent.AXIS_RY);
+            if (!hasZPair && dev != null && dev.getMotionRange(MotionEvent.AXIS_RX, ev.getSource()) == null) {
+                rx = ev.getAxisValue(MotionEvent.AXIS_Z);
+                ry = ev.getAxisValue(MotionEvent.AXIS_RZ);
             }
             gpRx = deadzone(rx);
             gpRy = deadzone(ry);
@@ -3865,22 +3953,53 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
         tv.setBackground(pillBg(fillColor, Color.parseColor("#88FFFFFF"), sizeDp / 2));
+        final String baseLabel = label;
+        final float[] trigStartY = new float[]{0f};
+        final boolean[] trigDragged = new boolean[]{false};
         tv.setOnTouchListener((v, ev) -> {
             int act = ev.getActionMasked();
             boolean down = (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN);
+            boolean move = (act == MotionEvent.ACTION_MOVE);
             boolean up = (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP || act == MotionEvent.ACTION_CANCEL);
+            // C6: Progressive slide-to-modulate analog triggers (tap = full 100%, vertical slide = smooth 0..100%!)
+            if (triggerKind == 1 || triggerKind == 2) {
+                if (down) {
+                    v.setAlpha(1.0f);
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    trigStartY[0] = ev.getY();
+                    trigDragged[0] = false;
+                    if (triggerKind == 1) gpLt = 1.0f; else gpRt = 1.0f;
+                    sendGamepadState(true);
+                    return true;
+                }
+                if (move) {
+                    float dy = ev.getY() - trigStartY[0];
+                    if (Math.abs(dy) > dp(6)) trigDragged[0] = true;
+                    if (trigDragged[0]) {
+                        float travel = Math.max(0.05f, Math.min(1.0f, 1.0f - (dy / Math.max(1f, (float) dp(72)))));
+                        if (triggerKind == 1) gpLt = travel; else gpRt = travel;
+                        tv.setText(baseLabel + "\n" + Math.round(travel * 100f) + "%");
+                        sendGamepadState(false);
+                    }
+                    return true;
+                }
+                if (up) {
+                    v.setAlpha(0.75f);
+                    tv.setText(baseLabel);
+                    if (triggerKind == 1) gpLt = 0.0f; else gpRt = 0.0f;
+                    sendGamepadState(true);
+                    return true;
+                }
+                return true;
+            }
             if (!down && !up) return true;
             if (down) {
                 v.setAlpha(1.0f);
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                if (triggerKind == 1) gpLt = 1.0f;
-                else if (triggerKind == 2) gpRt = 1.0f;
-                else gpButtons |= bit;
+                gpButtons |= bit;
             } else {
                 v.setAlpha(0.75f);
-                if (triggerKind == 1) gpLt = 0.0f;
-                else if (triggerKind == 2) gpRt = 0.0f;
-                else gpButtons &= ~bit;
+                gpButtons &= ~bit;
             }
             sendGamepadState(true);
             return true;

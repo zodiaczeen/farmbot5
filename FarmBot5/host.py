@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 645
-APK_VERSION_NAME = '6.0.0-alpha46'
+APK_VERSION_CODE = 646
+APK_VERSION_NAME = '6.0.0-alpha47'
 _WOL_CACHE = None
 
 
@@ -3976,7 +3976,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, c.export_diagnostics(), headers={'Content-Disposition': 'attachment; filename="farmbot-diagnostics.json"'})
                 return
             if path == '/api/session-reports':
-                self.send(200, {'reports': c.session_reports().list_reports()})
+                lim = int(q.get('limit', ['15'])[0] or 15)
+                off = int(q.get('offset', ['0'])[0] or 0)
+                tgt = q.get('target', [''])[0]
+                sym = q.get('symptom', [''])[0]
+                self.send(200, {'reports': c.session_reports().list_reports(limit=lim, offset=off, target=tgt, symptom=sym)})
                 return
             if path == '/api/session-reports/latest':
                 self.send(200, c.session_reports().latest())
@@ -4771,6 +4775,14 @@ class Handler(BaseHTTPRequestHandler):
                 res = c.session_reports().save(b if isinstance(b, dict) else {}, build=APK_VERSION_NAME)
                 self.send(200, res)
                 return
+            if path == '/api/session-reports/bookmark':
+                res = c.session_reports().record_bookmark(
+                    session_id=str(b.get('session_id') or ''),
+                    target=str(b.get('target') or ''),
+                    note=str(b.get('note') or 'Manual stutter mark'),
+                )
+                self.send(200, res)
+                return
             if path == '/api/webrtc/offer':
                 target = str(b.get('target', 'monitor:0'))
                 quality = str(b.get('quality', 'hd'))
@@ -4877,12 +4889,20 @@ class Handler(BaseHTTPRequestHandler):
         streamer = None
         try:
             bitrate = int(q.get('bitrate', ['128'])[0])
-            streamer = _audio().subscribe_audio(bitrate_kbps=bitrate)
+            isolate_game = str(q.get('isolate', ['0'])[0]).lower() in ('1', 'true', 'yes')
+            req_pid = int(q.get('pid', ['0'])[0] or 0)
+            if isolate_game and req_pid <= 0:
+                try:
+                    req_pid = int(getattr(c.gaming(), 'game_pid', 0) or 0)
+                except Exception:
+                    req_pid = 0
+            streamer = _audio().subscribe_audio(bitrate_kbps=bitrate, game_pid=req_pid, isolate_game=isolate_game)
             ws_send(json.dumps({
                 'type': 'audio_info',
                 'codec': 'aac',
                 'sample_rate': 48000,
                 'channels': 2,
+                'isolated': bool(getattr(streamer, 'isolated', False)),
                 'device': streamer.device_name,
             }), opcode=0x1)
             last_ping = time.monotonic()
@@ -5195,7 +5215,9 @@ class Handler(BaseHTTPRequestHandler):
                                     pass
                         elif mtype == 'room_ping':
                             try:
-                                ws_send(json.dumps({'type': 'room_pong', 't': msg.get('t', 0)}), opcode=0x1)
+                                t1_ms = int(time.monotonic() * 1000.0)
+                                t2_ms = int(time.monotonic() * 1000.0)
+                                ws_send(json.dumps({'type': 'room_pong', 't': msg.get('t', 0), 't1': t1_ms, 't2': t2_ms}), opcode=0x1)
                             except OSError:
                                 pass
                         elif mtype == 'switch':
@@ -5407,7 +5429,7 @@ class Handler(BaseHTTPRequestHandler):
                 time.sleep(1.5)
                 try:
                     sr_store = c.session_reports()
-                    if sr_store.has_client_report(stream_sid):
+                    if sr_store.has_client_report(stream_sid, state['target']):
                         return
                     sr_store.save(snap_payload, build=APK_VERSION_NAME)
                 except Exception:

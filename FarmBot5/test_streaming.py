@@ -1684,6 +1684,82 @@ class CaptureLifecycleTests(unittest.TestCase):
         self.assertIn(1, pool.resets)
         self.assertFalse(any(k[0] == 'admin-dev' for k in rm._last_gp_seq))
 
+    def test_alpha47_s1_s2_r2_and_a2_process_audio_contracts(self):
+        import collections
+        import tempfile
+        import h264_streamer as hs
+        import stream_runtime as sr
+        import session_report as rep
+        import audio_streamer as aud
+
+        # S1: H264Encoder.force_keyframe rate-limits & measures IDR req-to-out latency
+        enc = object.__new__(hs.H264Encoder)
+        enc.active_codec = 'hevc'
+        enc.start_ts = time.monotonic()
+        enc._pts_queue = collections.deque([100])
+        enc._idr_req_at = 0.0
+        enc._idr_last_forced = 0.0
+        enc.idr_req_to_out_ms = 0.0
+        enc.idr_forced_count = 0
+        enc._frames_since_key = 10
+        self.assertTrue(enc.force_keyframe(min_interval_s=0.35))
+        self.assertFalse(enc.force_keyframe(min_interval_s=0.35))  # rate-limited
+        enc._pack_au(b'\x00\x00\x00\x01\x26\x01', is_key=True)
+        self.assertEqual(enc._frames_since_key, 0)
+        self.assertGreaterEqual(enc.idr_req_to_out_ms, 0.0)
+        self.assertEqual(enc._idr_req_at, 0.0)
+
+        # S2: Slow spectator delivery delay is isolated from active player ABR metrics
+        ch = object.__new__(sr._SharedVideoChannel)
+        ch.lock = threading.Lock()
+        player_sub = sr._SharedVideoSubscriber(('m',), Mock(), is_spectator=False)
+        spec_sub = sr._SharedVideoSubscriber(('m',), Mock(), is_spectator=True)
+        player_sub.record_delivery(4.5, 2.0)
+        spec_sub.record_delivery(190.0, 85.0)
+        ch.subs = {player_sub, spec_sub}
+        self.assertAlmostEqual(ch.effective_player_send_ms(), 4.5, places=1)
+
+        # R2: Raw timelines, stage percentiles, NTP clock sync, bookmarks & paginated filtering
+        with tempfile.TemporaryDirectory() as td:
+            store = rep.SessionReportStore(td)
+            store.record_bookmark('sid-r2', 'monitor:1', note='Boss fight hitch')
+            res = store.save({
+                'session_id': 'sid-r2',
+                'source': 'android',
+                'device_name': 'Pixel 7a',
+                'duration_sec': 20.0,
+                'intended': {'target': 'monitor:1', 'width': 1920, 'height': 1080, 'fps': 60, 'codec': 'hevc'},
+                'actual': {
+                    'width': 1920, 'height': 1080, 'fps_avg': 59.5, 'fps_last': 60, 'frames': 1190,
+                    'render_interval_avg_ms': 16.7, 'render_interval_max_ms': 55.0,
+                    'timing_source': 'mediacodec_on_frame_rendered', 'display_refresh_hz': 60.0,
+                    'queue_age_p95_ms': 4.2, 'queue_age_max_ms': 11.5,
+                },
+                'clock_sync': {'offset_ms': 1.2, 'rtt_ms': 4.8, 'uncertainty_ms': 2.4, 'samples': 8},
+                'client_timeline': [
+                    {'t': 1.0, 'fps': 60, 'pkt_max_ms': 18.0, 'dec_max_ms': 20.0, 'ren_max_ms': 16.7, 'skip': 0, 'frz': 0},
+                    {'t': 2.0, 'fps': 58, 'pkt_max_ms': 22.0, 'dec_max_ms': 35.0, 'ren_max_ms': 55.0, 'skip': 0, 'frz': 1},
+                ],
+                'host_timeline': [
+                    {'t': 1.0, 'cap': 'dxgi', 'gdi_pct': 0.0, 'fresh': 60.0, 'enc': 60.0, 'cap_max': 2.0, 'ws_max': 1.0, 'dxgi_fails': 0},
+                ],
+            })
+            self.assertTrue(res['ok'])
+            self.assertIn('mediacodec_on_frame_rendered', res['text'])
+            self.assertIn('Stage p50/95/99', res['text'])
+            self.assertIn('Clock Sync (NTP)', res['text'])
+            self.assertIn('BOOKMARK: Boss fight hitch', res['text'])
+            saved_json = json.loads(Path(res['path']).with_suffix('.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved_json['schema_version'], 2)
+            self.assertEqual(len(saved_json['raw_client_timeline']), 2)
+            self.assertEqual(len(saved_json['raw_host_timeline']), 1)
+            self.assertEqual(len(store.list_reports(limit=10, offset=0, target='monitor:1', symptom='presentation gap')), 1)
+            self.assertEqual(len(store.list_reports(limit=10, offset=0, target='monitor:0')), 0)
+
+        # A2: Game-only audio isolation NEVER silently substitutes full-system audio when PID missing
+        with self.assertRaises(RuntimeError):
+            aud.subscribe_audio(bitrate_kbps=128, game_pid=0, isolate_game=True)
+
 
 if __name__ == '__main__':
     unittest.main()
