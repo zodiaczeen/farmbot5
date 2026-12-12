@@ -21,6 +21,11 @@ def atomic_json(path, data):
     try:
         with temp:
             temp.write(encoded)
+            temp.flush()
+            try:
+                os.fsync(temp.fileno())
+            except OSError:
+                pass
         for attempt in range(4):
             try:
                 os.replace(temp.name, str(path))
@@ -35,7 +40,7 @@ def atomic_json(path, data):
 def load_json(path, default=None):
     try:
         return json.loads(Path(path).read_text(encoding='utf-8-sig'))
-    except FileNotFoundError:
+    except (FileNotFoundError, json.JSONDecodeError, ValueError, UnicodeDecodeError):
         if default is not None:
             return copy.deepcopy(default)
         raise

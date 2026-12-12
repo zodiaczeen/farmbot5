@@ -10,6 +10,7 @@ Manages the Hyper-V GPU-P Gaming VM ('FarmBotGamingVM') on demand:
 """
 import json
 import os
+import select
 import socket
 import subprocess
 import sys
@@ -201,20 +202,29 @@ class VmGamingBridge:
             st = self.status(force=True)
             if st.get('state') == 'Off':
                 free_gb = self._host_free_ram_gb()
-                if free_gb < 4.0:
-                    self._last_error = f'Not enough free host RAM ({free_gb:.1f} GB free; need >= 4.0 GB free to start Gaming VM safely without freezing PC)'
+                # Strictly preserve >= 1.5-2.5 GB free physical RAM for Host Windows + VS Code + DWM + Audio/Wi-Fi DPCs!
+                if free_gb < 3.0:
+                    self._last_error = f'Not enough free host RAM ({free_gb:.1f} GB free; close a few browser tabs to reach >= 3.0 GB free)'
                     return {'ok': False, 'error': self._last_error, 'status': st}
                 self._booting = True
                 self._boot_started = time.monotonic()
                 self._last_error = ''
-                # Safe cap on 16 GB host: 2 GB min -> 2.5 GB startup -> max 5 GB (leaves >= 10.5 GB for host!)
-                startup_bytes = int(2.5 * 1024) * 1024 * 1024
-                min_bytes = 2 * 1024 * 1024 * 1024
-                max_bytes = max(4, min(6, int(max_gb))) * 1024 * 1024 * 1024
+                # Microsoft GPU-P requires STATIC RAM (DynamicMemoryEnabled=$false).
+                # Scale static VM RAM smoothly to available host headroom (VM uses its 12 GB NVMe pagefile for game overflow).
+                if free_gb >= 6.8:
+                    chosen_mb = 4096
+                elif free_gb >= 6.0:
+                    chosen_mb = 3584
+                elif free_gb >= 5.2:
+                    chosen_mb = 3072
+                elif free_gb >= 4.3:
+                    chosen_mb = 2560
+                else:
+                    chosen_mb = 2048
+                startup_bytes = int(chosen_mb) * 1024 * 1024
                 ps = (
-                    f"try {{ Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $true "
-                    f"-MinimumBytes {min_bytes} -StartupBytes {startup_bytes} -MaximumBytes {max_bytes} -Buffer 15 -ErrorAction Stop }} "
-                    f"catch {{ Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $false -StartupBytes {startup_bytes} -ErrorAction SilentlyContinue }}; "
+                    f"Set-VMProcessor -VMName '{self.vm_name}' -Count 6 -Maximum 70 -RelativeWeight 50 -ErrorAction SilentlyContinue; "
+                    f"Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $false -StartupBytes {startup_bytes} -ErrorAction SilentlyContinue; "
                     f"Start-VM -Name '{self.vm_name}'"
                 )
                 ok, out = self._run_ps(ps, timeout=25)
@@ -238,17 +248,25 @@ class VmGamingBridge:
             if cur.get('state') == 'Running' and cur.get('ip') and not repaired_cfg:
                 repaired_cfg = True
                 gr_local = str(Path(__file__).resolve().parent / 'gaming_room.py')
+                tok_esc = self._auth_token().replace("'", "''")
                 fix_ps = (
                     "$sec = ConvertTo-SecureString '123456' -AsPlainText -Force; "
                     "$cred = New-Object System.Management.Automation.PSCredential('gamibg', $sec); "
                     f"$s = New-PSSession -VMName '{self.vm_name}' -Credential $cred -ErrorAction SilentlyContinue; "
                     "if ($s) { "
                     f"if (Test-Path '{gr_local}') {{ Copy-Item -Path '{gr_local}' -Destination 'C:\\FarmBot5\\gaming_room.py' -ToSession $s -Force -ErrorAction SilentlyContinue }}; "
-                    "Invoke-Command -Session $s -ErrorAction SilentlyContinue -ScriptBlock { "
+                    f"Invoke-Command -Session $s -ErrorAction SilentlyContinue -ArgumentList '{tok_esc}' -ScriptBlock {{ param($htok) "
                     "Set-NetConnectionProfile -NetworkCategory Private -ErrorAction SilentlyContinue; "
+                    "Get-PnpDevice -Class Display -FriendlyName 'Microsoft Hyper-V Video' -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'OK' } | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue; "
                     "$p = 'C:\\FarmBot5\\vm_data\\config.json'; "
                     "if (-not (Test-Path $p) -or ((Get-Content $p -Raw -ErrorAction SilentlyContinue) -notmatch '\"instances\"')) { "
-                    "Set-Content -Path $p -Value '{\"instances\":[],\"adb\":\"adb\"}' -Encoding UTF8 } }; "
+                    "Set-Content -Path $p -Value '{\"instances\":[],\"adb\":\"adb\"}' -Encoding UTF8 }; "
+                    "$hp = 'C:\\FarmBot5\\vm_data\\farmbot5_host.json'; "
+                    "$hraw = (Get-Content $hp -Raw -ErrorAction SilentlyContinue); "
+                    "$needHost = (-not $hraw) -or ($hraw -notmatch '\"token\"') -or ($htok -and $hraw -notmatch [regex]::Escape($htok)); "
+                    "if ($needHost -and $htok) { "
+                    "  $obj = @{ token=$htok; remote_desktop=$true; cloudflare_enabled=$false; pc_name='FarmBotGamingVM' } | ConvertTo-Json; "
+                    "  Set-Content -Path $hp -Value $obj -Encoding UTF8 } }; "
                     "Remove-PSSession $s -ErrorAction SilentlyContinue }"
                 )
                 self._run_ps(fix_ps, timeout=12)
@@ -272,9 +290,13 @@ class VmGamingBridge:
             return {'ok': True, 'already_off': True, 'status': st}
         ok, out = self._run_ps(
             f"Stop-VM -Name '{self.vm_name}' -ErrorAction SilentlyContinue; "
-            f"Start-Sleep -Seconds 4; "
-            f"if ((Get-VM -Name '{self.vm_name}').State -ne 'Off') {{ Stop-VM -Name '{self.vm_name}' -TurnOff -Force }}",
-            timeout=25,
+            f"$dl = (Get-Date).AddSeconds(25); "
+            f"while ((Get-Date) -lt $dl) {{ "
+            f"  if ((Get-VM -Name '{self.vm_name}' -ErrorAction SilentlyContinue).State -eq 'Off') {{ break }}; "
+            f"  Start-Sleep -Seconds 1 "
+            f"}}; "
+            f"if ((Get-VM -Name '{self.vm_name}' -ErrorAction SilentlyContinue).State -ne 'Off') {{ Stop-VM -Name '{self.vm_name}' -TurnOff -Force }}",
+            timeout=35,
         )
         self._booting = False
         return {'ok': ok, 'reason': reason, 'output': out, 'status': self.status(force=True)}
@@ -394,14 +416,22 @@ class VmGamingBridge:
             handshake = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin1', errors='ignore')
             vm_sock.sendall(handshake)
 
-            vm_sock.settimeout(1.0)
-            client_sock.settimeout(1.0)
+            # Keep generous 10s send timeout so Wi-Fi/WAN micro-pauses NEVER kill the WS stream,
+            # while select() polls readability every 0.5s for clean shutdown!
+            vm_sock.settimeout(10.0)
+            client_sock.settimeout(10.0)
 
             stop_ev = threading.Event()
 
             def _pump(src, dst):
                 try:
                     while not stop_ev.is_set():
+                        try:
+                            r, _, _ = select.select([src], [], [], 0.5)
+                        except (OSError, ValueError):
+                            break
+                        if not r:
+                            continue
                         try:
                             chunk = src.recv(65536)
                         except socket.timeout:

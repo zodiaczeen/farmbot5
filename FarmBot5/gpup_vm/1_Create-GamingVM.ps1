@@ -98,6 +98,9 @@ Set-VM -Name $VMName `
     -LowMemoryMappedIoSpace 1GB `
     -HighMemoryMappedIoSpace 32GB
 
+Set-VMProcessor -VMName $VMName -Count 6 -Maximum 70 -RelativeWeight 50
+Set-VMMemory -VMName $VMName -DynamicMemoryEnabled $false -StartupBytes ($RamGB * 1GB)
+
 # Enable Secure Boot + vTPM (required for Windows 11 installation)
 Set-VMFirmware -VMName $VMName -EnableSecureBoot On -SecureBootTemplate "MicrosoftWindows"
 Set-VMKeyProtector -VMName $VMName -NewLocalKeyProtector
@@ -108,14 +111,14 @@ $dvd = Add-VMDvdDrive -VMName $VMName -Path $IsoPath -Passthru
 $hdd = Get-VMHardDiskDrive -VMName $VMName
 Set-VMFirmware -VMName $VMName -BootOrder $dvd, $hdd
 
-# Attach RTX 3050 GPU Partition Adapter (pinned explicitly to NVIDIA VEN_10DE, NOT Intel UHD)
-Write-Host "Attaching RTX 3050 GPU-P partition..." -ForegroundColor Cyan
+# Attach RTX 3050 GPU Partition Adapter (pinned explicitly to NVIDIA VEN_10DE, 50% cap so host stays silky smooth)
+Write-Host "Attaching RTX 3050 GPU-P partition (50% cap)..." -ForegroundColor Cyan
 Add-VMGpuPartitionAdapter -VMName $VMName -InstancePath $rtxGpu.Name
 Set-VMGpuPartitionAdapter -VMName $VMName `
-    -MinPartitionVRAM 80000000 -MaxPartitionVRAM 1000000000 -OptimalPartitionVRAM 1000000000 `
-    -MinPartitionEncode 80000000 -MaxPartitionEncode 1000000000 -OptimalPartitionEncode 1000000000 `
-    -MinPartitionDecode 80000000 -MaxPartitionDecode 1000000000 -OptimalPartitionDecode 1000000000 `
-    -MinPartitionCompute 80000000 -MaxPartitionCompute 1000000000 -OptimalPartitionCompute 1000000000
+    -MinPartitionVRAM 80000000 -MaxPartitionVRAM 500000000 -OptimalPartitionVRAM 500000000 `
+    -MinPartitionEncode 80000000 -MaxPartitionEncode 500000000 -OptimalPartitionEncode 500000000 `
+    -MinPartitionDecode 80000000 -MaxPartitionDecode 500000000 -OptimalPartitionDecode 500000000 `
+    -MinPartitionCompute 80000000 -MaxPartitionCompute 500000000 -OptimalPartitionCompute 500000000
 
 # Enable Hyper-V Guest Services (time sync, file copy, shutdown)
 Enable-VMIntegrationService -VMName $VMName -Name "Guest Service Interface" -ErrorAction SilentlyContinue

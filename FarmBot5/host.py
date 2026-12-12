@@ -4703,7 +4703,7 @@ class Handler(BaseHTTPRequestHandler):
                         code_vm, raw_vm, _ = c.vm().proxy_http('POST', '/api/gaming/start', json.dumps({
                             'game_path': vm_gp,
                             'game_name': raw_gn,
-                        }).encode('utf-8'))
+                        }).encode('utf-8'), timeout=35.0)
                         with rm.lock:
                             rm.game_path = raw_gp or rm.game_path
                             rm.game_name = raw_gn or rm.game_name
