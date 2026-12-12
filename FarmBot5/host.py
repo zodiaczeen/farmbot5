@@ -4843,11 +4843,27 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/gaming/close-game':
                     if getattr(rm, 'monitor', '') == 'vm:gaming':
                         end_sess = bool(b.get('end_session', False))
+                        vm_st = c.vm().status(force=True)
+                        if vm_st.get('state') != 'Running' or not vm_st.get('farmbot_ready'):
+                            # VM is already Off — NEVER try to boot it just to close a game!
+                            if end_sess:
+                                rm.end_room()
+                            else:
+                                with rm.lock:
+                                    rm.state = 'lobby'
+                            self.send(200, {
+                                'ok': True,
+                                'vm_already_off': True,
+                                'room': rm.snapshot(for_device_id=dev_key),
+                                'vm': vm_st,
+                            })
+                            return
                         code_vm, raw_vm, _ = c.vm().proxy_http(
                             'POST',
                             '/api/gaming/close-game',
                             json.dumps({'end_session': end_sess}).encode('utf-8'),
                             timeout=20.0,
+                            auto_boot=False,
                         )
                         try:
                             vm_obj = json.loads(raw_vm.decode('utf-8', errors='replace')) if isinstance(raw_vm, (bytes, bytearray)) else {}
@@ -4886,17 +4902,22 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if path == '/api/gaming/end':
                     was_vm = (getattr(rm, 'monitor', '') == 'vm:gaming')
+                    vm_running = False
                     if was_vm:
                         try:
-                            c.vm().proxy_http('POST', '/api/gaming/end', b'{}', timeout=5.0)
+                            vm_st = c.vm().status(force=True)
+                            vm_running = (vm_st.get('state') == 'Running' and bool(vm_st.get('farmbot_ready')))
+                            if vm_running:
+                                c.vm().proxy_http('POST', '/api/gaming/end', b'{}', timeout=5.0, auto_boot=False)
                         except Exception:
                             pass
                     res_end = rm.end_room()
                     if was_vm:
-                        # Automatically shut down Gaming VM so 100% of Pool B RAM + RTX 3050 returns to host!
-                        c.vm().schedule_auto_shutdown(delay_sec=4.0)
+                        if vm_running:
+                            # Automatically shut down Gaming VM so 100% of Pool B RAM + RTX 3050 returns to host!
+                            c.vm().schedule_auto_shutdown(delay_sec=4.0)
                         if isinstance(res_end, dict):
-                            res_end['vm_shutdown_scheduled'] = True
+                            res_end['vm_shutdown_scheduled'] = bool(vm_running)
                             res_end['vm'] = c.vm().status()
                     self.send(200, res_end)
                     return
@@ -5110,7 +5131,7 @@ class Handler(BaseHTTPRequestHandler):
                         if vm_st.get('state') == 'Running' and vm_st.get('farmbot_ready'):
                             sid_rep = str(rec_payload.get('session_id') or '').strip()
                             qs_vm = urllib.parse.urlencode({'sid': sid_rep, 'target': 'monitor:0'})
-                            code_t, raw_t, _ = c.vm().proxy_http('GET', f'/api/session-reports/host-telemetry?{qs_vm}', timeout=3.0)
+                            code_t, raw_t, _ = c.vm().proxy_http('GET', f'/api/session-reports/host-telemetry?{qs_vm}', timeout=3.0, auto_boot=False)
                             if code_t == 200 and raw_t:
                                 vm_tel = json.loads(raw_t.decode('utf-8', errors='replace'))
                                 if isinstance(vm_tel, dict):

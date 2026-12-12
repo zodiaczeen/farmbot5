@@ -161,20 +161,32 @@ class AuditFixesTests(unittest.TestCase):
             mock_ps.assert_not_called()
 
     def test_03_single_save_mapping_does_not_collapse_in_powershell(self):
-        """PowerShell Base64 JSON deserialization preserves 1-element spec arrays as 1 object, never 2 strings."""
+        """PowerShell 5.1 wrapped JSON object deserialization handles 0, 1, and 6 specs cleanly without ChildPath System.Object[] errors."""
         if os.name != 'nt':
             self.skipTest('Windows-only PowerShell verification')
         import base64
-        specs = [{'id': 'elden_ring', 'host': r'C:\Users\a\AppData\Roaming\EldenRing', 'env': 'APPDATA', 'sub': 'EldenRing'}]
-        b64 = base64.b64encode(json.dumps(specs).encode('utf-8')).decode('ascii')
-        cmd = (
-            f"$raw = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')); "
-            "$arr = @($raw | ConvertFrom-Json); "
-            "Write-Output ($arr.Count.ToString() + ':' + $arr[0].id)"
-        )
-        r = subprocess.run(['powershell', '-NoProfile', '-Command', cmd], capture_output=True, text=True, timeout=10)
-        self.assertEqual(r.returncode, 0)
-        self.assertEqual(r.stdout.strip(), '1:elden_ring')
+        import vm_bridge
+        for n in (0, 1, 6):
+            specs = [{'id': f's{i}', 'host': rf'C:\Users\a\Dir{i}', 'env': 'APPDATA', 'sub': f'Dir{i}'} for i in range(n)]
+            b64 = base64.b64encode(json.dumps({'specs': specs}).encode('utf-8')).decode('ascii')
+            cmd = (
+                f"$raw = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{b64}')); "
+                "$obj = $raw | ConvertFrom-Json; "
+                "$specArr = @(); foreach ($item in $obj.specs) { if ($item) { $specArr += $item } }; "
+                "$out = @(); foreach ($sp in $specArr) { $out += (Join-Path $env:APPDATA ([string]$sp.sub)) }; "
+                "Write-Output ($specArr.Count.ToString() + ':' + $out.Count.ToString())"
+            )
+            r = subprocess.run(['powershell', '-NoProfile', '-Command', cmd], capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), f'{n}:{n}')
+
+        # Also verify proxy_http(auto_boot=False) never tries to boot an Off VM
+        br = vm_bridge.VmGamingBridge()
+        with mock.patch.object(br, 'status', return_value={'available': True, 'state': 'Off', 'farmbot_ready': False, 'ip': ''}), \
+             mock.patch.object(br, 'ensure_running') as mock_boot:
+            code, raw, _ = br.proxy_http('POST', '/api/gaming/close-game', b'{}', auto_boot=False)
+            self.assertEqual(code, 503)
+            mock_boot.assert_not_called()
 
     # ---- 11-16: Session Telemetry, Verdicts & Reporting ----
 

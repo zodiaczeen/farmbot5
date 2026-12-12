@@ -609,9 +609,9 @@ class VmGamingBridge:
 
     def _inventory_guest_saves(self, specs, settle_check=False):
         """Query guest VM over PowerShell Direct for SHA-256 inventory of scoped save roots.
-        Uses Base64 JSON (never PowerShell nested array literals) so 1-element specs never flatten.
+        Wraps specs in a JSON object {"specs": [...]} so PowerShell 5.1 handles 0, 1, and N items identically.
         """
-        specs_b64 = base64.b64encode(json.dumps(specs).encode('utf-8')).decode('ascii')
+        specs_b64 = base64.b64encode(json.dumps({'specs': list(specs)}).encode('utf-8')).decode('ascii')
         settle_flag = '$true' if settle_check else '$false'
         ps = (
             self._ps_cred_preamble()
@@ -622,9 +622,10 @@ class VmGamingBridge:
             + "    param($b64, $profOverride, $doSettle) "
             + self._guest_resolve_roots_ps_snippet()
             + "    $raw = [System.Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($b64)); "
-            + "    $specArr = @($raw | ConvertFrom-Json); "
+            + "    $obj = $raw | ConvertFrom-Json; "
+            + "    $specArr = @(); foreach ($item in $obj.specs) { if ($item) { $specArr += $item } }; "
             + "    $rootsMap = @{}; "
-            + "    foreach ($sp in $specArr) { $rootsMap[$sp.id] = (Resolve-GuestRoot $sp $profOverride) }; "
+            + "    foreach ($sp in $specArr) { $rootsMap[[string]$sp.id] = (Resolve-GuestRoot $sp $profOverride) }; "
             + "    function Scan-Once { "
             + "      $snap = @{}; "
             + "      foreach ($sp in $specArr) { "
@@ -1100,11 +1101,15 @@ class VmGamingBridge:
                 pass
         return ''
 
-    def proxy_http(self, method, path_and_query, body_bytes=None, content_type='application/json', timeout=15.0):
+    def proxy_http(self, method, path_and_query, body_bytes=None, content_type='application/json', timeout=15.0, auto_boot=True):
         """Forward an HTTP API call directly to FarmBot5 running inside the VM. Always returns (code, bytes, ctype)."""
-        self.cancel_auto_shutdown()
+        if auto_boot:
+            self.cancel_auto_shutdown()
         st = self.status()
         if not st.get('farmbot_ready') or not st.get('ip'):
+            if not auto_boot:
+                err_b = json.dumps({'ok': False, 'vm_off': True, 'error': 'Gaming VM is not running'}).encode('utf-8')
+                return 503, err_b, 'application/json'
             boot = self.ensure_running(wait_ready=True, timeout_sec=35.0)
             if not boot.get('ok') or not boot.get('ip'):
                 err_b = json.dumps({'ok': False, 'error': boot.get('error') or 'Gaming VM not ready'}).encode('utf-8')
