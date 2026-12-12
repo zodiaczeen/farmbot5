@@ -137,30 +137,11 @@ class VmGamingBridge:
         return info
 
     def _start_memory_governor(self):
-        """Start the lightweight background Pool A (dual-monitor foreground priority) RAM governor."""
-        try:
-            if self._governor_proc is not None and self._governor_proc.poll() is None:
-                return
-            gov = Path(__file__).resolve().parent / 'gpup_vm' / 'FarmBot_MemGovernor.py'
-            if not gov.exists():
-                return
-            py = sys.executable
-            pyw = py[:-10] + 'pythonw.exe' if py.lower().endswith('python.exe') and os.path.exists(py[:-10] + 'pythonw.exe') else py
-            self._governor_proc = subprocess.Popen(
-                [pyw, str(gov), '--watch', '--low-water-mb', '1600', '--interval', '5'],
-                **_ps_no_window_kwargs(),
-            )
-        except Exception:
-            pass
+        """Disabled: periodic EmptyWorkingSet loops cause Windows hard page-fault thrashing & audio/cursor stalls."""
+        return
 
     def _stop_memory_governor(self):
-        proc = self._governor_proc
-        self._governor_proc = None
-        if proc is not None:
-            try:
-                proc.terminate()
-            except Exception:
-                pass
+        return
 
     def cancel_auto_shutdown(self):
         with self._lock:
@@ -187,31 +168,52 @@ class VmGamingBridge:
             self._auto_shutdown_timer = t
         t.start()
 
-    def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=2.0, max_gb=8.0, reserve_host_gb=5.5):
-        """Boot FarmBotGamingVM on demand with gentle 3 GB Dynamic Memory startup (auto-scales 2-8 GB)
-        so VS Code / Antigravity on your 2 physical monitors NEVER freeze."""
+    @staticmethod
+    def _host_free_ram_gb():
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            class _MS(ctypes.Structure):
+                _fields_ = [
+                    ('dwLength', wt.DWORD), ('dwMemoryLoad', wt.DWORD),
+                    ('ullTotalPhys', ctypes.c_uint64), ('ullAvailPhys', ctypes.c_uint64),
+                    ('ullTotalPageFile', ctypes.c_uint64), ('ullAvailPageFile', ctypes.c_uint64),
+                    ('ullTotalVirtual', ctypes.c_uint64), ('ullAvailVirtual', ctypes.c_uint64),
+                    ('ullAvailExtendedVirtual', ctypes.c_uint64),
+                ]
+            st = _MS()
+            st.dwLength = ctypes.sizeof(_MS)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            return st.ullAvailPhys / (1024.0 ** 3)
+        except Exception:
+            return 8.0
+
+    def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=2.0, max_gb=5.0, reserve_host_gb=5.5):
+        """Boot FarmBotGamingVM safely with strict host-RAM protection (never starves VS Code/Windows)."""
         self.cancel_auto_shutdown()
         st = self.status(force=True)
         if not st.get('available'):
             return {'ok': False, 'error': f"Hyper-V VM '{self.vm_name}' is not installed", 'status': st}
         if st.get('state') == 'Running' and st.get('farmbot_ready'):
-            self._start_memory_governor()
             return {'ok': True, 'already_running': True, 'ip': st['ip'], 'status': st}
 
         with self._lock:
             st = self.status(force=True)
             if st.get('state') == 'Off':
+                free_gb = self._host_free_ram_gb()
+                if free_gb < 4.0:
+                    self._last_error = f'Not enough free host RAM ({free_gb:.1f} GB free; need >= 4.0 GB free to start Gaming VM safely without freezing PC)'
+                    return {'ok': False, 'error': self._last_error, 'status': st}
                 self._booting = True
                 self._boot_started = time.monotonic()
                 self._last_error = ''
-                # Gentle 3 GB startup RAM with Hyper-V Dynamic Memory (2 GB min -> 8 GB max)
-                # Avoids sudden 5+ GB allocation cliff that stalls VS Code / Antigravity on 16 GB hosts!
-                startup_bytes = 3 * 1024 * 1024 * 1024
-                min_bytes = max(2, int(min_gb)) * 1024 * 1024 * 1024
-                max_bytes = max(5, int(max_gb)) * 1024 * 1024 * 1024
+                # Safe cap on 16 GB host: 2 GB min -> 2.5 GB startup -> max 5 GB (leaves >= 10.5 GB for host!)
+                startup_bytes = int(2.5 * 1024) * 1024 * 1024
+                min_bytes = 2 * 1024 * 1024 * 1024
+                max_bytes = max(4, min(6, int(max_gb))) * 1024 * 1024 * 1024
                 ps = (
                     f"try {{ Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $true "
-                    f"-MinimumBytes {min_bytes} -StartupBytes {startup_bytes} -MaximumBytes {max_bytes} -Buffer 20 -ErrorAction Stop }} "
+                    f"-MinimumBytes {min_bytes} -StartupBytes {startup_bytes} -MaximumBytes {max_bytes} -Buffer 15 -ErrorAction Stop }} "
                     f"catch {{ Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $false -StartupBytes {startup_bytes} -ErrorAction SilentlyContinue }}; "
                     f"Start-VM -Name '{self.vm_name}'"
                 )

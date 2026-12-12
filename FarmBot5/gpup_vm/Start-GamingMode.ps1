@@ -46,14 +46,11 @@ if ($vm.State -eq "Off") {
     Write-Host "=== [2/4] $VMName is already running ($($vm.State)) ===" -ForegroundColor Green
 }
 
-Write-Host "=== [3/4] Starting Background Pool A Priority Memory Governor ===" -ForegroundColor Cyan
-# Kill any previous governor watcher so only 1 runs
-Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'FarmBot_MemGovernor\.py.*--watch' } | ForEach-Object {
+Write-Host "=== [3/4] Skipping periodic EmptyWorkingSet watcher (Windows native Memory Compression is safer) ===" -ForegroundColor DarkGray
+# Kill any leftover MemGovernor watchers if present
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match 'FarmBot_MemGovernor\.py' } | ForEach-Object {
     Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
 }
-$pyw = $py -replace 'python\.exe$', 'pythonw.exe'
-if (-not (Test-Path $pyw)) { $pyw = $py }
-Start-Process $pyw -ArgumentList "`"$govScript`" --watch --low-water-mb 1600 --interval 5" -WindowStyle Hidden
 
 if ($ShowWindow) {
     Start-Process vmconnect.exe -ArgumentList "localhost `"$VMName`""
