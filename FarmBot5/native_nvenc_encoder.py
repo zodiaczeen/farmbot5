@@ -17,7 +17,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-HIGH_PRIORITY_CLASS = 0x00000080
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
 
 
 def find_native_worker_exe():
@@ -40,14 +40,15 @@ class NativeNvencWorker:
     """Thread-safe controller for one running farmbot7_nvenc.exe GPU worker process."""
 
     def __init__(self, monitor_idx, width, height, fps=60, bitrate_kbps=14000,
-                 codec='hevc', gop=60, is_lan=True, device_name=''):
+                 codec='hevc', gop=60, is_lan=True, device_name='', hwnd=0):
         exe = find_native_worker_exe()
         if not exe:
             raise RuntimeError('farmbot7_nvenc.exe not found')
         self.exe = exe
         self.monitor_idx = int(monitor_idx)
+        self.hwnd = int(hwnd or 0)
         self.device_name = str(device_name or '').strip()
-        if not self.device_name:
+        if not self.hwnd and not self.device_name:
             try:
                 import fast_capture as _fc
                 mons = _fc.list_monitors()
@@ -86,7 +87,9 @@ class NativeNvencWorker:
             '--codec', self.active_codec,
             '--lan', '1' if self.is_lan else '0',
         ]
-        if self.device_name:
+        if self.hwnd > 0:
+            cmd.extend(['--hwnd', str(self.hwnd)])
+        elif self.device_name:
             cmd.extend(['--device', self.device_name])
         self.proc = subprocess.Popen(
             cmd,
@@ -94,7 +97,7 @@ class NativeNvencWorker:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
-            creationflags=CREATE_NO_WINDOW | HIGH_PRIORITY_CLASS,
+            creationflags=CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS,
         )
         self._stderr_thread = threading.Thread(target=self._read_stderr, daemon=True)
         self._stderr_thread.start()

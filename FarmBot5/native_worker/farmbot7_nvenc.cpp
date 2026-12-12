@@ -279,7 +279,7 @@ struct NvencSession {
         }
 
         codecGuid = isHevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
-        presetGuid = NV_ENC_PRESET_P1_GUID;
+        presetGuid = NV_ENC_PRESET_P2_GUID; // Crisp foliage + <6ms encode on RTX 3050!
 
         NV_ENC_PRESET_CONFIG presetCfg{};
         presetCfg.version = NV_ENC_PRESET_CONFIG_VER;
@@ -638,6 +638,188 @@ struct CapturePipeline {
     }
 };
 
+// -------------------- Native C++ WGC Window Capture (CreateForWindow -> RTX Zero-Copy GPU) --------------------
+
+struct WgcWindowCapture {
+    HMODULE combase = nullptr;
+    HMODULE d3d11mod = nullptr;
+    bool roInited = false;
+    IUnknown* winrtDev = nullptr;
+    IUnknown* item = nullptr;
+    IUnknown* pool = nullptr;
+    IUnknown* session = nullptr;
+    ComPtr<ID3D11Texture2D> lastCapTex;
+    bool hasValidFrame = false;
+    int srcW = 0;
+    int srcH = 0;
+    HWND targetHwnd = nullptr;
+
+    static HRESULT vcall_0(void* obj, int idx) {
+        using Fn = HRESULT (STDMETHODCALLTYPE*)(void*);
+        return ((*reinterpret_cast<void***>(obj))[idx] ? reinterpret_cast<Fn>((*reinterpret_cast<void***>(obj))[idx])(obj) : E_FAIL);
+    }
+
+    bool attach(ID3D11Device* rtxDev, HWND hwnd) {
+        close();
+        if (!hwnd || !IsWindow(hwnd)) return false;
+        targetHwnd = hwnd;
+
+        combase = LoadLibraryW(L"combase.dll");
+        d3d11mod = LoadLibraryW(L"d3d11.dll");
+        if (!combase || !d3d11mod) return false;
+
+        using PFN_RoInit = HRESULT (WINAPI*)(int);
+        using PFN_WinCreateStr = HRESULT (WINAPI*)(LPCWSTR, UINT32, void**);
+        using PFN_WinDelStr = HRESULT (WINAPI*)(void*);
+        using PFN_RoGetFac = HRESULT (WINAPI*)(void*, REFIID, void**);
+        using PFN_CreateD3D = HRESULT (WINAPI*)(IDXGIDevice*, IUnknown**);
+
+        auto pRoInit = reinterpret_cast<PFN_RoInit>(GetProcAddress(combase, "RoInitialize"));
+        auto pCreateStr = reinterpret_cast<PFN_WinCreateStr>(GetProcAddress(combase, "WindowsCreateString"));
+        auto pDelStr = reinterpret_cast<PFN_WinDelStr>(GetProcAddress(combase, "WindowsDeleteString"));
+        auto pGetFac = reinterpret_cast<PFN_RoGetFac>(GetProcAddress(combase, "RoGetActivationFactory"));
+        auto pCreateD3D = reinterpret_cast<PFN_CreateD3D>(GetProcAddress(d3d11mod, "CreateDirect3D11DeviceFromDXGIDevice"));
+        if (!pRoInit || !pCreateStr || !pDelStr || !pGetFac || !pCreateD3D) return false;
+
+        HRESULT hr = pRoInit(1); // RO_INIT_MULTITHREADED
+        if (SUCCEEDED(hr)) roInited = true;
+
+        ComPtr<IDXGIDevice> dxgiDev;
+        if (FAILED(rtxDev->QueryInterface(IID_PPV_ARGS(&dxgiDev)))) return false;
+        if (FAILED(pCreateD3D(dxgiDev.Get(), &winrtDev)) || !winrtDev) return false;
+
+        // IGraphicsCaptureItemInterop {3628E81B-3CAC-4C60-B7F4-23CE0E0C3356}
+        static const GUID IID_ItemInterop = {0x3628E81B, 0x3CAC, 0x4C60, {0xB7,0xF4,0x23,0xCE,0x0E,0x0C,0x33,0x56}};
+        static const GUID IID_CaptureItem = {0x79C3F95B, 0x31F7, 0x4EC2, {0xA4,0x64,0x63,0x2E,0xF5,0xD3,0x07,0x60}};
+        static const GUID IID_PoolStatics2 = {0x589B103F, 0x6BBC, 0x5DF5, {0xA9,0x91,0x02,0xE2,0x8B,0x3B,0x66,0xD5}};
+
+        void* hstrItem = nullptr;
+        const wchar_t* clsItem = L"Windows.Graphics.Capture.GraphicsCaptureItem";
+        pCreateStr(clsItem, (UINT32)wcslen(clsItem), &hstrItem);
+        IUnknown* interop = nullptr;
+        hr = pGetFac(hstrItem, IID_ItemInterop, reinterpret_cast<void**>(&interop));
+        pDelStr(hstrItem);
+        if (FAILED(hr) || !interop) return false;
+
+        using PFN_CreateForWindow = HRESULT (STDMETHODCALLTYPE*)(void*, HWND, REFIID, void**);
+        auto fnForWin = reinterpret_cast<PFN_CreateForWindow>((*reinterpret_cast<void***>(interop))[3]);
+        hr = fnForWin(interop, hwnd, IID_CaptureItem, reinterpret_cast<void**>(&item));
+        interop->Release();
+        if (FAILED(hr) || !item) return false;
+
+        struct SizeInt32 { int32_t w; int32_t h; } sz{};
+        using PFN_GetSize = HRESULT (STDMETHODCALLTYPE*)(void*, SizeInt32*);
+        auto fnSize = reinterpret_cast<PFN_GetSize>((*reinterpret_cast<void***>(item))[7]);
+        if (FAILED(fnSize(item, &sz)) || sz.w <= 0 || sz.h <= 0) return false;
+        srcW = sz.w;
+        srcH = sz.h;
+
+        void* hstrPool = nullptr;
+        const wchar_t* clsPool = L"Windows.Graphics.Capture.Direct3D11CaptureFramePool";
+        pCreateStr(clsPool, (UINT32)wcslen(clsPool), &hstrPool);
+        IUnknown* poolFac = nullptr;
+        hr = pGetFac(hstrPool, IID_PoolStatics2, reinterpret_cast<void**>(&poolFac));
+        pDelStr(hstrPool);
+        if (FAILED(hr) || !poolFac) return false;
+
+        using PFN_CreateFree = HRESULT (STDMETHODCALLTYPE*)(void*, IUnknown*, int32_t, int32_t, uint64_t, IUnknown**);
+        auto fnCreateFree = reinterpret_cast<PFN_CreateFree>((*reinterpret_cast<void***>(poolFac))[6]);
+        // DirectXPixelFormat::B8G8R8A8UIntNormalized = 87, numberOfBuffers = 2
+        uint64_t packedSize = ((uint64_t)(uint32_t)sz.h << 32) | (uint64_t)(uint32_t)sz.w;
+        hr = fnCreateFree(poolFac, winrtDev, 87, 2, packedSize, &pool);
+        poolFac->Release();
+        if (FAILED(hr) || !pool) return false;
+
+        using PFN_CreateSession = HRESULT (STDMETHODCALLTYPE*)(void*, IUnknown*, IUnknown**);
+        auto fnSess = reinterpret_cast<PFN_CreateSession>((*reinterpret_cast<void***>(pool))[10]);
+        hr = fnSess(pool, item, &session);
+        if (FAILED(hr) || !session) return false;
+
+        // StartCapture() is vtable slot 6 on IGraphicsCaptureSession
+        hr = vcall_0(session, 6);
+        if (FAILED(hr)) return false;
+
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = (UINT)srcW;
+        td.Height = (UINT)srcH;
+        td.MipLevels = 1;
+        td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_DEFAULT;
+        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        if (FAILED(rtxDev->CreateTexture2D(&td, nullptr, &lastCapTex))) return false;
+        return true;
+    }
+
+    int grab_to_rtx(ID3D11Device* rtxDev, ID3D11DeviceContext* rtxCtx, GpuScaler& scaler,
+                    ID3D11Texture2D* nvencDst, int dstW, int dstH) {
+        if (!pool || !IsWindow(targetHwnd)) return -1;
+        static const GUID IID_DxgiAccess = {0xA9B3D012, 0x3DF2, 0x4EE3, {0xB8,0xD1,0x86,0x95,0xF4,0x57,0xD3,0xC1}};
+        using PFN_TryNext = HRESULT (STDMETHODCALLTYPE*)(void*, IUnknown**);
+        auto fnTry = reinterpret_cast<PFN_TryNext>((*reinterpret_cast<void***>(pool))[7]);
+        IUnknown* frame = nullptr;
+        HRESULT hr = fnTry(pool, &frame);
+        if (FAILED(hr)) return -1;
+        bool fresh = false;
+        if (frame) {
+            using PFN_GetSurf = HRESULT (STDMETHODCALLTYPE*)(void*, IUnknown**);
+            auto fnSurf = reinterpret_cast<PFN_GetSurf>((*reinterpret_cast<void***>(frame))[6]);
+            IUnknown* surf = nullptr;
+            if (SUCCEEDED(fnSurf(frame, &surf)) && surf) {
+                IUnknown* acc = nullptr;
+                if (SUCCEEDED(surf->QueryInterface(IID_DxgiAccess, reinterpret_cast<void**>(&acc))) && acc) {
+                    using PFN_GetIface = HRESULT (STDMETHODCALLTYPE*)(void*, REFIID, void**);
+                    auto fnIface = reinterpret_cast<PFN_GetIface>((*reinterpret_cast<void***>(acc))[3]);
+                    ID3D11Texture2D* tex = nullptr;
+                    if (SUCCEEDED(fnIface(acc, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex))) && tex) {
+                        D3D11_TEXTURE2D_DESC td{};
+                        tex->GetDesc(&td);
+                        if ((int)td.Width != srcW || (int)td.Height != srcH) {
+                            srcW = (int)td.Width;
+                            srcH = (int)td.Height;
+                            D3D11_TEXTURE2D_DESC ntd{};
+                            ntd.Width = td.Width; ntd.Height = td.Height;
+                            ntd.MipLevels = 1; ntd.ArraySize = 1;
+                            ntd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                            ntd.SampleDesc.Count = 1;
+                            ntd.Usage = D3D11_USAGE_DEFAULT;
+                            ntd.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+                            lastCapTex.Reset();
+                            rtxDev->CreateTexture2D(&ntd, nullptr, &lastCapTex);
+                        }
+                        if (lastCapTex) {
+                            rtxCtx->CopyResource(lastCapTex.Get(), tex);
+                            hasValidFrame = true;
+                            fresh = true;
+                        }
+                        tex->Release();
+                    }
+                    acc->Release();
+                }
+                surf->Release();
+            }
+            frame->Release();
+        }
+        if (!hasValidFrame || !lastCapTex) return 0;
+        if (srcW == dstW && srcH == dstH) {
+            rtxCtx->CopyResource(nvencDst, lastCapTex.Get());
+        } else {
+            scaler.blit(rtxDev, rtxCtx, lastCapTex.Get(), nvencDst, dstW, dstH);
+        }
+        return fresh ? 1 : 0;
+    }
+
+    void close() {
+        lastCapTex.Reset();
+        if (session) { session->Release(); session = nullptr; }
+        if (pool) { pool->Release(); pool = nullptr; }
+        if (item) { item->Release(); item = nullptr; }
+        if (winrtDev) { winrtDev->Release(); winrtDev = nullptr; }
+        hasValidFrame = false;
+    }
+};
+
 // -------------------- Main --------------------
 
 static std::atomic<bool> g_stop{false};
@@ -681,6 +863,7 @@ int main(int argc, char** argv) {
 
     int monitorIdx = 0;
     std::wstring explicitDevice;
+    HWND targetHwnd = nullptr;
     int width = 1920;
     int height = 1080;
     int fps = 60;
@@ -693,6 +876,7 @@ int main(int argc, char** argv) {
         std::string k = argv[i];
         std::string v = argv[i + 1];
         if (k == "--monitor") monitorIdx = std::atoi(v.c_str());
+        else if (k == "--hwnd") targetHwnd = reinterpret_cast<HWND>(static_cast<uintptr_t>(std::strtoull(v.c_str(), nullptr, 0)));
         else if (k == "--device") {
             int wlen = MultiByteToWideChar(CP_UTF8, 0, v.c_str(), -1, nullptr, 0);
             if (wlen > 1) {
@@ -749,26 +933,42 @@ int main(int argc, char** argv) {
     GpuScaler scaler;
     scaler.init(rtxDev.Get());
 
-    // 2. Resolve target monitor device name (prefer exact --device from fast_capture.list_monitors!)
-    std::wstring targetDevName = explicitDevice;
-    if (targetDevName.empty()) {
-        auto mons = list_win32_monitors();
-        if (!mons.empty()) {
-            int clamped = (monitorIdx >= 0 && monitorIdx < (int)mons.size()) ? monitorIdx : 0;
-            targetDevName = mons[clamped].deviceName;
-        }
-    }
-
+    // 2. Attach WGC Window Capture (--hwnd) OR DXGI Display Capture (--device / --monitor)
+    bool useWgcWin = (targetHwnd != nullptr);
+    WgcWindowCapture wgcCap;
     CapturePipeline cap;
-    if (!cap.attach(rtxDev.Get(), rtxCtx.Get(), nvDesc.AdapterLuid, targetDevName)) {
-        emit_error("DXGI DuplicateOutput attach failed on monitor " + std::to_string(monitorIdx));
-        timeEndPeriod(1);
-        return 5;
+    std::wstring targetDevName = explicitDevice;
+    std::string capAdapterLabel;
+    bool isZeroCopy = false;
+    if (useWgcWin) {
+        if (!wgcCap.attach(rtxDev.Get(), targetHwnd)) {
+            emit_error("WGC CreateForWindow attach failed for hwnd");
+            timeEndPeriod(1);
+            return 5;
+        }
+        capAdapterLabel = wide_to_utf8(nvDesc.Description) + " (WGC Window)";
+        isZeroCopy = true;
+    } else {
+        if (targetDevName.empty()) {
+            auto mons = list_win32_monitors();
+            if (!mons.empty()) {
+                int clamped = (monitorIdx >= 0 && monitorIdx < (int)mons.size()) ? monitorIdx : 0;
+                targetDevName = mons[clamped].deviceName;
+            }
+        }
+        if (!cap.attach(rtxDev.Get(), rtxCtx.Get(), nvDesc.AdapterLuid, targetDevName)) {
+            emit_error("DXGI DuplicateOutput attach failed on monitor " + std::to_string(monitorIdx));
+            timeEndPeriod(1);
+            return 5;
+        }
+        capAdapterLabel = cap.capAdapterName;
+        isZeroCopy = cap.sameAdapter;
     }
 
     // 3. Initialize native NVENC session directly on rtxDev
     NvencSession enc;
     if (!enc.init(rtxDev.Get(), width, height, fps, bitrateKbps, isHevc, gop, isLan)) {
+        wgcCap.close();
         timeEndPeriod(1);
         return 6;
     }
@@ -779,12 +979,17 @@ int main(int argc, char** argv) {
         std::string("{\"type\":\"ready\",\"backend\":\"") + backendName +
         "\",\"codec\":\"" + (isHevc ? "hevc" : "h264") +
         "\",\"adapter\":\"" + json_escape(nvName) +
-        "\",\"cap_adapter\":\"" + json_escape(cap.capAdapterName) +
-        "\",\"zero_copy\":" + (cap.sameAdapter ? "true" : "false") +
+        "\",\"cap_adapter\":\"" + json_escape(capAdapterLabel) +
+        "\",\"capture_kind\":\"" + (useWgcWin ? "wgc_window" : "dxgi_monitor") +
+        "\",\"zero_copy\":" + (isZeroCopy ? "true" : "false") +
         ",\"width\":" + std::to_string(width) +
         ",\"height\":" + std::to_string(height) +
         ",\"fps\":" + std::to_string(fps) + "}"
     );
+
+    // High-resolution WaitableTimer (0% CPU spin -> eliminates Control RTT starvation!)
+    HANDLE paceTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+    if (!paceTimer) paceTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
 
     std::thread ctrlThread(stdin_control_thread);
 
@@ -809,25 +1014,27 @@ int main(int argc, char** argv) {
         }
 
         int64_t tc0 = now_us();
-        int grabRes = cap.grab_to_rtx(
-            rtxDev.Get(), rtxCtx.Get(), scaler,
-            enc.ringTex[ringIdx].Get(), width, height, firstFrame ? 100 : 1);
+        int grabRes = useWgcWin
+            ? wgcCap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[ringIdx].Get(), width, height)
+            : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[ringIdx].Get(), width, height, firstFrame ? 100 : 1);
         int64_t tc1 = now_us();
 
         if (grabRes < 0) {
             ++reattachFails;
             if (reattachFails > 15) {
-                emit_error("DXGI capture lost permanently");
+                emit_error(useWgcWin ? "WGC game window closed or lost" : "DXGI capture lost permanently");
                 break;
             }
             Sleep(50);
-            if (cap.attach(rtxDev.Get(), rtxCtx.Get(), nvDesc.AdapterLuid, targetDevName)) {
+            if (!useWgcWin && cap.attach(rtxDev.Get(), rtxCtx.Get(), nvDesc.AdapterLuid, targetDevName)) {
                 reattachFails = 0;
+                isZeroCopy = cap.sameAdapter;
             }
             continue;
         }
         reattachFails = 0;
-        if (!cap.hasValidFrame) {
+        bool hasValid = useWgcWin ? wgcCap.hasValidFrame : cap.hasValidFrame;
+        if (!hasValid) {
             Sleep(2);
             continue;
         }
@@ -878,7 +1085,7 @@ int main(int argc, char** argv) {
                 "\"cap_ms_max\":%.2f,\"enc_ms_max\":%.2f,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s}",
                 statFresh / dt, statRep / dt, statEnc / dt,
                 statCapMaxMs, statEncMaxMs, lastIdrMs,
-                cap.sameAdapter ? "true" : "false"
+                isZeroCopy ? "true" : "false"
             );
             emit_json(buf);
             statStartUs = now;
@@ -890,16 +1097,25 @@ int main(int argc, char** argv) {
         int64_t remUs = nextTickUs - now_us();
         if (remUs < -periodUs * 2) {
             nextTickUs = now_us();
-        } else if (remUs > 1500) {
-            Sleep((DWORD)((remUs - 1000) / 1000));
-        }
-        while (!g_stop.load() && now_us() < nextTickUs) {
-            SwitchToThread();
+        } else if (remUs > 500) {
+            if (paceTimer) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -remUs * 10LL; // relative 100ns intervals
+                if (SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                    WaitForSingleObject(paceTimer, 50);
+                } else {
+                    Sleep((DWORD)(remUs / 1000));
+                }
+            } else {
+                Sleep((DWORD)(remUs / 1000));
+            }
         }
     }
 
     g_stop.store(true);
+    if (paceTimer) CloseHandle(paceTimer);
     enc.close();
+    wgcCap.close();
     if (ctrlThread.joinable()) ctrlThread.detach();
     timeEndPeriod(1);
     return 0;

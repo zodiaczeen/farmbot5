@@ -28,8 +28,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 647
-APK_VERSION_NAME = '6.0.0-alpha48'
+APK_VERSION_CODE = 648
+APK_VERSION_NAME = '6.0.0-alpha49'
 _WOL_CACHE = None
 
 
@@ -3922,9 +3922,9 @@ class Handler(BaseHTTPRequestHandler):
                 view_allowed = (
                     '/api/status', '/api/screens', '/api/preview', '/api/emulator-stream',
                     '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
-                    '/api/session-reports', '/api/session-reports/latest', '/api/session-reports/file',
+                    '/api/session-reports', '/api/session-reports/latest', '/api/session-reports/file', '/api/session-reports/bundle',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
-                    '/api/gaming/room', '/api/gaming/icon',
+                    '/api/gaming/room', '/api/gaming/icon', '/api/gaming/vdd-status',
                 )
                 files_allowed = (
                     '/api/pc/drives', '/api/pc/files', '/api/pc/search',
@@ -3976,6 +3976,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/diagnostics/export':
                 self.send(200, c.export_diagnostics(), headers={'Content-Disposition': 'attachment; filename="farmbot-diagnostics.json"'})
                 return
+            if path == '/api/gaming/vdd-status':
+                self.send(200, _fc().detect_virtual_displays())
+                return
             if path == '/api/session-reports':
                 lim = int(q.get('limit', ['15'])[0] or 15)
                 off = int(q.get('offset', ['0'])[0] or 0)
@@ -3988,6 +3991,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/session-reports/file':
                 self.send(200, c.session_reports().read_report(q.get('name', [''])[0]))
+                return
+            if path == '/api/session-reports/bundle':
+                bname, zbytes = c.session_reports().export_support_bundle(q.get('name', [''])[0])
+                self.send(200, zbytes, 'application/zip', headers={'Content-Disposition': f'attachment; filename="{bname}"'})
                 return
             if path == '/api/devices':
                 self.send(200, {
@@ -4783,6 +4790,12 @@ class Handler(BaseHTTPRequestHandler):
                     note=str(b.get('note') or 'Manual stutter mark'),
                 )
                 self.send(200, res)
+                return
+            if path == '/api/session-reports/pin':
+                self.send(200, c.session_reports().pin_report(b.get('name', ''), bool(b.get('pinned', True))))
+                return
+            if path == '/api/session-reports/delete':
+                self.send(200, c.session_reports().delete_report(b.get('name', ''), bool(b.get('force', False))))
                 return
             if path == '/api/webrtc/offer':
                 target = str(b.get('target', 'monitor:0'))

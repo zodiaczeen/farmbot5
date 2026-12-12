@@ -1810,6 +1810,50 @@ class CaptureLifecycleTests(unittest.TestCase):
         finally:
             wk.close()
 
+    def test_alpha49_support_bundle_redaction_pins_and_vdd_detection(self):
+        import io
+        import tempfile
+        import zipfile
+        import session_report as sr
+        import fast_capture as fc
+
+        with tempfile.TemporaryDirectory() as td:
+            store = sr.SessionReportStore(td, max_files=5)
+            saved = store.save({
+                'session_id': 'sid-bundle',
+                'source': 'android',
+                'device_name': 'Pixel 7a',
+                'duration_sec': 15.0,
+                'secret_token': 'super-secret-xyz',
+                'user_path': r'C:\Users\ayush\secret.txt',
+                'client_ip': '192.168.1.42',
+                'intended': {'target': 'monitor:0', 'width': 1920, 'height': 1080, 'fps': 60, 'codec': 'hevc'},
+                'actual': {'width': 1920, 'height': 1080, 'fps_avg': 60.0, 'frames': 900, 'render_interval_max_ms': 60.0},
+                'clock_sync': {'offset_ms': 1.0, 'rtt_ms': 3.0, 'uncertainty_ms': 1.5, 'samples': 5},
+                'client_timeline': [{'t': 1.0, 'fps': 58, 'pkt_max_ms': 20.0, 'dec_max_ms': 22.0, 'ren_max_ms': 60.0, 'frz': 1}],
+                'host_timeline': [{'t': 1.0, 'cap': 'd3d11_zero_copy', 'gdi_pct': 0.0, 'fresh': 60.0, 'enc': 60.0, 'cap_max': 2.0, 'ws_max': 0.5}],
+            })
+            fname = saved['file']
+            # Pin protects from deletion & pruning
+            self.assertTrue(store.pin_report(fname, True)['pinned'])
+            with self.assertRaises(PermissionError):
+                store.delete_report(fname, force=False)
+
+            bname, zbytes = store.export_support_bundle(fname)
+            self.assertTrue(bname.endswith('_support_bundle.zip'))
+            with zipfile.ZipFile(io.BytesIO(zbytes), 'r') as zf:
+                names = set(zf.namelist())
+                for req in ('manifest.json', 'summary.md', 'incidents.jsonl', 'pc.events.jsonl', 'pixel.events.jsonl', 'clock-sync.jsonl', 'configuration.json', 'sha256sums.txt'):
+                    self.assertIn(req, names)
+                all_txt = '\n'.join(zf.read(n).decode('utf-8', errors='replace') for n in names)
+                self.assertNotIn('super-secret-xyz', all_txt)
+                self.assertNotIn('192.168.1.42', all_txt)
+                self.assertNotIn(r'C:\Users\ayush', all_txt)
+
+        vdd = fc.detect_virtual_displays()
+        self.assertIn('installed', vdd)
+        self.assertIn('recommended_driver_url', vdd)
+
 
 if __name__ == '__main__':
     unittest.main()

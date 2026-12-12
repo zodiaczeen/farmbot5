@@ -633,10 +633,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
         vpadBtnRef = hudBtn("🎮 Pad", Color.parseColor("#251D38"));
         vpadBtnRef.setOnClickListener(v -> toggleVirtualGamepad());
+        vpadBtnRef.setOnLongClickListener(v -> { togglePadEditMode(); return true; });
         seatsBtnRef = hudBtn("Seats", Color.parseColor("#2D2246"));
         seatsBtnRef.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
         seatsBtnRef.setOnClickListener(v -> showSeatHotSwapDialog());
         hudBar.addView(hudPairRow(vpadBtnRef, seatsBtnRef));
+
+        Button bEditPad = hudBtn("⚙ Layout", Color.parseColor("#251D38"));
+        bEditPad.setOnClickListener(v -> togglePadEditMode());
+        Button bMarkStutter = hudBtn("⚑ Stutter", Color.parseColor("#4C1D3D"));
+        bMarkStutter.setOnClickListener(v -> triggerStutterBookmark());
+        hudBar.addView(hudPairRow(bEditPad, bMarkStutter));
 
         Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
         bBack.setOnClickListener(v -> sendKey("back"));
@@ -3693,6 +3700,12 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             j.put("rt", gpRt);
             // Coalesce analog-only moves ("gp") so sticks never build lag; button/D-Pad presses always send strictly in order!
             enqueueOutboundFrame(0x1, j.toString().getBytes(StandardCharsets.UTF_8), immediate ? null : "gp");
+            if (padTesterVisible && padTesterView != null) {
+                final float fLx = lOut[0], fLy = lOut[1], fRx = rOut[0], fRy = rOut[1];
+                final float fLt = gpLt, fRt = gpRt;
+                final int fBtns = gpButtons;
+                uiHandler.post(() -> updatePadTesterText(fLx, fLy, fRx, fRy, fLt, fRt, fBtns));
+            }
         } catch (Exception ignored) {}
     }
 
@@ -4021,6 +4034,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     private FrameLayout buildVirtualStick(int stickSizePx, int nubSizePx, int nubColor, final boolean isRightStick) {
         FrameLayout stickBase = new FrameLayout(this);
+        stickBase.setLayoutParams(new FrameLayout.LayoutParams(stickSizePx, stickSizePx));
         stickBase.setBackground(pillBg(Color.parseColor("#44141022"), Color.parseColor("#88A78BFA"), 56));
         final View nub = new View(this);
         nub.setBackground(pillBg(nubColor, Color.parseColor("#FFFFFFFF"), 22));
@@ -4082,53 +4096,276 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         return stickBase;
     }
 
-    private void buildVirtualGamepadOverlay(FrameLayout root) {
-        virtualPadOverlay = new FrameLayout(this);
-        virtualPadOverlay.setVisibility(View.GONE);
+    // --- Touch-Pad Layout Editor, 8-Way D-Pad, Live Input Tester & Stutter Bookmark ---
+    private boolean padEditMode = false;
+    private boolean padTesterVisible = false;
+    private LinearLayout padEditorBar;
+    private TextView padTesterView;
+    private float padScale = 1.0f;
+    private float padAlpha = 0.85f;
+    private final java.util.LinkedHashMap<String, View> padGroups = new java.util.LinkedHashMap<>();
 
-        int stickSize = dp(112);
-        int nubSize = dp(42);
+    private void triggerStutterBookmark() {
+        recordDiagAnomaly("BOOKMARK: User marked stutter");
+        final String sid = streamSessionId != null ? streamSessionId : "";
+        final String tgt = currentTarget != null ? currentTarget : "";
+        Toast.makeText(this, "⚑ Stutter marked in session report", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            try {
+                JSONObject b = new JSONObject();
+                b.put("session_id", sid);
+                b.put("target", tgt);
+                b.put("note", "User marked stutter on Pixel");
+                FarmBotApi.postJson(NativeConsoleActivity.this, "/api/session-reports/bookmark", b);
+            } catch (Exception ignored) {}
+        }, "FarmBot6-Bookmark").start();
+    }
 
-        // --- LEFT SIDE: Left Analog Stick (Move) + L3 + 4-Way D-Pad + LT/LB ---
-        FrameLayout leftStickBase = buildVirtualStick(stickSize, nubSize, Color.parseColor("#CC7C3AED"), false);
-        FrameLayout.LayoutParams lsLp = new FrameLayout.LayoutParams(stickSize, stickSize, Gravity.START | Gravity.BOTTOM);
-        lsLp.leftMargin = dp(24);
-        lsLp.bottomMargin = dp(20);
-        virtualPadOverlay.addView(leftStickBase, lsLp);
+    private void updatePadTesterText(float lx, float ly, float rx, float ry, float lt, float rt, int btns) {
+        if (padTesterView == null) return;
+        double rtt = diagInputRttCount > 0 ? (diagInputRttSumMs / diagInputRttCount) : 0.0;
+        String txt = String.format(Locale.US,
+            "PAD TESTER · RTT %.1fms\nL(%.2f, %.2f) R(%.2f, %.2f)\nLT %d%% · RT %d%% · BTNS 0x%04X",
+            rtt, lx, ly, rx, ry, Math.round(lt * 100f), Math.round(rt * 100f), btns);
+        padTesterView.setText(txt);
+    }
 
-        // Tactile 4-Way D-Pad beside Left Stick
+    private void applyPadScaleAndAlpha() {
+        for (View grp : padGroups.values()) {
+            grp.setScaleX(padScale);
+            grp.setScaleY(padScale);
+            grp.setAlpha(padAlpha);
+        }
+    }
+
+    private void savePadLayout() {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("scale", padScale);
+            o.put("alpha", padAlpha);
+            JSONObject pos = new JSONObject();
+            for (java.util.Map.Entry<String, View> e : padGroups.entrySet()) {
+                JSONArray xy = new JSONArray();
+                xy.put(Math.round(e.getValue().getTranslationX()));
+                xy.put(Math.round(e.getValue().getTranslationY()));
+                pos.put(e.getKey(), xy);
+            }
+            o.put("pos", pos);
+            getSharedPreferences("farmbot_vpad", MODE_PRIVATE).edit().putString("layout_v1", o.toString()).apply();
+        } catch (Exception ignored) {}
+    }
+
+    private void loadPadLayout() {
+        try {
+            String raw = getSharedPreferences("farmbot_vpad", MODE_PRIVATE).getString("layout_v1", "");
+            if (raw == null || raw.isEmpty()) return;
+            JSONObject o = new JSONObject(raw);
+            padScale = (float) Math.max(0.75, Math.min(1.35, o.optDouble("scale", 1.0)));
+            padAlpha = (float) Math.max(0.35, Math.min(1.0, o.optDouble("alpha", 0.85)));
+            JSONObject pos = o.optJSONObject("pos");
+            if (pos != null) {
+                for (java.util.Map.Entry<String, View> e : padGroups.entrySet()) {
+                    JSONArray xy = pos.optJSONArray(e.getKey());
+                    if (xy != null && xy.length() >= 2) {
+                        e.getValue().setTranslationX((float) xy.optDouble(0, 0));
+                        e.getValue().setTranslationY((float) xy.optDouble(1, 0));
+                    }
+                }
+            }
+            applyPadScaleAndAlpha();
+        } catch (Exception ignored) {}
+    }
+
+    private void applyPadPreset(String preset) {
+        for (View grp : padGroups.values()) {
+            grp.setTranslationX(0f);
+            grp.setTranslationY(0f);
+        }
+        padScale = 1.0f;
+        padAlpha = 0.85f;
+        if ("rpg".equals(preset)) {
+            // Action RPG (Elden Ring): lift Right Stick slightly + bring ABXY & RB/RT closer for thumb-roll + camera!
+            padScale = 1.08f;
+            View rs = padGroups.get("right_stick");
+            if (rs != null) { rs.setTranslationX(dp(14)); rs.setTranslationY(-dp(24)); }
+            View r3 = padGroups.get("r3");
+            if (r3 != null) { r3.setTranslationX(dp(14)); r3.setTranslationY(-dp(26)); }
+            View rsh = padGroups.get("right_sh");
+            if (rsh != null) { rsh.setTranslationY(dp(26)); }
+            View lsh = padGroups.get("left_sh");
+            if (lsh != null) { lsh.setTranslationY(dp(26)); }
+        } else if ("racing".equals(preset)) {
+            padScale = 1.15f;
+            View lsh = padGroups.get("left_sh");
+            if (lsh != null) { lsh.setTranslationY(dp(42)); }
+            View rsh = padGroups.get("right_sh");
+            if (rsh != null) { rsh.setTranslationY(dp(42)); }
+        }
+        applyPadScaleAndAlpha();
+        savePadLayout();
+        Toast.makeText(this, "Applied " + preset.toUpperCase(Locale.US) + " pad preset", Toast.LENGTH_SHORT).show();
+    }
+
+    private void togglePadEditMode() {
+        if (!virtualPadVisible) {
+            userToggledVpadManually = true;
+            setVirtualPadVisible(true);
+        }
+        padEditMode = !padEditMode;
+        if (padEditMode) {
+            resetGamepadNeutral();
+            if (padEditorBar != null) padEditorBar.setVisibility(View.VISIBLE);
+            for (View grp : padGroups.values()) {
+                grp.setBackground(pillBg(Color.parseColor("#336D28D9"), Color.parseColor("#CCF59E0B"), 12));
+            }
+            Toast.makeText(this, "Layout Editor ON — drag any control group!", Toast.LENGTH_SHORT).show();
+        } else {
+            if (padEditorBar != null) padEditorBar.setVisibility(View.GONE);
+            for (View grp : padGroups.values()) {
+                grp.setBackground(null);
+            }
+            savePadLayout();
+            Toast.makeText(this, "Pad layout saved!", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private View wrapDraggablePadGroup(final String key, final View inner) {
+        FrameLayout wrapper = new FrameLayout(this) {
+            float downRawX, downRawY, startTx, startTy;
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                return padEditMode;
+            }
+            @Override
+            public boolean onTouchEvent(MotionEvent ev) {
+                if (!padEditMode) return super.onTouchEvent(ev);
+                int act = ev.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    downRawX = ev.getRawX();
+                    downRawY = ev.getRawY();
+                    startTx = getTranslationX();
+                    startTy = getTranslationY();
+                    return true;
+                } else if (act == MotionEvent.ACTION_MOVE) {
+                    setTranslationX(startTx + (ev.getRawX() - downRawX));
+                    setTranslationY(startTy + (ev.getRawY() - downRawY));
+                    return true;
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    savePadLayout();
+                    return true;
+                }
+                return true;
+            }
+        };
+        wrapper.addView(inner);
+        padGroups.put(key, wrapper);
+        return wrapper;
+    }
+
+    // Continuous 8-Way Slide D-Pad (supports smooth diagonal & directional roll without lifting thumb!)
+    private FrameLayout buildContinuousDpad(int dpBoxSz, int dpBtnSz) {
         FrameLayout dpadBox = new FrameLayout(this);
-        int dpBoxSz = dp(96);
-        int dpBtnSz = dp(32);
-        View dUp = makeVpadButton("▲", Color.parseColor("#661E293B"), 32, 1 << 0, 0);
-        View dDn = makeVpadButton("▼", Color.parseColor("#661E293B"), 32, 1 << 1, 0);
-        View dLt = makeVpadButton("◀", Color.parseColor("#661E293B"), 32, 1 << 2, 0);
-        View dRt = makeVpadButton("▶", Color.parseColor("#661E293B"), 32, 1 << 3, 0);
+        dpadBox.setBackground(pillBg(Color.parseColor("#331E293B"), Color.parseColor("#55A78BFA"), 20));
+        final TextView dUp = (TextView) makeVpadButton("▲", Color.parseColor("#661E293B"), 32, 0, 0);
+        final TextView dDn = (TextView) makeVpadButton("▼", Color.parseColor("#661E293B"), 32, 0, 0);
+        final TextView dLt = (TextView) makeVpadButton("◀", Color.parseColor("#661E293B"), 32, 0, 0);
+        final TextView dRt = (TextView) makeVpadButton("▶", Color.parseColor("#661E293B"), 32, 0, 0);
+        dUp.setOnTouchListener(null); dDn.setOnTouchListener(null);
+        dLt.setOnTouchListener(null); dRt.setOnTouchListener(null);
         dpadBox.addView(dUp, new FrameLayout.LayoutParams(dpBtnSz, dpBtnSz, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
         dpadBox.addView(dDn, new FrameLayout.LayoutParams(dpBtnSz, dpBtnSz, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
         dpadBox.addView(dLt, new FrameLayout.LayoutParams(dpBtnSz, dpBtnSz, Gravity.START | Gravity.CENTER_VERTICAL));
         dpadBox.addView(dRt, new FrameLayout.LayoutParams(dpBtnSz, dpBtnSz, Gravity.END | Gravity.CENTER_VERTICAL));
-        FrameLayout.LayoutParams dpLp = new FrameLayout.LayoutParams(dpBoxSz, dpBoxSz, Gravity.START | Gravity.BOTTOM);
+        final int[] activePid = new int[]{-1};
+        dpadBox.setOnTouchListener((v, ev) -> {
+            int act = ev.getActionMasked();
+            if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
+                if (activePid[0] == -1) activePid[0] = ev.getPointerId(ev.getActionIndex());
+            } else if (act == MotionEvent.ACTION_CANCEL || act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_POINTER_UP) {
+                int upPid = ev.getPointerId(ev.getActionIndex());
+                if (act == MotionEvent.ACTION_CANCEL || act == MotionEvent.ACTION_UP || upPid == activePid[0]) {
+                    activePid[0] = -1;
+                    gpButtons &= ~0x0F;
+                    dUp.setAlpha(0.75f); dDn.setAlpha(0.75f); dLt.setAlpha(0.75f); dRt.setAlpha(0.75f);
+                    sendGamepadState(true);
+                }
+                return true;
+            }
+            int pIdx = activePid[0] != -1 ? ev.findPointerIndex(activePid[0]) : -1;
+            if (pIdx < 0) return true;
+            float cx = v.getWidth() * 0.5f;
+            float cy = v.getHeight() * 0.5f;
+            float dx = ev.getX(pIdx) - cx;
+            float dy = ev.getY(pIdx) - cy;
+            float r = (float) Math.hypot(dx, dy);
+            int prevBits = gpButtons & 0x0F;
+            int bits = 0;
+            if (r > dp(8)) {
+                double ang = Math.toDegrees(Math.atan2(dy, dx)); // -180..180, 0=right, -90=up
+                if (ang > -157.5 && ang < -22.5) bits |= (1 << 0); // UP
+                if (ang > 22.5 && ang < 157.5) bits |= (1 << 1);   // DOWN
+                if (ang > 112.5 || ang < -112.5) bits |= (1 << 2); // LEFT
+                if (ang > -67.5 && ang < 67.5) bits |= (1 << 3);   // RIGHT
+            }
+            if (bits != prevBits) {
+                gpButtons = (gpButtons & ~0x0F) | bits;
+                dUp.setAlpha((bits & 1) != 0 ? 1.0f : 0.70f);
+                dDn.setAlpha((bits & 2) != 0 ? 1.0f : 0.70f);
+                dLt.setAlpha((bits & 4) != 0 ? 1.0f : 0.70f);
+                dRt.setAlpha((bits & 8) != 0 ? 1.0f : 0.70f);
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                sendGamepadState(true);
+            }
+            return true;
+        });
+        return dpadBox;
+    }
+
+    private void buildVirtualGamepadOverlay(FrameLayout root) {
+        virtualPadOverlay = new FrameLayout(this);
+        virtualPadOverlay.setVisibility(View.GONE);
+        padGroups.clear();
+
+        int stickSize = dp(112);
+        int nubSize = dp(42);
+
+        // --- LEFT SIDE: Left Analog Stick (Move) + L3 + Continuous 8-Way D-Pad + LT/LB ---
+        View leftStickBase = wrapDraggablePadGroup("left_stick", buildVirtualStick(stickSize, nubSize, Color.parseColor("#CC7C3AED"), false));
+        FrameLayout.LayoutParams lsLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.BOTTOM);
+        lsLp.leftMargin = dp(24);
+        lsLp.bottomMargin = dp(20);
+        virtualPadOverlay.addView(leftStickBase, lsLp);
+
+        int dpBoxSz = dp(96);
+        int dpBtnSz = dp(32);
+        FrameLayout dpadRaw = buildContinuousDpad(dpBoxSz, dpBtnSz);
+        dpadRaw.setLayoutParams(new FrameLayout.LayoutParams(dpBoxSz, dpBoxSz));
+        View dpadBox = wrapDraggablePadGroup("dpad", dpadRaw);
+        FrameLayout.LayoutParams dpLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.BOTTOM);
         dpLp.leftMargin = dp(148);
         dpLp.bottomMargin = dp(16);
         virtualPadOverlay.addView(dpadBox, dpLp);
 
-        // L3 (Left Stick Click — Sprint/Crouch)
-        View l3Btn = makeVpadButton("L3", Color.parseColor("#77312E81"), 32, 1 << 6, 0);
-        FrameLayout.LayoutParams l3Lp = new FrameLayout.LayoutParams(dp(44), dp(30), Gravity.START | Gravity.BOTTOM);
+        View l3Raw = makeVpadButton("L3", Color.parseColor("#77312E81"), 32, 1 << 6, 0);
+        l3Raw.setLayoutParams(new FrameLayout.LayoutParams(dp(44), dp(30)));
+        View l3Btn = wrapDraggablePadGroup("l3", l3Raw);
+        FrameLayout.LayoutParams l3Lp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.BOTTOM);
         l3Lp.leftMargin = dp(152);
         l3Lp.bottomMargin = dp(122);
         virtualPadOverlay.addView(l3Btn, l3Lp);
 
-        // Top-Left Shoulders (LT / LB)
-        LinearLayout leftSh = new LinearLayout(this);
-        leftSh.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout leftShRaw = new LinearLayout(this);
+        leftShRaw.setOrientation(LinearLayout.HORIZONTAL);
         View ltBtn = makeVpadButton("LT", Color.parseColor("#661E293B"), 40, 0, 1);
         View lbBtn = makeVpadButton("LB", Color.parseColor("#661E293B"), 40, 1 << 8, 0);
         LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(dp(56), dp(34));
         shLp.rightMargin = dp(8);
-        leftSh.addView(ltBtn, shLp);
-        leftSh.addView(lbBtn, new LinearLayout.LayoutParams(dp(56), dp(34)));
+        leftShRaw.addView(ltBtn, shLp);
+        leftShRaw.addView(lbBtn, new LinearLayout.LayoutParams(dp(56), dp(34)));
+        View leftSh = wrapDraggablePadGroup("left_sh", leftShRaw);
         FrameLayout.LayoutParams lshLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START | Gravity.TOP);
         lshLp.leftMargin = dp(24);
@@ -4136,63 +4373,125 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         virtualPadOverlay.addView(leftSh, lshLp);
 
         // --- RIGHT SIDE: Right Analog Stick (360° Camera) + R3 + Xbox ABXY Diamond + RB/RT ---
-        FrameLayout rightStickBase = buildVirtualStick(stickSize, nubSize, Color.parseColor("#CC06B6D4"), true);
-        FrameLayout.LayoutParams rsLp = new FrameLayout.LayoutParams(stickSize, stickSize, Gravity.END | Gravity.BOTTOM);
+        View rightStickBase = wrapDraggablePadGroup("right_stick", buildVirtualStick(stickSize, nubSize, Color.parseColor("#CC06B6D4"), true));
+        FrameLayout.LayoutParams rsLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.BOTTOM);
         rsLp.rightMargin = dp(168);
         rsLp.bottomMargin = dp(18);
         virtualPadOverlay.addView(rightStickBase, rsLp);
 
-        // R3 (Right Stick Click — Target Lock-On in Elden Ring / RE!)
-        View r3Btn = makeVpadButton("R3", Color.parseColor("#770E7490"), 32, 1 << 7, 0);
-        FrameLayout.LayoutParams r3Lp = new FrameLayout.LayoutParams(dp(44), dp(30), Gravity.END | Gravity.BOTTOM);
+        View r3Raw = makeVpadButton("R3", Color.parseColor("#770E7490"), 32, 1 << 7, 0);
+        r3Raw.setLayoutParams(new FrameLayout.LayoutParams(dp(44), dp(30)));
+        View r3Btn = wrapDraggablePadGroup("r3", r3Raw);
+        FrameLayout.LayoutParams r3Lp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.BOTTOM);
         r3Lp.rightMargin = dp(200);
         r3Lp.bottomMargin = dp(138);
         virtualPadOverlay.addView(r3Btn, r3Lp);
 
-        FrameLayout abxyBox = new FrameLayout(this);
+        FrameLayout abxyRaw = new FrameLayout(this);
         int boxSz = dp(140);
         int bSz = dp(46);
+        abxyRaw.setLayoutParams(new FrameLayout.LayoutParams(boxSz, boxSz));
         View bY = makeVpadButton("Y", Color.parseColor("#99D97706"), 46, 1 << 15, 0);
         View bA = makeVpadButton("A", Color.parseColor("#9916A34A"), 46, 1 << 12, 0);
         View bX = makeVpadButton("X", Color.parseColor("#992563EB"), 46, 1 << 14, 0);
         View bB = makeVpadButton("B", Color.parseColor("#99DC2626"), 46, 1 << 13, 0);
-        abxyBox.addView(bY, new FrameLayout.LayoutParams(bSz, bSz, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
-        abxyBox.addView(bA, new FrameLayout.LayoutParams(bSz, bSz, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
-        abxyBox.addView(bX, new FrameLayout.LayoutParams(bSz, bSz, Gravity.START | Gravity.CENTER_VERTICAL));
-        abxyBox.addView(bB, new FrameLayout.LayoutParams(bSz, bSz, Gravity.END | Gravity.CENTER_VERTICAL));
-        FrameLayout.LayoutParams abLp = new FrameLayout.LayoutParams(boxSz, boxSz, Gravity.END | Gravity.BOTTOM);
+        abxyRaw.addView(bY, new FrameLayout.LayoutParams(bSz, bSz, Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        abxyRaw.addView(bA, new FrameLayout.LayoutParams(bSz, bSz, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        abxyRaw.addView(bX, new FrameLayout.LayoutParams(bSz, bSz, Gravity.START | Gravity.CENTER_VERTICAL));
+        abxyRaw.addView(bB, new FrameLayout.LayoutParams(bSz, bSz, Gravity.END | Gravity.CENTER_VERTICAL));
+        View abxyBox = wrapDraggablePadGroup("abxy", abxyRaw);
+        FrameLayout.LayoutParams abLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.BOTTOM);
         abLp.rightMargin = dp(18);
         abLp.bottomMargin = dp(18);
         virtualPadOverlay.addView(abxyBox, abLp);
 
-        // Top-Right Shoulders (RB / RT)
-        LinearLayout rightSh = new LinearLayout(this);
-        rightSh.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout rightShRaw = new LinearLayout(this);
+        rightShRaw.setOrientation(LinearLayout.HORIZONTAL);
         View rbBtn = makeVpadButton("RB", Color.parseColor("#661E293B"), 40, 1 << 9, 0);
         View rtBtn = makeVpadButton("RT", Color.parseColor("#661E293B"), 40, 0, 2);
         LinearLayout.LayoutParams rshItem = new LinearLayout.LayoutParams(dp(56), dp(34));
         rshItem.rightMargin = dp(8);
-        rightSh.addView(rbBtn, rshItem);
-        rightSh.addView(rtBtn, new LinearLayout.LayoutParams(dp(56), dp(34)));
+        rightShRaw.addView(rbBtn, rshItem);
+        rightShRaw.addView(rtBtn, new LinearLayout.LayoutParams(dp(56), dp(34)));
+        View rightSh = wrapDraggablePadGroup("right_sh", rightShRaw);
         FrameLayout.LayoutParams rshLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END | Gravity.TOP);
         rshLp.rightMargin = dp(18);
         rshLp.topMargin = dp(14);
         virtualPadOverlay.addView(rightSh, rshLp);
 
-        // Center-Bottom: Back / Start
-        LinearLayout midBtns = new LinearLayout(this);
-        midBtns.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout midRaw = new LinearLayout(this);
+        midRaw.setOrientation(LinearLayout.HORIZONTAL);
         View backBtn = makeVpadButton("BACK", Color.parseColor("#66312E81"), 34, 1 << 5, 0);
         View startBtn = makeVpadButton("START", Color.parseColor("#66312E81"), 34, 1 << 4, 0);
         LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(dp(54), dp(26));
         mLp.rightMargin = dp(10);
-        midBtns.addView(backBtn, mLp);
-        midBtns.addView(startBtn, new LinearLayout.LayoutParams(dp(54), dp(26)));
+        midRaw.addView(backBtn, mLp);
+        midRaw.addView(startBtn, new LinearLayout.LayoutParams(dp(54), dp(26)));
+        View midBtns = wrapDraggablePadGroup("mid", midRaw);
         FrameLayout.LayoutParams midFrameLp = new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         midFrameLp.bottomMargin = dp(10);
         virtualPadOverlay.addView(midBtns, midFrameLp);
+
+        // Floating Layout Editor Toolbar (top-center when padEditMode is ON)
+        padEditorBar = new LinearLayout(this);
+        padEditorBar.setOrientation(LinearLayout.HORIZONTAL);
+        padEditorBar.setBackground(pillBg(Color.parseColor("#EE141026"), Color.parseColor("#CCF59E0B"), 12));
+        padEditorBar.setPadding(dp(8), dp(4), dp(8), dp(4));
+        padEditorBar.setVisibility(View.GONE);
+        String[] edLabels = new String[]{"RPG", "Race", "Sz-", "Sz+", "Op-", "Op+", "Test", "Reset", "Done"};
+        for (final String lbl : edLabels) {
+            Button eb = new Button(this);
+            eb.setText(lbl);
+            eb.setAllCaps(false);
+            eb.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            eb.setTextColor(Color.WHITE);
+            eb.setPadding(dp(7), dp(2), dp(7), dp(2));
+            eb.setMinWidth(0); eb.setMinimumWidth(0);
+            eb.setMinHeight(dp(28)); eb.setMinimumHeight(dp(28));
+            eb.setBackground(pillBg(
+                "Done".equals(lbl) ? Color.parseColor("#16A34A") : Color.parseColor("#334155"),
+                Color.parseColor("#64748B"), 8));
+            LinearLayout.LayoutParams elp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28));
+            elp.rightMargin = dp(4);
+            eb.setOnClickListener(v -> {
+                if ("RPG".equals(lbl)) applyPadPreset("rpg");
+                else if ("Race".equals(lbl)) applyPadPreset("racing");
+                else if ("Sz-".equals(lbl)) { padScale = Math.max(0.75f, padScale - 0.1f); applyPadScaleAndAlpha(); savePadLayout(); }
+                else if ("Sz+".equals(lbl)) { padScale = Math.min(1.35f, padScale + 0.1f); applyPadScaleAndAlpha(); savePadLayout(); }
+                else if ("Op-".equals(lbl)) { padAlpha = Math.max(0.35f, padAlpha - 0.1f); applyPadScaleAndAlpha(); savePadLayout(); }
+                else if ("Op+".equals(lbl)) { padAlpha = Math.min(1.0f, padAlpha + 0.1f); applyPadScaleAndAlpha(); savePadLayout(); }
+                else if ("Test".equals(lbl)) {
+                    padTesterVisible = !padTesterVisible;
+                    if (padTesterView != null) padTesterView.setVisibility(padTesterVisible ? View.VISIBLE : View.GONE);
+                } else if ("Reset".equals(lbl)) applyPadPreset("default");
+                else if ("Done".equals(lbl)) togglePadEditMode();
+            });
+            padEditorBar.addView(eb, elp);
+        }
+        FrameLayout.LayoutParams edBarLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        edBarLp.topMargin = dp(10);
+        virtualPadOverlay.addView(padEditorBar, edBarLp);
+
+        // Live Local Input Tester Overlay
+        padTesterView = new TextView(this);
+        padTesterView.setTextColor(Color.parseColor("#6EE7B7"));
+        padTesterView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        padTesterView.setTypeface(Typeface.MONOSPACE);
+        padTesterView.setBackground(pillBg(Color.parseColor("#CC0F172A"), Color.parseColor("#6634D399"), 10));
+        padTesterView.setPadding(dp(10), dp(6), dp(10), dp(6));
+        padTesterView.setVisibility(View.GONE);
+        FrameLayout.LayoutParams ptLp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        ptLp.topMargin = dp(48);
+        virtualPadOverlay.addView(padTesterView, ptLp);
+
+        loadPadLayout();
 
         root.addView(virtualPadOverlay, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));

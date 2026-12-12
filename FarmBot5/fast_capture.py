@@ -1016,6 +1016,36 @@ def get_primary_swap_state():
     return {'swapped': bool(saved), 'saved_primary': saved}
 
 
+def detect_virtual_displays():
+    """Detect whether a signed Windows Virtual Display Driver (IDD / VDD) is installed & active."""
+    mons = list_monitors()
+    virtual_drivers = []
+    if os.name == 'nt':
+        try:
+            import subprocess as _sp
+            out = _sp.check_output(
+                ['powershell', '-NoProfile', '-Command',
+                 "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"],
+                stderr=_sp.DEVNULL, timeout=3.0, text=True,
+                creationflags=getattr(_sp, 'CREATE_NO_WINDOW', 0),
+            )
+            for ln in out.splitlines():
+                s = ln.strip()
+                low = s.lower()
+                if any(k in low for k in ('virtual display', 'idd', 'mttvdd', 'parsec', 'indirect display', 'suda')):
+                    virtual_drivers.append(s)
+        except Exception:
+            pass
+    return {
+        'installed': bool(virtual_drivers),
+        'drivers': virtual_drivers,
+        'monitor_count': len(mons),
+        'monitors': mons,
+        'recommended_driver_url': 'https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/latest',
+        'note': 'A Virtual Display (IDD) frees both physical monitors visually; Windows 11 Home still shares one foreground focus.',
+    }
+
+
 def _encode_bgr(bgr, quality='1080', jpeg_q=76):
     h, w = bgr.shape[:2]
     max_w, max_h = (1920, 1080) if str(quality) == '1080' else (1280, 720)

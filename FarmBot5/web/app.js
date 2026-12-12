@@ -3202,34 +3202,74 @@ $('copySessionReportBtn')?.addEventListener('click', () => {
   flushBrowserSessionReport(true);
 });
 
+let _reportFilterTarget = '';
+let _reportFilterSymptom = '';
+let _reportPageLimit = 25;
+
 async function refreshSessionReportsPanel() {
   const listEl = $('sessionReportsList');
   if (!listEl) return;
   listEl.innerHTML = '<div class="small-note">Loading session reports...</div>';
   try {
-    const res = await api('/api/session-reports');
+    const qs = new URLSearchParams({
+      limit: String(_reportPageLimit),
+      offset: '0',
+      target: _reportFilterTarget,
+      symptom: _reportFilterSymptom,
+    });
+    const res = await api('/api/session-reports?' + qs.toString());
     const items = res?.reports || [];
+    const controlsHtml = `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
+      <select id="repFilterTarget" style="width:auto;padding:4px 8px;font-size:12px;">
+        <option value="" ${_reportFilterTarget === '' ? 'selected' : ''}>All Monitors</option>
+        <option value="monitor:0" ${_reportFilterTarget === 'monitor:0' ? 'selected' : ''}>Monitor 1 (RTX)</option>
+        <option value="monitor:1" ${_reportFilterTarget === 'monitor:1' ? 'selected' : ''}>Monitor 2</option>
+      </select>
+      <select id="repFilterSymptom" style="width:auto;padding:4px 8px;font-size:12px;">
+        <option value="" ${_reportFilterSymptom === '' ? 'selected' : ''}>All Symptoms</option>
+        <option value="freeze" ${_reportFilterSymptom === 'freeze' ? 'selected' : ''}>Freezes</option>
+        <option value="presentation gap" ${_reportFilterSymptom === 'presentation gap' ? 'selected' : ''}>Presentation Gap</option>
+        <option value="control rtt" ${_reportFilterSymptom === 'control rtt' ? 'selected' : ''}>Control RTT</option>
+      </select>
+      <button type="button" class="secondary small-btn" id="repLoadMoreBtn">Show ${_reportPageLimit >= 60 ? '25' : '60'}</button>
+    </div>`;
     if (!items.length) {
-      listEl.innerHTML = '<div class="small-note">No session reports recorded yet. Stream for 3+ seconds on Phone or Browser and reports will appear here automatically.</div>';
-      return;
+      listEl.innerHTML = controlsHtml + '<div class="small-note">No session reports match this filter yet.</div>';
+    } else {
+      listEl.innerHTML = controlsHtml + items.map((it) => {
+        const ok = String(it.summary || '').startsWith('OK:');
+        const cls = ok ? 'ok' : 'err';
+        const pinLbl = it.pinned ? '📌 Pinned' : 'Pin';
+        return `<div class="stack" style="gap:6px;padding:8px 10px;background:rgba(255,255,255,0.03);border:1px solid ${it.pinned ? 'var(--accent)' : 'var(--line)'};border-radius:8px;">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+            <div style="min-width:0;flex:1;">
+              <div style="font:600 12px monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${it.pinned ? '📌 ' : ''}${esc(it.file)}</div>
+              <div class="tag ${cls}" style="margin-top:3px;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.summary || 'Saved')}</div>
+            </div>
+            <div style="display:flex;gap:5px;flex-wrap:wrap;">
+              <button type="button" class="secondary small-btn" data-view-report="${esc(it.file)}">View</button>
+              <button type="button" class="secondary small-btn" data-copy-report="${esc(it.file)}">Copy</button>
+              <button type="button" class="secondary small-btn" data-zip-report="${esc(it.file)}">ZIP</button>
+              <button type="button" class="secondary small-btn" data-pin-report="${esc(it.file)}" data-pinned="${it.pinned ? '1' : '0'}">${pinLbl}</button>
+              <button type="button" class="secondary small-btn" data-del-report="${esc(it.file)}">Del</button>
+            </div>
+          </div>
+          <pre class="report-preview" data-preview-for="${esc(it.file)}" hidden style="margin:0;padding:8px;background:rgba(0,0,0,0.35);border-radius:6px;font:11px/1.4 monospace;white-space:pre-wrap;max-height:260px;overflow:auto;"></pre>
+        </div>`;
+      }).join('');
     }
-    listEl.innerHTML = items.slice(0, 15).map((it) => {
-      const ok = String(it.summary || '').startsWith('OK:');
-      const cls = ok ? 'ok' : 'err';
-      return `<div class="stack" style="gap:6px;padding:8px 10px;background:rgba(255,255,255,0.03);border:1px solid var(--line);border-radius:8px;">
-        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
-          <div style="min-width:0;flex:1;">
-            <div style="font:600 12px monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.file)}</div>
-            <div class="tag ${cls}" style="margin-top:3px;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.summary || 'Saved')}</div>
-          </div>
-          <div style="display:flex;gap:6px;">
-            <button type="button" class="secondary small-btn" data-view-report="${esc(it.file)}">View</button>
-            <button type="button" class="secondary small-btn" data-copy-report="${esc(it.file)}">Copy</button>
-          </div>
-        </div>
-        <pre class="report-preview" data-preview-for="${esc(it.file)}" hidden style="margin:0;padding:8px;background:rgba(0,0,0,0.35);border-radius:6px;font:11px/1.4 monospace;white-space:pre-wrap;max-height:260px;overflow:auto;"></pre>
-      </div>`;
-    }).join('');
+    listEl.querySelector('#repFilterTarget')?.addEventListener('change', (e) => {
+      _reportFilterTarget = e.target.value;
+      refreshSessionReportsPanel();
+    });
+    listEl.querySelector('#repFilterSymptom')?.addEventListener('change', (e) => {
+      _reportFilterSymptom = e.target.value;
+      refreshSessionReportsPanel();
+    });
+    listEl.querySelector('#repLoadMoreBtn')?.addEventListener('click', () => {
+      _reportPageLimit = _reportPageLimit >= 60 ? 25 : 60;
+      refreshSessionReportsPanel();
+    });
     listEl.querySelectorAll('[data-view-report]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const fname = btn.getAttribute('data-view-report');
@@ -3258,6 +3298,36 @@ async function refreshSessionReportsPanel() {
           }
         } catch (e) {
           msg('Could not load report: ' + e.message);
+        }
+      });
+    });
+    listEl.querySelectorAll('[data-zip-report]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const fname = btn.getAttribute('data-zip-report');
+        window.location.href = '/api/session-reports/bundle?name=' + encodeURIComponent(fname);
+        msg(`Exporting redacted support bundle for ${fname}...`);
+      });
+    });
+    listEl.querySelectorAll('[data-pin-report]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const fname = btn.getAttribute('data-pin-report');
+        const nextPin = btn.getAttribute('data-pinned') !== '1';
+        try {
+          await api('/api/session-reports/pin', { method: 'POST', body: JSON.stringify({ name: fname, pinned: nextPin }) });
+          refreshSessionReportsPanel();
+        } catch (e) {
+          msg('Pin failed: ' + e.message);
+        }
+      });
+    });
+    listEl.querySelectorAll('[data-del-report]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const fname = btn.getAttribute('data-del-report');
+        try {
+          await api('/api/session-reports/delete', { method: 'POST', body: JSON.stringify({ name: fname }) });
+          refreshSessionReportsPanel();
+        } catch (e) {
+          msg('Delete blocked: ' + e.message);
         }
       });
     });

@@ -4,14 +4,41 @@ Uses only stdlib and tiny scalar counters (< 4 KB RAM, zero background threads).
 Every streaming session writes a compact JSON + plain-text report to `<root>/session_reports/`
 so the phone or PC can 1-click copy and share exactly what was intended vs what actually happened.
 """
+import hashlib
+import io
 import json
 import os
 import re
 import secrets
 import threading
 import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
+
+
+_SENSITIVE_KEY_RE = re.compile(r'(token|secret|password|cookie|authorization|pair_key|api_key|webhook)', re.I)
+_USER_PATH_RE = re.compile(r'[A-Za-z]:\\Users\\[^\\/\s"\']+', re.I)
+_IPV4_RE = re.compile(r'\b(?:\d{1,3}\.){3}\d{1,3}\b')
+
+
+def _redact_value(val):
+    """Redact credentials, local user paths, and raw IP addresses from support-bundle exports."""
+    if isinstance(val, dict):
+        out = {}
+        for k, v in val.items():
+            if _SENSITIVE_KEY_RE.search(str(k)):
+                out[k] = '<REDACTED>'
+            else:
+                out[k] = _redact_value(v)
+        return out
+    if isinstance(val, list):
+        return [_redact_value(x) for x in val]
+    if isinstance(val, str):
+        s = _USER_PATH_RE.sub(r'C:\\Users\\<USER>', val)
+        s = _IPV4_RE.sub('<IP>', s)
+        return s
+    return val
 
 
 def _percentile(vals, pct):
@@ -517,9 +544,130 @@ class SessionReportStore:
             self._prune_unlocked()
             return {'ok': True, 'file': txt_path.name, 'path': str(txt_path), 'session_id': full_sid, 'text': text, 'verdicts': record['verdicts']}
 
+    def _pins_path(self):
+        return self.dir / 'pins.json'
+
+    def _load_pins_unlocked(self):
+        try:
+            p = self._pins_path()
+            if p.is_file():
+                data = json.loads(p.read_text(encoding='utf-8'))
+                if isinstance(data, list):
+                    return {str(x) for x in data}
+        except Exception:
+            pass
+        return set()
+
+    def _save_pins_unlocked(self, pins):
+        self.dir.mkdir(parents=True, exist_ok=True)
+        tmp = self.dir / '.pins.json.tmp'
+        tmp.write_text(json.dumps(sorted(pins), indent=2), encoding='utf-8')
+        os.replace(str(tmp), str(self._pins_path()))
+
+    def pin_report(self, filename, pinned=True):
+        """Pin or unpin a report so pinned incidents are NEVER silently pruned."""
+        name = Path(str(filename or '')).name
+        if not name.startswith('session_') or not name.endswith('.txt'):
+            raise ValueError('Invalid session report filename')
+        with self._lock:
+            if not (self.dir / name).is_file():
+                raise FileNotFoundError('Session report not found')
+            pins = self._load_pins_unlocked()
+            if pinned:
+                pins.add(name)
+            else:
+                pins.discard(name)
+            self._save_pins_unlocked(pins)
+            return {'ok': True, 'file': name, 'pinned': bool(pinned)}
+
+    def delete_report(self, filename, force=False):
+        name = Path(str(filename or '')).name
+        if not name.startswith('session_') or not name.endswith('.txt'):
+            raise ValueError('Invalid session report filename')
+        with self._lock:
+            pins = self._load_pins_unlocked()
+            if name in pins and not force:
+                raise PermissionError('Report is pinned; unpin before deleting')
+            p = self.dir / name
+            jp = p.with_suffix('.json')
+            removed = False
+            for fp in (p, jp):
+                if fp.exists():
+                    fp.unlink()
+                    removed = True
+            if name in pins:
+                pins.discard(name)
+                self._save_pins_unlocked(pins)
+            return {'ok': removed, 'file': name}
+
+    def export_support_bundle(self, filename):
+        """Export a redacted support-bundle ZIP (manifest, summary, incidents, timelines, clock-sync, sha256sums)."""
+        name = Path(str(filename or '')).name
+        if not name.startswith('session_') or not name.endswith('.txt'):
+            raise ValueError('Invalid session report filename')
+        with self._lock:
+            txt_p = self.dir / name
+            if not txt_p.is_file():
+                raise FileNotFoundError('Session report not found')
+            raw_txt = txt_p.read_text(encoding='utf-8')
+            jp = txt_p.with_suffix('.json')
+            rec = json.loads(jp.read_text(encoding='utf-8')) if jp.is_file() else {}
+        safe_rec = _redact_value(rec)
+        safe_txt = _redact_value(raw_txt)
+        c_tl = safe_rec.get('raw_client_timeline') or safe_rec.get('client_timeline') or []
+        h_tl = safe_rec.get('raw_host_timeline') or safe_rec.get('host_timeline') or []
+        incidents = []
+        for w in c_tl:
+            worst_ms = max(float(w.get('pkt_max_ms') or 0), float(w.get('dec_max_ms') or 0), float(w.get('ren_max_ms') or 0))
+            if worst_ms >= 50.0 or int(w.get('frz') or 0) > 0:
+                incidents.append({'type': 'window_hitch', 'worst_ms': round(worst_ms, 2), **w})
+        for bm in (safe_rec.get('bookmarks') or []):
+            incidents.append({'type': 'manual_bookmark', **bm})
+        for an in (safe_rec.get('anomalies') or []):
+            incidents.append({'type': 'anomaly', 'message': an})
+
+        manifest = {
+            'schema_version': int(safe_rec.get('schema_version') or 2),
+            'exported_at': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+            'redacted': True,
+            'session_id': safe_rec.get('session_id', ''),
+            'build': safe_rec.get('build', ''),
+            'source': safe_rec.get('source', ''),
+            'target': (safe_rec.get('intended') or {}).get('target', ''),
+            'timing_source': (safe_rec.get('actual') or {}).get('timing_source', 'unknown'),
+            'verdicts': safe_rec.get('verdicts') or [],
+        }
+        config_doc = {
+            'intended': safe_rec.get('intended') or {},
+            'actual': safe_rec.get('actual') or {},
+            'host_metrics': safe_rec.get('host_metrics') or {},
+            'stage_percentiles': safe_rec.get('stage_percentiles') or {},
+        }
+        csync = safe_rec.get('clock_sync')
+        files = {
+            'manifest.json': json.dumps(manifest, indent=2).encode('utf-8'),
+            'summary.md': ('# FarmBot Support Bundle\n\n```\n' + safe_txt + '```\n').encode('utf-8'),
+            'incidents.jsonl': ('\n'.join(json.dumps(x) for x in incidents) + ('\n' if incidents else '')).encode('utf-8'),
+            'pc.events.jsonl': ('\n'.join(json.dumps(x) for x in h_tl) + ('\n' if h_tl else '')).encode('utf-8'),
+            'pixel.events.jsonl': ('\n'.join(json.dumps(x) for x in c_tl) + ('\n' if c_tl else '')).encode('utf-8'),
+            'clock-sync.jsonl': ((json.dumps(csync) + '\n') if csync else '').encode('utf-8'),
+            'configuration.json': json.dumps(config_doc, indent=2).encode('utf-8'),
+        }
+        checksum_lines = [f'{hashlib.sha256(data).hexdigest()}  {fname}' for fname, data in sorted(files.items())]
+        files['sha256sums.txt'] = ('\n'.join(checksum_lines) + '\n').encode('utf-8')
+
+        bio = io.BytesIO()
+        with zipfile.ZipFile(bio, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+            for fname, data in files.items():
+                zf.writestr(fname, data)
+        bundle_name = name[:-4] + '_support_bundle.zip'
+        return bundle_name, bio.getvalue()
+
     def _prune_unlocked(self):
+        pins = self._load_pins_unlocked()
         txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)
-        for old in txts[self.max_files:]:
+        unpinned = [p for p in txts if p.name not in pins]
+        for old in unpinned[self.max_files:]:
             try:
                 old.unlink()
             except OSError:
@@ -539,6 +687,7 @@ class SessionReportStore:
         with self._lock:
             if not self.dir.exists():
                 return []
+            pins = self._load_pins_unlocked()
             txts = sorted(self.dir.glob('session_*.txt'), key=lambda p: p.stat().st_mtime, reverse=True)
             parsed = []
             client_keys = set()
@@ -580,6 +729,7 @@ class SessionReportStore:
                     'size': p.stat().st_size,
                     'target': tgt,
                     'source': src,
+                    'pinned': p.name in pins,
                     'summary': summary,
                 })
             return out[offset:offset + limit]

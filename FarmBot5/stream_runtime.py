@@ -254,10 +254,15 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
     """FarmBot 7 Native C++ D3D11 + NVENC worker path (0 Python pixel copy, 0-restart IDR, live bitrate)."""
     import native_nvenc_encoder as _nne
     target = str(state.get('target') or '')
-    if not target.startswith('monitor:') or not _nne.native_worker_available():
+    if not (target.startswith('monitor:') or target.startswith('hwnd:')) or not _nne.native_worker_available():
         return False
+    hwnd_val = 0
+    mon_idx = 0
     try:
-        mon_idx = int(target.split(':', 1)[1])
+        if target.startswith('hwnd:'):
+            hwnd_val = int(target.split(':', 1)[1], 0)
+        else:
+            mon_idx = int(target.split(':', 1)[1])
     except (ValueError, IndexError):
         return False
     gen = state['gen']
@@ -268,6 +273,7 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
         wk = _nne.NativeNvencWorker(
             monitor_idx=mon_idx, width=w, height=h, fps=fps,
             bitrate_kbps=kbps, codec=state['codec'], gop=gop, is_lan=is_lan,
+            hwnd=hwnd_val,
         )
     except Exception:
         return False
@@ -429,7 +435,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
                 '720': (1280, 720, 4500 if is_hevc else 6000),
                 '900': (1600, 900, 8500 if is_gaming else (11000 if is_hevc else 14000)),
                 '1080': (1920, 1080, 8000 if is_gaming else (9000 if is_hevc else 12000)),
-                '1080u': (1920, 1080, (16000 if is_hevc else 20000) if is_gaming else (14000 if is_hevc else 18000)),
+                '1080u': (1920, 1080, (12000 if is_hevc else 15000) if is_gaming else (14000 if is_hevc else 18000)),
             }
             wan_scale = 1.0
         else:
@@ -445,7 +451,7 @@ def run_video(ctrl, state, closed, send, encoder_factory, on_status=None, discon
         # FarmBot 7 A/B Native C++ D3D11 + NVENC worker (0 Python pixel copies, instant hardware IDR!)
         env_nw = os.environ.get('FARMBOT_NATIVE_WORKER', '').strip().lower()
         use_native = (
-            target.startswith('monitor:')
+            (target.startswith('monitor:') or target.startswith('hwnd:'))
             and quality != '360'
             and failures == 0
             and env_nw not in ('0', 'false', 'off', 'no')
