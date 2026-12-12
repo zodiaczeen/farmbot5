@@ -189,6 +189,25 @@ def _set_power_guid(guid):
         return False
 
 
+def _is_hyperv_guest_vm():
+    """Return True when running inside a Hyper-V GPU-P guest VM (where NVAPI DRS flushes deadlock host DWM)."""
+    if os.name != 'nt':
+        return False
+    comp = str(os.environ.get('COMPUTERNAME', '') or '').strip().lower()
+    if 'farmbotgamingvm' in comp:
+        return True
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'HARDWARE\DESCRIPTION\System\BIOS') as k:
+            mfg, _ = winreg.QueryValueEx(k, 'SystemManufacturer')
+            prod, _ = winreg.QueryValueEx(k, 'SystemProductName')
+            if 'microsoft' in str(mfg).lower() and 'virtual machine' in str(prod).lower():
+                return True
+    except Exception:
+        pass
+    return False
+
+
 class RemoteGpuProfileManager:
     """Applies Remote-Only RTX + Windows Gaming settings and guarantees clean native restore."""
 
@@ -201,6 +220,7 @@ class RemoteGpuProfileManager:
         self._backup = None
         self._atexit_registered = False
         self._nv_factory = nv_client_factory or _NvApiDrsClient
+        self._is_vm_guest = (nv_client_factory is None) and _is_hyperv_guest_vm()
 
     def _get_nv(self):
         try:
@@ -215,6 +235,8 @@ class RemoteGpuProfileManager:
         return {'ok': True, 'restored': False}
 
     def apply(self, fps_cap=60):
+        if self._is_vm_guest:
+            return {'ok': True, 'active': False, 'applied_nv': 0, 'fps_cap': int(fps_cap or 60), 'skipped_vm_guest': True}
         cap = max(30, min(120, int(fps_cap or 60)))
         desired = _remote_profile_values(cap)
         with self._lock:
@@ -260,6 +282,13 @@ class RemoteGpuProfileManager:
             }
 
     def restore(self):
+        if self._is_vm_guest:
+            if self.backup_path.is_file():
+                try:
+                    self.backup_path.unlink()
+                except OSError:
+                    pass
+            return {'ok': True, 'restored': False, 'skipped_vm_guest': True}
         with self._lock:
             bkp = self._backup
             if bkp is None and self.backup_path.is_file():

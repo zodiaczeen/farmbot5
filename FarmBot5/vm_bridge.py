@@ -194,6 +194,8 @@ class VmGamingBridge:
                     info['vm_version'] = health.get('version', '')
         if info['state'] == 'Off' and self._orchestrator is not None and self._orchestrator.snapshot().get('active'):
             self._stop_memory_governor()
+        elif info['state'] == 'Running' and self._orchestrator is not None and not self._orchestrator.snapshot().get('active'):
+            self._start_memory_governor()
         if self._orchestrator is not None:
             info['orchestrator'] = self._orchestrator.snapshot()
 
@@ -261,6 +263,26 @@ class VmGamingBridge:
             return st.ullAvailPhys / (1024.0 ** 3)
         except Exception:
             return 8.0
+
+    def host_ram_report(self):
+        """On-demand admin diagnostic. Never run a process scan in the stream loop."""
+        free = self._host_free_ram_gb()
+        report = {'available_gb': round(free, 2), 'can_boot': free >= 3.0, 'apps': []}
+        ok, raw = self._run_ps(
+            "Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop | "
+            "Where-Object { $_.IDProcess -gt 0 -and $_.IDProcess -ne $PID } | "
+            "Select-Object Name,WorkingSetPrivate | ConvertTo-Json -Compress", timeout=6)
+        try:
+            rows = json.loads(raw) if ok else []
+            totals = {}
+            for row in rows if isinstance(rows, list) else [rows]:
+                name = str(row['Name']).rsplit('#', 1)[0]
+                totals[name] = totals.get(name, 0) + int(row['WorkingSetPrivate'])
+            report['apps'] = [{'name': name, 'mb': round(size / 1048576)}
+                              for name, size in sorted(totals.items(), key=lambda pair: -pair[1])[:6]]
+        except (ValueError, TypeError, KeyError):
+            pass
+        return report
 
     def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=2.0, max_gb=5.0,
                        reserve_host_gb=5.5, require_save_sync=False, game_hint='',
