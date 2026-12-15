@@ -1500,3 +1500,107 @@ class VmGamingBridge:
         except Exception as exc:
             sink.set_guest_telemetry_status(run_id, 'unavailable', type(exc).__name__)
         return False
+
+    def detect_direct_udp_route(self):
+        """Detect zero-host-bridge VM-to-phone direct UDP paths (External vSwitch or Kernel WinNAT 47998)."""
+        now = time.monotonic()
+        cached = getattr(self, '_direct_route_cache', None)
+        if cached and (now - cached[0]) < 30.0:
+            return dict(cached[1])
+        info = {'mode': 'default_switch', 'kernel_nat_port': 0, 'vm_direct_lan_ips': []}
+        # 1. Check if VM already has a LAN-routable non-172.16-31 IP (External vSwitch)
+        try:
+            st = self.status()
+            vm_ip = str(st.get('ip') or '')
+            if vm_ip and not vm_ip.startswith(('172.16.', '172.17.', '172.18.', '172.19.',
+                                               '172.20.', '172.21.', '172.22.', '172.23.',
+                                               '172.24.', '172.25.', '172.26.', '172.27.',
+                                               '172.28.', '172.29.', '172.30.', '172.31.', '169.254.')):
+                info['mode'] = 'external_vswitch'
+                info['vm_direct_lan_ips'] = [vm_ip]
+        except Exception:
+            pass
+        # 2. Check for Windows Kernel WinNAT static UDP mapping (FarmBotDirectNat -> 47998)
+        if info['mode'] == 'default_switch' and os.name == 'nt':
+            try:
+                ps = (
+                    "$m = Get-NetNatStaticMapping -NatName 'FarmBotDirectNat' -ErrorAction SilentlyContinue | "
+                    "Where-Object { $_.Protocol -eq 'UDP' } | Select-Object -First 1 ExternalPort, InternalPort, InternalIPAddress; "
+                    "if ($m) { Write-Output ($m | ConvertTo-Json -Compress) }"
+                )
+                r = subprocess.run(
+                    ['powershell', '-NoProfile', '-Command', ps],
+                    capture_output=True, text=True, timeout=3.0,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                txt = (r.stdout or '').strip()
+                if r.returncode == 0 and txt.startswith('{'):
+                    d = json.loads(txt)
+                    ep = int(d.get('ExternalPort') or 0)
+                    if ep > 0:
+                        info['mode'] = 'kernel_winnat'
+                        info['kernel_nat_port'] = ep
+            except Exception:
+                pass
+        self._direct_route_cache = (now, info)
+        return dict(info)
+
+    def create_direct_p2p_offer(self, cfg, p2p_mgr=None):
+        """Forward /api/p2p/offer directly to VM's native C++ farmbot7_nvenc.exe UDP engine.
+
+        - External vSwitch: Phone connects straight to VM's LAN IP:port (0 host bridge!).
+        - Kernel WinNAT (FarmBotDirectNat UDP 47998): Phone connects to Host LAN IP:47998 and
+          Windows kernel winnat.sys forwards directly to VM 10.77.0.2:47998 (0 host user-space bridge!).
+        - WAN STUN: Phone punches directly to VM's public STUN endpoint (0 host bridge!).
+        - Default Switch LAN (unconfigured): Uses zero-decode RawUdpVmRelaySession to VM C++ UDP socket!
+        """
+        st = self.status()
+        if not st.get('farmbot_ready') or not st.get('ip'):
+            return None
+        vm_ip = str(st['ip'])
+        route = self.detect_direct_udp_route()
+        vm_cfg = dict(cfg or {})
+        vm_cfg['target'] = 'monitor:0'
+        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0:
+            vm_cfg['bind_port'] = int(route['kernel_nat_port'])
+        body = json.dumps(vm_cfg).encode('utf-8')
+        code, raw, _ = self.proxy_http('POST', '/api/p2p/offer', body_bytes=body, content_type='application/json', timeout=4.0, auto_boot=False)
+        if code != 200 or not raw:
+            return None
+        try:
+            resp = json.loads(raw.decode('utf-8', errors='replace'))
+        except ValueError:
+            return None
+        if not isinstance(resp, dict) or not resp.get('ok'):
+            return None
+        vm_port = int(resp.get('host_port') or 0)
+        token_hex = str(resp.get('token') or '')
+        if vm_port <= 0 or not token_hex:
+            return None
+
+        if route['mode'] == 'external_vswitch' and route['vm_direct_lan_ips']:
+            resp['host_lan_ips'] = route['vm_direct_lan_ips']
+            resp['direct_vm'] = True
+            resp['direct_mode'] = 'external_vswitch'
+            return resp
+        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0 and vm_port == route['kernel_nat_port']:
+            import udp_p2p as _u2p
+            resp['host_lan_ips'] = _u2p._get_local_ipv4s()
+            resp['host_port'] = route['kernel_nat_port']
+            resp['direct_vm'] = True
+            resp['direct_mode'] = 'kernel_winnat'
+            return resp
+        # WAN direct STUN hole-punch straight into VM's native C++ UDP socket!
+        if not bool(cfg.get('prefer_lan') or cfg.get('client_is_lan', False)) and resp.get('host_public_ip') and int(resp.get('host_public_port') or 0) > 0:
+            resp['host_lan_ips'] = []
+            resp['direct_vm'] = True
+            resp['direct_mode'] = 'wan_stun_direct'
+            return resp
+        # Unconfigured Default Switch on LAN: zero-decode raw UDP datagram forwarder to VM's C++ UDP socket
+        if p2p_mgr is not None:
+            relay = p2p_mgr.create_raw_vm_relay(vm_ip, vm_port, token_hex)
+            relay['direct_vm'] = False
+            relay['direct_mode'] = 'default_switch_raw_udp'
+            relay['vm_transport_engine'] = resp.get('transport_engine', 'native_cpp_udp')
+            return relay
+        return None

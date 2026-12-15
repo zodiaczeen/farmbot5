@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 700
-APK_VERSION_NAME = '7.0.0-alpha1'
+APK_VERSION_CODE = 701
+APK_VERSION_NAME = '7.0.0-alpha2'
 _WOL_CACHE = None
 
 
@@ -4749,6 +4749,15 @@ class Handler(BaseHTTPRequestHandler):
                                                  '172.20.', '172.21.', '172.22.', '172.23.', '172.24.', '172.25.',
                                                  '172.26.', '172.27.', '172.28.', '172.29.', '172.30.', '172.31.'))
                 )
+                if str(b.get('target') or '') == 'vm:gaming':
+                    direct_offer = None
+                    try:
+                        direct_offer = c.vm().create_direct_p2p_offer(b, p2p_mgr=c.p2p())
+                    except Exception:
+                        direct_offer = None
+                    if direct_offer and direct_offer.get('ok'):
+                        self.send(200, direct_offer)
+                        return
                 self.send(200, c.p2p().create_offer(c, dev_key, perms, b))
                 return
             if path == '/api/p2p/close':

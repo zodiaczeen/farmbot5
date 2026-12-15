@@ -92,20 +92,81 @@ class TestPhase1BugFixes(unittest.TestCase):
 
 
 class TestPhase2AsyncNativeEngine(unittest.TestCase):
-    def test_cpp_async_3stage_pipeline_and_compiled_binary(self):
+    def test_cpp_async_4stage_nvenc_and_native_udp_compiled_binary(self):
         cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
+        # True hardware async NVENC (no blocking bitstream lock on submit thread!)
         self.assertIn('ID3D10Multithread', cpp)
         self.assertIn('SetMultithreadProtected(TRUE)', cpp)
-        self.assertIn('kRingSize = 4', cpp)
-        self.assertIn('async_3stage', cpp)
-        self.assertIn('std::thread outThread', cpp)
+        self.assertIn('kRingSize = 5', cpp)
+        self.assertIn('kAsyncDepth = 3', cpp)
+        self.assertIn('NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT', cpp)
+        self.assertIn('enableEncodeAsync', cpp)
+        self.assertIn('nvEncRegisterAsyncEvent', cpp)
+        self.assertIn('std::thread lockThread', cpp)
         self.assertIn('std::thread capThread', cpp)
+        self.assertIn('std::thread netThread', cpp)
+        # Complete native C++ Winsock2 UDP + 64-bit XOR-FEC network delivery
+        self.assertIn('struct NativeUdpTransport', cpp)
+        self.assertIn('WSAStartup', cpp)
+        self.assertIn('PKT_FEC_PARITY', cpp)
+        self.assertIn('async_4stage_native_udp', cpp)
         self.assertIn('cap_ms_avg', cpp)
         self.assertIn('enc_ms_avg', cpp)
         self.assertIn('raw_dropped', cpp)
         self.assertIn('out_dropped', cpp)
         exe = HERE / 'bin' / 'farmbot7_nvenc.exe'
         self.assertTrue(exe.is_file() and exe.stat().st_size > 100_000)
+
+    def test_native_cpp_udp_session_attaches_to_running_worker_with_zero_python_video(self):
+        fake_wk = mock.MagicMock()
+        fake_wk.native_udp = True
+        fake_wk.closed = False
+        fake_wk.start_native_udp.return_value = {'ok': True, 'port': 49123, 'public_ip': '', 'public_port': 0}
+        fake_ch = mock.MagicMock()
+        fake_ch.info_json = '{"type":"stream_info","codec":"hevc"}'
+        fake_ctrl = mock.MagicMock()
+        mgr = udp_p2p.UdpP2pManager()
+        with mock.patch.object(stream_runtime, 'find_active_native_worker', return_value=(fake_wk, fake_ch)):
+            offer = mgr.create_offer(fake_ctrl, 'dev_nat', {'admin': True}, {
+                'target': 'monitor:0', 'quality': '1080', 'fps': 60, 'codec': 'hevc', 'prefer_lan': True,
+            })
+            try:
+                self.assertTrue(offer['ok'])
+                self.assertEqual(offer['transport_engine'], 'native_cpp_udp')
+                self.assertEqual(offer['host_port'], 49123)
+                fake_wk.start_native_udp.assert_called_once()
+            finally:
+                mgr.close_all()
+
+    def test_direct_vm_p2p_offer_supports_kernel_winnat_and_external_vswitch(self):
+        br = vm_bridge.VmGamingBridge()
+        # 1. Kernel WinNAT direct path (0 host user-space bridge!)
+        vm_resp = json.dumps({
+            'ok': True, 'session_id': 'vm_sid1', 'token': 'aa' * 16,
+            'host_port': 47998, 'host_lan_ips': ['172.25.37.86'],
+            'host_public_ip': '', 'host_public_port': 0, 'transport_engine': 'native_cpp_udp',
+        }).encode('utf-8')
+        with mock.patch.object(br, 'status', return_value={'farmbot_ready': True, 'ip': '172.25.37.86'}), \
+             mock.patch.object(br, 'detect_direct_udp_route', return_value={'mode': 'kernel_winnat', 'kernel_nat_port': 47998, 'vm_direct_lan_ips': []}), \
+             mock.patch.object(br, 'proxy_http', return_value=(200, vm_resp, 'application/json')):
+            res = br.create_direct_p2p_offer({'target': 'vm:gaming', 'prefer_lan': True})
+            self.assertTrue(res['ok'])
+            self.assertTrue(res['direct_vm'])
+            self.assertEqual(res['direct_mode'], 'kernel_winnat')
+            self.assertEqual(res['host_port'], 47998)
+            self.assertEqual(res['transport_engine'], 'native_cpp_udp')
+        # 2. External vSwitch direct path
+        with mock.patch.object(br, 'status', return_value={'farmbot_ready': True, 'ip': '192.168.1.90'}), \
+             mock.patch.object(br, 'detect_direct_udp_route', return_value={'mode': 'external_vswitch', 'kernel_nat_port': 0, 'vm_direct_lan_ips': ['192.168.1.90']}), \
+             mock.patch.object(br, 'proxy_http', return_value=(200, vm_resp, 'application/json')):
+            res2 = br.create_direct_p2p_offer({'target': 'vm:gaming', 'prefer_lan': True})
+            self.assertTrue(res2['direct_vm'])
+            self.assertEqual(res2['direct_mode'], 'external_vswitch')
+            self.assertEqual(res2['host_lan_ips'], ['192.168.1.90'])
+        # 3. Direct VM setup script present
+        ps1 = HERE / 'gpup_vm' / 'Enable-DirectVmLan.ps1'
+        self.assertTrue(ps1.is_file())
+        self.assertIn('Add-NetNatStaticMapping', ps1.read_text(encoding='utf-8'))
 
 
 class TestPhase3AbrAndVmUdpP2p(unittest.TestCase):
@@ -182,13 +243,13 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 700)
-        self.assertEqual(host.APK_VERSION_NAME, '7.0.0-alpha1')
+        self.assertEqual(host.APK_VERSION_CODE, 701)
+        self.assertEqual(host.APK_VERSION_NAME, '7.0.0-alpha2')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="700"', manifest)
-        self.assertIn('android:versionName="7.0.0-alpha1"', manifest)
+        self.assertIn('android:versionCode="701"', manifest)
+        self.assertIn('android:versionName="7.0.0-alpha2"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=7.0.0-alpha1', iss)
+        self.assertIn('AppVersion=7.0.0-alpha2', iss)
 
 
 if __name__ == '__main__':

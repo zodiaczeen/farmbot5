@@ -1,20 +1,20 @@
-// FarmBot 7 Dedicated Native C++ D3D11 Capture + GPU Scale + Native NVENC Worker
+// FarmBot 7 Dedicated Native C++ D3D11 Capture + GPU Scale + True Async NVENC + Native UDP/FEC Engine
 //
-// Zero Python pixel copies, zero cv2.cvtColor, zero FFmpeg stdin pipe!
-// - Same-adapter monitors (e.g. RTX HDMI Monitor 2): 100% GPU-to-GPU zero-copy
-//   DXGI Desktop Duplication -> D3D11 GPU shader scale -> Native nvEncodeAPI64.dll!
-// - Cross-adapter Optimus monitors (e.g. Intel UHD Laptop Screen): Direct DXGI
-//   staging -> RTX D3D11 dynamic upload -> Native NVENC (zero Python/NumPy/FFmpeg overhead).
-// - True 0-restart instant on-demand IDR keyframes via stdin JSON {"cmd":"idr"}.
-// - Live bitrate reconfiguration via stdin JSON {"cmd":"bitrate","kbps":N}.
+// 4-Stage Fully Asynchronous Native Pipeline (Zero Python in Video Hot Path!):
+//   Stage 1 (capThread):  DXGI/WGC -> 5-Slot Latest-Frame GPU Ring Buffer
+//   Stage 2a (submit):    Non-blocking NVENC Submit (enableEncodeAsync=1 + Event Pool)
+//   Stage 2b (lockThread):Overlapped Win32 Event Wait + NVENC Bitstream Lock
+//   Stage 3 (netThread):  Native Winsock2 UDP + 64-bit XOR-FEC + Byte Pacing (or stdout WS fallback)
 //
 // Build (LLVM-MinGW x86_64):
 //   x86_64-w64-mingw32-clang++ -O3 -std=c++17 farmbot7_nvenc.cpp -o ../bin/farmbot7_nvenc.exe ^
-//       -Ithird_party -ld3d11 -ldxgi -ld3dcompiler -lwinmm -luser32 -static-libgcc -static-libstdc++
+//       -Ithird_party -ld3d11 -ldxgi -ld3dcompiler -lwinmm -luser32 -lws2_32 -static-libgcc -static-libstdc++
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #define _WIN32_WINNT 0x0A00
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <mmsystem.h>
 #include <d3d10.h>
@@ -233,16 +233,19 @@ struct NvencSession {
     GUID presetGuid{};
     NV_ENC_INITIALIZE_PARAMS initParams{};
     NV_ENC_CONFIG encConfig{};
-    NV_ENC_OUTPUT_PTR bitstreamBuf = nullptr;
     bool isHevc = false;
+    bool asyncMode = false;
     int width = 1920;
     int height = 1080;
     int fps = 60;
     int bitrateKbps = 12000;
 
-    static constexpr int kRingSize = 4;
+    static constexpr int kRingSize = 5;
+    static constexpr int kAsyncDepth = 3;
     ComPtr<ID3D11Texture2D> ringTex[kRingSize];
     NV_ENC_REGISTERED_PTR ringReg[kRingSize]{};
+    NV_ENC_OUTPUT_PTR bitstreamBuf[kAsyncDepth]{};
+    HANDLE completionEvents[kAsyncDepth]{};
 
     bool init(ID3D11Device* dev, int w, int h, int targetFps, int kbps, bool hevc, int gop, bool isLan) {
         width = w;
@@ -250,6 +253,7 @@ struct NvencSession {
         fps = targetFps;
         bitrateKbps = kbps;
         isHevc = hevc;
+        asyncMode = false;
 
         dll = LoadLibraryW(L"nvEncodeAPI64.dll");
         if (!dll) {
@@ -283,6 +287,17 @@ struct NvencSession {
 
         codecGuid = isHevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
         presetGuid = NV_ENC_PRESET_P2_GUID; // Crisp foliage + <6ms encode on RTX 3050!
+
+        // Query true hardware asynchronous NVENC capability (overlaps submit & bitstream lock via Win32 Events!)
+        if (fn.nvEncGetEncodeCaps && fn.nvEncRegisterAsyncEvent && fn.nvEncUnregisterAsyncEvent) {
+            NV_ENC_CAPS_PARAM capsParam{};
+            capsParam.version = NV_ENC_CAPS_PARAM_VER;
+            capsParam.capsToQuery = NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT;
+            int asyncCap = 0;
+            if (fn.nvEncGetEncodeCaps(encoder, codecGuid, &capsParam, &asyncCap) == NV_ENC_SUCCESS && asyncCap > 0) {
+                asyncMode = true;
+            }
+        }
 
         NV_ENC_PRESET_CONFIG presetCfg{};
         presetCfg.version = NV_ENC_PRESET_CONFIG_VER;
@@ -332,27 +347,51 @@ struct NvencSession {
         initParams.darHeight = (uint32_t)height;
         initParams.frameRateNum = (uint32_t)fps;
         initParams.frameRateDen = 1;
+        initParams.enableEncodeAsync = asyncMode ? 1U : 0U;
         initParams.enablePTD = 1;
         initParams.encodeConfig = &encConfig;
         initParams.maxEncodeWidth = (uint32_t)width;
         initParams.maxEncodeHeight = (uint32_t)height;
 
         st = fn.nvEncInitializeEncoder(encoder, &initParams);
+        if (st != NV_ENC_SUCCESS && asyncMode) {
+            // Graceful fallback to synchronous NVENC if driver rejects async init
+            asyncMode = false;
+            initParams.enableEncodeAsync = 0U;
+            st = fn.nvEncInitializeEncoder(encoder, &initParams);
+        }
         if (st != NV_ENC_SUCCESS) {
             emit_error("nvEncInitializeEncoder failed status=" + std::to_string((int)st));
             return false;
         }
 
-        NV_ENC_CREATE_BITSTREAM_BUFFER bsParams{};
-        bsParams.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        st = fn.nvEncCreateBitstreamBuffer(encoder, &bsParams);
-        if (st != NV_ENC_SUCCESS) {
-            emit_error("nvEncCreateBitstreamBuffer failed status=" + std::to_string((int)st));
-            return false;
+        for (int i = 0; i < kAsyncDepth; ++i) {
+            NV_ENC_CREATE_BITSTREAM_BUFFER bsParams{};
+            bsParams.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+            st = fn.nvEncCreateBitstreamBuffer(encoder, &bsParams);
+            if (st != NV_ENC_SUCCESS) {
+                emit_error("nvEncCreateBitstreamBuffer failed status=" + std::to_string((int)st));
+                return false;
+            }
+            bitstreamBuf[i] = bsParams.bitstreamBuffer;
+            if (asyncMode) {
+                completionEvents[i] = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+                if (!completionEvents[i]) {
+                    emit_error("CreateEventW failed for NVENC async event");
+                    return false;
+                }
+                NV_ENC_EVENT_PARAMS evP{};
+                evP.version = NV_ENC_EVENT_PARAMS_VER;
+                evP.completionEvent = completionEvents[i];
+                st = fn.nvEncRegisterAsyncEvent(encoder, &evP);
+                if (st != NV_ENC_SUCCESS) {
+                    emit_error("nvEncRegisterAsyncEvent failed status=" + std::to_string((int)st));
+                    return false;
+                }
+            }
         }
-        bitstreamBuf = bsParams.bitstreamBuffer;
 
-        // Allocate & pre-register bounded 3-surface GPU ring (BGRA -> NV_ENC_BUFFER_FORMAT_ARGB)
+        // Allocate & pre-register bounded 5-surface GPU ring (BGRA -> NV_ENC_BUFFER_FORMAT_ARGB)
         D3D11_TEXTURE2D_DESC td{};
         td.Width = (UINT)width;
         td.Height = (UINT)height;
@@ -405,60 +444,81 @@ struct NvencSession {
     std::string lastErr;
     NVENCSTATUS lastStatus = NV_ENC_SUCCESS;
 
-    bool encode_slot(int slotIdx, uint64_t ptsUs, bool forceIdr,
-                     std::vector<uint8_t>& outBytes, bool& outIsKey) {
-        outBytes.clear();
-        outIsKey = false;
-        lastErr.clear();
-        lastStatus = NV_ENC_SUCCESS;
+    // Stage 2a: Non-blocking NVENC hardware submit (returns immediately in asyncMode without locking bitstream!)
+    bool submit_slot(int slotIdx, int ticketIdx, uint64_t ptsUs, bool forceIdr,
+                     NV_ENC_INPUT_PTR& outMapped, std::string& errOut) {
+        outMapped = nullptr;
+        errOut.clear();
         NV_ENC_MAP_INPUT_RESOURCE mapRes{};
         mapRes.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         mapRes.registeredResource = ringReg[slotIdx];
         NVENCSTATUS mst = fn.nvEncMapInputResource(encoder, &mapRes);
         if (mst != NV_ENC_SUCCESS) {
-            lastStatus = mst;
-            lastErr = "nvEncMapInputResource failed (status=" + std::to_string((int)mst) + ")";
+            errOut = "nvEncMapInputResource failed (status=" + std::to_string((int)mst) + ")";
             return false;
         }
-
         NV_ENC_PIC_PARAMS pic{};
         pic.version = NV_ENC_PIC_PARAMS_VER;
         pic.inputWidth = (uint32_t)width;
         pic.inputHeight = (uint32_t)height;
         pic.inputPitch = (uint32_t)width;
         pic.inputBuffer = mapRes.mappedResource;
-        pic.outputBitstream = bitstreamBuf;
+        pic.outputBitstream = bitstreamBuf[ticketIdx];
         pic.bufferFmt = mapRes.mappedBufferFmt;
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.inputTimeStamp = ptsUs;
+        if (asyncMode && completionEvents[ticketIdx]) {
+            ResetEvent(completionEvents[ticketIdx]);
+            pic.completionEvent = completionEvents[ticketIdx];
+        }
         if (forceIdr) {
             pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         }
         NVENCSTATUS st = fn.nvEncEncodePicture(encoder, &pic);
-        if (st == NV_ENC_SUCCESS) {
-            NV_ENC_LOCK_BITSTREAM lockBs{};
-            lockBs.version = NV_ENC_LOCK_BITSTREAM_VER;
-            lockBs.outputBitstream = bitstreamBuf;
-            NVENCSTATUS lst = fn.nvEncLockBitstream(encoder, &lockBs);
-            if (lst == NV_ENC_SUCCESS) {
-                outIsKey = (lockBs.pictureType == NV_ENC_PIC_TYPE_IDR || lockBs.pictureType == NV_ENC_PIC_TYPE_I);
-                if (lockBs.bitstreamSizeInBytes > 0 && lockBs.bitstreamBufferPtr) {
-                    const uint8_t* ptr = reinterpret_cast<const uint8_t*>(lockBs.bitstreamBufferPtr);
-                    outBytes.assign(ptr, ptr + lockBs.bitstreamSizeInBytes);
-                } else {
-                    lastErr = "nvEncLockBitstream returned 0 bytes";
-                }
-                fn.nvEncUnlockBitstream(encoder, bitstreamBuf);
-            } else {
-                lastStatus = lst;
-                lastErr = "nvEncLockBitstream failed (status=" + std::to_string((int)lst) + ")";
-            }
-        } else {
-            lastStatus = st;
-            lastErr = "nvEncEncodePicture failed (status=" + std::to_string((int)st) + ")";
+        if (st != NV_ENC_SUCCESS) {
+            fn.nvEncUnmapInputResource(encoder, mapRes.mappedResource);
+            errOut = "nvEncEncodePicture failed (status=" + std::to_string((int)st) + ")";
+            return false;
         }
-        fn.nvEncUnmapInputResource(encoder, mapRes.mappedResource);
-        return st == NV_ENC_SUCCESS && !outBytes.empty();
+        outMapped = mapRes.mappedResource;
+        return true;
+    }
+
+    // Stage 2b: Overlapped Win32 event wait + NVENC bitstream lock (runs on dedicated lockThread!)
+    bool finish_slot(int ticketIdx, NV_ENC_INPUT_PTR mappedRes,
+                     std::vector<uint8_t>& outBytes, bool& outIsKey, std::string& errOut) {
+        outBytes.clear();
+        outIsKey = false;
+        errOut.clear();
+        bool ok = false;
+        if (asyncMode && completionEvents[ticketIdx]) {
+            DWORD wr = WaitForSingleObject(completionEvents[ticketIdx], 250);
+            if (wr != WAIT_OBJECT_0) {
+                errOut = "NVENC async completionEvent timeout";
+                fn.nvEncUnmapInputResource(encoder, mappedRes);
+                return false;
+            }
+        }
+        NV_ENC_LOCK_BITSTREAM lockBs{};
+        lockBs.version = NV_ENC_LOCK_BITSTREAM_VER;
+        lockBs.outputBitstream = bitstreamBuf[ticketIdx];
+        lockBs.doNotWait = 0;
+        NVENCSTATUS lst = fn.nvEncLockBitstream(encoder, &lockBs);
+        if (lst == NV_ENC_SUCCESS) {
+            outIsKey = (lockBs.pictureType == NV_ENC_PIC_TYPE_IDR || lockBs.pictureType == NV_ENC_PIC_TYPE_I);
+            if (lockBs.bitstreamSizeInBytes > 0 && lockBs.bitstreamBufferPtr) {
+                const uint8_t* ptr = reinterpret_cast<const uint8_t*>(lockBs.bitstreamBufferPtr);
+                outBytes.assign(ptr, ptr + lockBs.bitstreamSizeInBytes);
+                ok = true;
+            } else {
+                errOut = "nvEncLockBitstream returned 0 bytes";
+            }
+            fn.nvEncUnlockBitstream(encoder, bitstreamBuf[ticketIdx]);
+        } else {
+            errOut = "nvEncLockBitstream failed (status=" + std::to_string((int)lst) + ")";
+        }
+        fn.nvEncUnmapInputResource(encoder, mappedRes);
+        return ok;
     }
 
     void close() {
@@ -470,9 +530,21 @@ struct NvencSession {
                 }
                 ringTex[i].Reset();
             }
-            if (bitstreamBuf) {
-                fn.nvEncDestroyBitstreamBuffer(encoder, bitstreamBuf);
-                bitstreamBuf = nullptr;
+            for (int i = 0; i < kAsyncDepth; ++i) {
+                if (completionEvents[i]) {
+                    if (fn.nvEncUnregisterAsyncEvent) {
+                        NV_ENC_EVENT_PARAMS evP{};
+                        evP.version = NV_ENC_EVENT_PARAMS_VER;
+                        evP.completionEvent = completionEvents[i];
+                        fn.nvEncUnregisterAsyncEvent(encoder, &evP);
+                    }
+                    CloseHandle(completionEvents[i]);
+                    completionEvents[i] = nullptr;
+                }
+                if (bitstreamBuf[i]) {
+                    fn.nvEncDestroyBitstreamBuffer(encoder, bitstreamBuf[i]);
+                    bitstreamBuf[i] = nullptr;
+                }
             }
             fn.nvEncDestroyEncoder(encoder);
             encoder = nullptr;
@@ -844,17 +916,557 @@ struct WgcWindowCapture {
 
 // -------------------- Main --------------------
 
+// -------------------- Native Winsock2 UDP + 64-bit XOR-FEC Network Engine --------------------
+
+static std::string base64_encode(const uint8_t* data, size_t len) {
+    static const char kTab[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t v = ((uint32_t)data[i]) << 16;
+        if (i + 1 < len) v |= ((uint32_t)data[i + 1]) << 8;
+        if (i + 2 < len) v |= ((uint32_t)data[i + 2]);
+        out.push_back(kTab[(v >> 18) & 0x3F]);
+        out.push_back(kTab[(v >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTab[(v >> 6) & 0x3F] : '=');
+        out.push_back((i + 2 < len) ? kTab[v & 0x3F] : '=');
+    }
+    return out;
+}
+
+static std::string base64_decode(const std::string& in) {
+    static const int8_t kDec[256] = {
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-1,-1,-1,
+        -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+        -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+    };
+    std::string out;
+    out.reserve((in.size() * 3) / 4);
+    uint32_t val = 0;
+    int valb = -8;
+    for (unsigned char c : in) {
+        if (c == '=') break;
+        int d = kDec[c];
+        if (d < 0) continue;
+        val = (val << 6) | (uint32_t)d;
+        valb += 6;
+        if (valb >= 0) {
+            out.push_back((char)((val >> valb) & 0xFF));
+            valb -= 8;
+        }
+    }
+    return out;
+}
+
+static bool hex_to_bytes16(const std::string& hex, uint8_t out[16]) {
+    if (hex.size() < 32) return false;
+    auto nib = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (int i = 0; i < 16; ++i) {
+        int hi = nib(hex[i * 2]);
+        int lo = nib(hex[i * 2 + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
+static std::string json_get_str(const std::string& line, const char* key) {
+    std::string pat = std::string("\"") + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return "";
+    auto c = line.find(':', p + pat.size());
+    if (c == std::string::npos) return "";
+    auto q1 = line.find('"', c + 1);
+    if (q1 == std::string::npos) return "";
+    auto q2 = line.find('"', q1 + 1);
+    if (q2 == std::string::npos) return "";
+    return line.substr(q1 + 1, q2 - q1 - 1);
+}
+
+static int json_get_int(const std::string& line, const char* key, int defVal) {
+    std::string pat = std::string("\"") + key + "\"";
+    auto p = line.find(pat);
+    if (p == std::string::npos) return defVal;
+    auto c = line.find(':', p + pat.size());
+    if (c == std::string::npos) return defVal;
+    return std::atoi(line.c_str() + c + 1);
+}
+
+static bool ct_eq(const uint8_t* a, const uint8_t* b, size_t n) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; ++i) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
 static std::atomic<bool> g_stop{false};
 static std::atomic<bool> g_force_idr{false};
 static std::atomic<int64_t> g_idr_req_us{0};
 static std::atomic<int> g_pending_bitrate{0};
 static std::condition_variable* g_raw_cv_ptr = nullptr;
+static std::condition_variable* g_async_cv_ptr = nullptr;
 static std::condition_variable* g_out_cv_ptr = nullptr;
 
 static void notify_pipeline_wake() {
     if (g_raw_cv_ptr) g_raw_cv_ptr->notify_all();
+    if (g_async_cv_ptr) g_async_cv_ptr->notify_all();
     if (g_out_cv_ptr) g_out_cv_ptr->notify_all();
 }
+
+struct NativeUdpTransport {
+    static constexpr uint8_t PKT_HELLO = 1;
+    static constexpr uint8_t PKT_HELLO_ACK = 2;
+    static constexpr uint8_t PKT_VIDEO_CHUNK = 3;
+    static constexpr uint8_t PKT_CONTROL = 4;
+    static constexpr uint8_t PKT_CONTROL_REPLY = 5;
+    static constexpr uint8_t PKT_NACK_KF = 6;
+    static constexpr uint8_t PKT_BYE = 7;
+    static constexpr uint8_t PKT_FEC_PARITY = 8;
+    static constexpr size_t kHeaderLen = 13;
+    static constexpr size_t kMaxChunkData = 1152;
+    static constexpr size_t kFecGroupSize = 4;
+
+    std::mutex mtx;
+    std::mutex sendMtx;
+    SOCKET sock = INVALID_SOCKET;
+    uint16_t localPort = 0;
+    uint8_t token[16]{};
+    bool isLan = true;
+    std::string streamInfoJson;
+    std::vector<sockaddr_in> punchTargets;
+    sockaddr_in peerAddr{};
+    std::atomic<bool> running{false};
+    std::atomic<bool> peerConnected{false};
+    std::atomic<uint64_t> udpPacketsSent{0};
+    uint32_t frameId = 0;
+    uint32_t ctrlSeq = 0;
+    std::thread rxThread;
+    std::thread punchThread;
+
+    static void stun_discover(SOCKET s, std::string& outIp, int& outPort) {
+        outIp.clear();
+        outPort = 0;
+        const char* hosts[2] = {"stun.l.google.com", "stun.cloudflare.com"};
+        const char* ports[2] = {"19302", "3478"};
+        DWORD tv = 450;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+        for (int idx = 0; idx < 2; ++idx) {
+            addrinfo hints{};
+            hints.ai_family = AF_INET;
+            hints.ai_socktype = SOCK_DGRAM;
+            addrinfo* res = nullptr;
+            if (getaddrinfo(hosts[idx], ports[idx], &hints, &res) != 0 || !res) continue;
+            uint8_t req[20]{};
+            req[0] = 0x00; req[1] = 0x01;
+            req[4] = 0x21; req[5] = 0x12; req[6] = 0xA4; req[7] = 0x42;
+            int64_t t = now_us();
+            std::memcpy(req + 8, &t, 8);
+            req[16] = 0x46; req[17] = 0x42; req[18] = 0x37; req[19] = (uint8_t)idx;
+            sendto(s, reinterpret_cast<const char*>(req), sizeof(req), 0, res->ai_addr, (int)res->ai_addrlen);
+            freeaddrinfo(res);
+            uint8_t buf[512];
+            sockaddr_in from{};
+            int flen = sizeof(from);
+            int n = recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+            if (n >= 20 && buf[0] == 0x01 && buf[1] == 0x01 && buf[4] == 0x21 && buf[5] == 0x12 && buf[6] == 0xA4 && buf[7] == 0x42) {
+                int mlen = (buf[2] << 8) | buf[3];
+                int end = std::min(n, 20 + mlen);
+                int pos = 20;
+                while (pos + 4 <= end) {
+                    int atype = (buf[pos] << 8) | buf[pos + 1];
+                    int alen = (buf[pos + 2] << 8) | buf[pos + 3];
+                    pos += 4;
+                    if (pos + alen > end) break;
+                    if (atype == 0x0020 && alen >= 8 && buf[pos + 1] == 0x01) {
+                        uint16_t xp = (uint16_t)(((buf[pos + 2] << 8) | buf[pos + 3]) ^ 0x2112);
+                        char ipb[32];
+                        std::snprintf(ipb, sizeof(ipb), "%u.%u.%u.%u",
+                            (unsigned)(buf[pos + 4] ^ 0x21), (unsigned)(buf[pos + 5] ^ 0x12),
+                            (unsigned)(buf[pos + 6] ^ 0xA4), (unsigned)(buf[pos + 7] ^ 0x42));
+                        outIp = ipb;
+                        outPort = xp;
+                        return;
+                    }
+                    if (atype == 0x0001 && alen >= 8 && buf[pos + 1] == 0x01) {
+                        uint16_t mp = (uint16_t)((buf[pos + 2] << 8) | buf[pos + 3]);
+                        char ipb[32];
+                        std::snprintf(ipb, sizeof(ipb), "%u.%u.%u.%u",
+                            (unsigned)buf[pos + 4], (unsigned)buf[pos + 5],
+                            (unsigned)buf[pos + 6], (unsigned)buf[pos + 7]);
+                        outIp = ipb;
+                        outPort = mp;
+                        return;
+                    }
+                    pos += (alen + 3) & ~3;
+                }
+            }
+        }
+    }
+
+    void send_raw_to(const uint8_t* data, size_t len, const sockaddr_in& dst) {
+        std::lock_guard<std::mutex> lk(sendMtx);
+        if (sock == INVALID_SOCKET) return;
+        sendto(sock, reinterpret_cast<const char*>(data), (int)len, 0,
+               reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    }
+
+    void send_control_reply_json(const std::string& jsonTxt) {
+        if (!peerConnected.load()) return;
+        sockaddr_in dst{};
+        uint32_t seq = 0;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            dst = peerAddr;
+            seq = ++ctrlSeq;
+        }
+        std::vector<uint8_t> pkt(kHeaderLen + 4 + jsonTxt.size());
+        pkt[0] = 'F'; pkt[1] = 'B'; pkt[2] = '6'; pkt[3] = 'U';
+        pkt[4] = PKT_CONTROL_REPLY;
+        std::memcpy(pkt.data() + 5, token, 8);
+        pkt[13] = (uint8_t)((seq >> 24) & 0xFF);
+        pkt[14] = (uint8_t)((seq >> 16) & 0xFF);
+        pkt[15] = (uint8_t)((seq >> 8) & 0xFF);
+        pkt[16] = (uint8_t)(seq & 0xFF);
+        std::memcpy(pkt.data() + 17, jsonTxt.data(), jsonTxt.size());
+        send_raw_to(pkt.data(), pkt.size(), dst);
+    }
+
+    void stop() {
+        if (!running.exchange(false) && sock == INVALID_SOCKET) return;
+        if (peerConnected.exchange(false)) {
+            uint8_t bye[kHeaderLen];
+            bye[0] = 'F'; bye[1] = 'B'; bye[2] = '6'; bye[3] = 'U';
+            bye[4] = PKT_BYE;
+            std::memcpy(bye + 5, token, 8);
+            sockaddr_in dst{};
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                dst = peerAddr;
+            }
+            send_raw_to(bye, sizeof(bye), dst);
+        }
+        {
+            std::lock_guard<std::mutex> lk(sendMtx);
+            if (sock != INVALID_SOCKET) {
+                closesocket(sock);
+                sock = INVALID_SOCKET;
+            }
+        }
+        if (punchThread.joinable()) punchThread.join();
+        if (rxThread.joinable()) rxThread.join();
+    }
+
+    bool start(const std::string& tokenHex, int bindPort, bool preferLan,
+               const std::string& peersCsv, const std::string& infoJson) {
+        stop();
+        if (!hex_to_bytes16(tokenHex, token)) {
+            emit_json("{\"type\":\"udp_error\",\"error\":\"invalid_token\"}");
+            return false;
+        }
+        isLan = preferLan;
+        streamInfoJson = infoJson;
+        punchTargets.clear();
+        if (!peersCsv.empty()) {
+            size_t startPos = 0;
+            while (startPos < peersCsv.size()) {
+                size_t comma = peersCsv.find(',', startPos);
+                std::string item = (comma == std::string::npos) ? peersCsv.substr(startPos) : peersCsv.substr(startPos, comma - startPos);
+                startPos = (comma == std::string::npos) ? peersCsv.size() : comma + 1;
+                size_t col = item.rfind(':');
+                if (col != std::string::npos && col > 0) {
+                    std::string ipStr = item.substr(0, col);
+                    int p = std::atoi(item.substr(col + 1).c_str());
+                    if (p >= 1 && p <= 65535) {
+                        sockaddr_in a{};
+                        a.sin_family = AF_INET;
+                        a.sin_port = htons((uint16_t)p);
+                        if (inet_pton(AF_INET, ipStr.c_str(), &a.sin_addr) == 1) {
+                            punchTargets.push_back(a);
+                        }
+                    }
+                }
+            }
+        }
+
+        SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (s == INVALID_SOCKET) {
+            emit_json("{\"type\":\"udp_error\",\"error\":\"socket_create_failed\"}");
+            return false;
+        }
+        int sndBuf = 2 * 1024 * 1024;
+        int rcvBuf = 512 * 1024;
+        setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
+        setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
+        BOOL reuse = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
+
+        sockaddr_in bindAddr{};
+        bindAddr.sin_family = AF_INET;
+        bindAddr.sin_addr.s_addr = INADDR_ANY;
+        bindAddr.sin_port = htons((uint16_t)(bindPort > 0 && bindPort <= 65535 ? bindPort : 0));
+        if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
+            // Fall back to ephemeral port if requested fixed port was busy
+            bindAddr.sin_port = 0;
+            if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
+                closesocket(s);
+                emit_json("{\"type\":\"udp_error\",\"error\":\"socket_bind_failed\"}");
+                return false;
+            }
+        }
+        sockaddr_in actual{};
+        int alen = sizeof(actual);
+        getsockname(s, reinterpret_cast<sockaddr*>(&actual), &alen);
+        localPort = ntohs(actual.sin_port);
+
+        std::string pubIp;
+        int pubPort = 0;
+        if (!preferLan) {
+            stun_discover(s, pubIp, pubPort);
+        }
+        DWORD tv = 250;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+
+        sock = s;
+        frameId = 0;
+        ctrlSeq = 0;
+        peerConnected.store(false);
+        running.store(true);
+
+        emit_json(
+            std::string("{\"type\":\"udp_ready\",\"port\":") + std::to_string(localPort) +
+            ",\"public_ip\":\"" + json_escape(pubIp) +
+            "\",\"public_port\":" + std::to_string(pubPort) + "}"
+        );
+
+        punchThread = std::thread([this]() {
+            uint8_t hello[kHeaderLen + 16];
+            hello[0] = 'F'; hello[1] = 'B'; hello[2] = '6'; hello[3] = 'U';
+            hello[4] = PKT_HELLO;
+            std::memcpy(hello + 5, token, 8);
+            std::memcpy(hello + kHeaderLen, token, 16);
+            int64_t endUs = now_us() + 3500000LL;
+            while (running.load() && !peerConnected.load() && !g_stop.load() && now_us() < endUs) {
+                for (const auto& dst : punchTargets) {
+                    send_raw_to(hello, sizeof(hello), dst);
+                }
+                Sleep(100);
+            }
+        });
+
+        rxThread = std::thread([this]() {
+            uint8_t buf[4096];
+            int64_t lastRxUs = now_us();
+            while (running.load() && !g_stop.load()) {
+                if (now_us() - lastRxUs > 12000000LL) {
+                    if (peerConnected.exchange(false)) {
+                        emit_json("{\"type\":\"udp_closed\",\"reason\":\"timeout\"}");
+                    }
+                    break;
+                }
+                sockaddr_in from{};
+                int flen = sizeof(from);
+                int n = recvfrom(sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                                 reinterpret_cast<sockaddr*>(&from), &flen);
+                if (n <= 0) continue;
+                if (n < (int)kHeaderLen) continue;
+                if (buf[0] != 'F' || buf[1] != 'B' || buf[2] != '6' || buf[3] != 'U') continue;
+                if (!ct_eq(buf + 5, token, 8)) continue;
+                lastRxUs = now_us();
+                uint8_t ptype = buf[4];
+
+                if (ptype == PKT_HELLO) {
+                    if (n >= (int)(kHeaderLen + 16) && ct_eq(buf + kHeaderLen, token, 16)) {
+                        bool firstConnect = false;
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            peerAddr = from;
+                            if (!peerConnected.exchange(true)) firstConnect = true;
+                        }
+                        std::vector<uint8_t> ack(kHeaderLen + 16 + streamInfoJson.size());
+                        ack[0] = 'F'; ack[1] = 'B'; ack[2] = '6'; ack[3] = 'U';
+                        ack[4] = PKT_HELLO_ACK;
+                        std::memcpy(ack.data() + 5, token, 8);
+                        std::memcpy(ack.data() + kHeaderLen, token, 16);
+                        if (!streamInfoJson.empty()) {
+                            std::memcpy(ack.data() + kHeaderLen + 16, streamInfoJson.data(), streamInfoJson.size());
+                        }
+                        send_raw_to(ack.data(), ack.size(), from);
+                        if (firstConnect) {
+                            g_idr_req_us.store(now_us());
+                            g_force_idr.store(true);
+                            notify_pipeline_wake();
+                            char ipb[32]{};
+                            inet_ntop(AF_INET, &from.sin_addr, ipb, sizeof(ipb));
+                            emit_json(std::string("{\"type\":\"udp_peer\",\"ip\":\"") + ipb +
+                                      "\",\"port\":" + std::to_string(ntohs(from.sin_port)) + "}");
+                        }
+                    }
+                } else if (ptype == PKT_BYE) {
+                    if (peerConnected.exchange(false)) {
+                        emit_json("{\"type\":\"udp_closed\",\"reason\":\"bye\"}");
+                    }
+                    break;
+                } else if (ptype == PKT_NACK_KF) {
+                    // Instant C++ NACK -> Hardware IDR with 0 Python round-trip!
+                    g_idr_req_us.store(now_us());
+                    g_force_idr.store(true);
+                    notify_pipeline_wake();
+                } else if (ptype == PKT_CONTROL && n >= (int)(kHeaderLen + 5)) {
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        peerAddr = from;
+                    }
+                    uint32_t cseq = ((uint32_t)buf[13] << 24) | ((uint32_t)buf[14] << 16)
+                                  | ((uint32_t)buf[15] << 8) | ((uint32_t)buf[16]);
+                    std::string body(reinterpret_cast<const char*>(buf + 17), (size_t)(n - 17));
+                    if (body.find("\"room_ping\"") != std::string::npos) {
+                        // Ultra-low-latency <0.1ms native C++ clock-sync pong!
+                        int64_t tClient = 0;
+                        auto tp = body.find("\"t\"");
+                        if (tp != std::string::npos) {
+                            auto tc = body.find(':', tp);
+                            if (tc != std::string::npos) tClient = std::strtoll(body.c_str() + tc + 1, nullptr, 10);
+                        }
+                        uint64_t monoMs = (uint64_t)GetTickCount64();
+                        char pong[160];
+                        std::snprintf(pong, sizeof(pong),
+                            "{\"type\":\"room_pong\",\"t\":%lld,\"t1\":%llu,\"t2\":%llu}",
+                            (long long)tClient, (unsigned long long)monoMs, (unsigned long long)monoMs);
+                        send_control_reply_json(pong);
+                    } else {
+                        emit_json(std::string("{\"type\":\"udp_ctrl\",\"seq\":") + std::to_string(cseq) +
+                                  ",\"b64\":\"" + base64_encode(buf + 17, (size_t)(n - 17)) + "\"}");
+                    }
+                }
+            }
+            running.store(false);
+            peerConnected.store(false);
+        });
+        return true;
+    }
+
+    // Native C++ 64-bit XOR-FEC + Byte-Paced UDP AU Delivery (Zero Python in Video Hot Path!)
+    bool send_au(const uint8_t* au, size_t auLen, bool isKey, uint32_t ptsMs) {
+        if (!peerConnected.load() || !au || auLen == 0) return false;
+        size_t chunkCnt = (auLen + kMaxChunkData - 1) / kMaxChunkData;
+        if (chunkCnt == 0 || chunkCnt > 250) {
+            // Oversize AU -> notify client & trigger clean IDR
+            char ovf[96];
+            std::snprintf(ovf, sizeof(ovf), "{\"type\":\"udp_oversize\",\"frame_id\":%u,\"bytes\":%zu}",
+                          frameId + 1, auLen);
+            send_control_reply_json(ovf);
+            g_force_idr.store(true);
+            return true;
+        }
+        sockaddr_in dst{};
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            dst = peerAddr;
+        }
+        uint32_t fid = ++frameId;
+        uint8_t flags = isKey ? 1 : 0;
+        const double bytesPerSec = (isLan ? 45000000.0 : 14000000.0) / 8.0;
+        const int64_t t0 = now_us();
+        size_t bytesPaced = 0;
+
+        uint8_t dgram[kHeaderLen + 14 + kMaxChunkData];
+        dgram[0] = 'F'; dgram[1] = 'B'; dgram[2] = '6'; dgram[3] = 'U';
+        std::memcpy(dgram + 5, token, 8);
+
+        for (size_t idx = 0; idx < chunkCnt; ++idx) {
+            size_t off = idx * kMaxChunkData;
+            size_t partLen = std::min(kMaxChunkData, auLen - off);
+            dgram[4] = PKT_VIDEO_CHUNK;
+            dgram[13] = (uint8_t)((fid >> 24) & 0xFF);
+            dgram[14] = (uint8_t)((fid >> 16) & 0xFF);
+            dgram[15] = (uint8_t)((fid >> 8) & 0xFF);
+            dgram[16] = (uint8_t)(fid & 0xFF);
+            dgram[17] = (uint8_t)idx;
+            dgram[18] = (uint8_t)chunkCnt;
+            dgram[19] = flags;
+            dgram[20] = (uint8_t)((ptsMs >> 24) & 0xFF);
+            dgram[21] = (uint8_t)((ptsMs >> 16) & 0xFF);
+            dgram[22] = (uint8_t)((ptsMs >> 8) & 0xFF);
+            dgram[23] = (uint8_t)(ptsMs & 0xFF);
+            std::memcpy(dgram + 24, au + off, partLen);
+            size_t pktLen = 24 + partLen;
+            send_raw_to(dgram, pktLen, dst);
+            ++udpPacketsSent;
+            bytesPaced += pktLen;
+            if (chunkCnt > 6) {
+                double wantUs = ((double)bytesPaced / bytesPerSec) * 1000000.0;
+                double actualUs = (double)(now_us() - t0);
+                if (wantUs - actualUs >= 250.0) {
+                    int sleepMs = (int)std::min(2.0, (wantUs - actualUs) / 1000.0);
+                    if (sleepMs > 0) Sleep((DWORD)sleepMs);
+                }
+            }
+        }
+
+        // Fast 64-bit word-aligned XOR Parity FEC (recovers single lost UDP packets in 0ms!)
+        if (chunkCnt >= 2) {
+            size_t gsize = (isKey && chunkCnt >= 4) ? 3 : kFecGroupSize;
+            alignas(8) uint8_t parity[kMaxChunkData];
+            for (size_t gStart = 0; gStart < chunkCnt; gStart += gsize) {
+                size_t gLen = std::min(gsize, chunkCnt - gStart);
+                if (gLen < 2) continue;
+                size_t maxLen = 0;
+                for (size_t k = 0; k < gLen; ++k) {
+                    size_t off = (gStart + k) * kMaxChunkData;
+                    size_t pl = std::min(kMaxChunkData, auLen - off);
+                    if (pl > maxLen) maxLen = pl;
+                }
+                std::memset(parity, 0, maxLen);
+                uint16_t lenXor = 0;
+                for (size_t k = 0; k < gLen; ++k) {
+                    size_t off = (gStart + k) * kMaxChunkData;
+                    size_t pl = std::min(kMaxChunkData, auLen - off);
+                    lenXor ^= (uint16_t)pl;
+                    const uint8_t* src = au + off;
+                    size_t i = 0;
+                    for (; i + 8 <= pl; i += 8) {
+                        uint64_t a, b;
+                        std::memcpy(&a, parity + i, 8);
+                        std::memcpy(&b, src + i, 8);
+                        a ^= b;
+                        std::memcpy(parity + i, &a, 8);
+                    }
+                    for (; i < pl; ++i) parity[i] ^= src[i];
+                }
+                dgram[4] = PKT_FEC_PARITY;
+                dgram[13] = (uint8_t)((fid >> 24) & 0xFF);
+                dgram[14] = (uint8_t)((fid >> 16) & 0xFF);
+                dgram[15] = (uint8_t)((fid >> 8) & 0xFF);
+                dgram[16] = (uint8_t)(fid & 0xFF);
+                dgram[17] = (uint8_t)gStart;
+                dgram[18] = (uint8_t)gLen;
+                dgram[19] = flags;
+                dgram[20] = (uint8_t)((ptsMs >> 24) & 0xFF);
+                dgram[21] = (uint8_t)((ptsMs >> 16) & 0xFF);
+                dgram[22] = (uint8_t)((ptsMs >> 8) & 0xFF);
+                dgram[23] = (uint8_t)(ptsMs & 0xFF);
+                dgram[24] = (uint8_t)((lenXor >> 8) & 0xFF);
+                dgram[25] = (uint8_t)(lenXor & 0xFF);
+                dgram[26] = (uint8_t)chunkCnt;
+                std::memcpy(dgram + 27, parity, maxLen);
+                send_raw_to(dgram, 27 + maxLen, dst);
+                ++udpPacketsSent;
+            }
+        }
+        return true;
+    }
+};
+
+static NativeUdpTransport g_udp;
 
 static void stdin_control_thread() {
     std::string line;
@@ -868,6 +1480,19 @@ static void stdin_control_thread() {
             g_idr_req_us.store(now_us());
             g_force_idr.store(true);
             notify_pipeline_wake();
+        }
+        if (line.find("\"udp_start\"") != std::string::npos) {
+            std::string tok = json_get_str(line, "token");
+            int port = json_get_int(line, "port", 0);
+            int lan = json_get_int(line, "lan", 1);
+            std::string peers = json_get_str(line, "peers");
+            std::string infoB64 = json_get_str(line, "info_b64");
+            g_udp.start(tok, port, lan != 0, peers, base64_decode(infoB64));
+        } else if (line.find("\"udp_stop\"") != std::string::npos) {
+            g_udp.stop();
+        } else if (line.find("\"udp_reply\"") != std::string::npos) {
+            std::string b64 = json_get_str(line, "b64");
+            if (!b64.empty()) g_udp.send_control_reply_json(base64_decode(b64));
         }
         auto pos = line.find("\"kbps\"");
         if (pos != std::string::npos) {
@@ -893,6 +1518,8 @@ int main(int argc, char** argv) {
             fnDpi(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)));
         }
     }
+    WSADATA wsa{};
+    WSAStartup(MAKEWORD(2, 2), &wsa);
     timeBeginPeriod(1);
     _setmode(_fileno(stdout), _O_BINARY);
 
@@ -1018,7 +1645,8 @@ int main(int argc, char** argv) {
     std::string nvName = wide_to_utf8(nvDesc.Description);
     emit_json(
         std::string("{\"type\":\"ready\",\"backend\":\"") + backendName +
-        "\",\"pipeline\":\"async_3stage\",\"codec\":\"" + (isHevc ? "hevc" : "h264") +
+        "\",\"pipeline\":\"async_4stage_native_udp\",\"nvenc_async\":" + (enc.asyncMode ? "true" : "false") +
+        ",\"native_udp\":true,\"codec\":\"" + (isHevc ? "hevc" : "h264") +
         "\",\"adapter\":\"" + json_escape(nvName) +
         "\",\"cap_adapter\":\"" + json_escape(capAdapterLabel) +
         "\",\"capture_kind\":\"" + (useWgcWin ? "wgc_window" : "dxgi_monitor") +
@@ -1029,16 +1657,24 @@ int main(int argc, char** argv) {
     );
 
     // =========================================================================
-    // FarmBot v7 3-Stage Asynchronous GPU Pipeline:
-    //   Stage 1 (capThread):  DXGI/WGC -> Latest-Frame 4-Slot GPU Ring Buffer
-    //   Stage 2 (enc loop):   Async NVENC Encode + Live Bitrate Reconfig
-    //   Stage 3 (outThread):  Dedicated Bounded Packet Writer (never blocks GPU)
+    // FarmBot v7 4-Stage Truly Asynchronous Native GPU + Network Pipeline:
+    //   Stage 1 (capThread):   DXGI/WGC -> 5-Slot Latest-Frame GPU Ring Buffer
+    //   Stage 2a (submit loop):Non-blocking NVENC Submit (enableEncodeAsync=1)
+    //   Stage 2b (lockThread): Overlapped Win32 Event Wait + Bitstream Lock
+    //   Stage 3 (netThread):   Native Winsock2 UDP + 64-bit XOR-FEC (0 Python!)
     // =========================================================================
     struct RawFrameMeta {
         bool valid = false;
         bool isFresh = false;
         int64_t capUs = 0;
         uint32_t ptsMs = 0;
+    };
+    struct InFlightJob {
+        int slot = -1;
+        int ticket = -1;
+        NV_ENC_INPUT_PTR mapped = nullptr;
+        RawFrameMeta meta{};
+        int64_t submitUs = 0;
     };
     struct EncodedAuPacket {
         std::vector<uint8_t> data;
@@ -1052,8 +1688,13 @@ int main(int argc, char** argv) {
     std::mutex rawMtx;
     std::condition_variable rawCv;
     int latestSlot = -1;
-    int encodingSlot = -1;
+    bool slotInFlight[NvencSession::kRingSize]{};
     RawFrameMeta slotMeta[NvencSession::kRingSize];
+
+    std::mutex asyncMtx;
+    std::condition_variable asyncCv;
+    bool ticketInUse[NvencSession::kAsyncDepth]{};
+    std::deque<InFlightJob> inFlightQueue;
 
     static constexpr size_t kMaxOutQueue = 4;
     std::mutex outMtx;
@@ -1063,10 +1704,13 @@ int main(int argc, char** argv) {
     std::mutex statMtx;
     int statFresh = 0, statRep = 0, statCapCnt = 0, statRawDropped = 0;
     double statCapSumMs = 0.0, statCapMaxMs = 0.0;
-    int statOutDropped = 0;
+    int statEnc = 0, statEncFails = 0, statOutDropped = 0;
+    double statEncSumMs = 0.0, statEncMaxMs = 0.0, lastIdrMs = 0.0;
+    std::string statLastEncErr;
     std::atomic<bool> curZeroCopy{isZeroCopy};
 
     g_raw_cv_ptr = &rawCv;
+    g_async_cv_ptr = &asyncCv;
     g_out_cv_ptr = &outCv;
 
     std::thread ctrlThread(stdin_control_thread);
@@ -1074,8 +1718,8 @@ int main(int argc, char** argv) {
     const int64_t tStartUs = now_us();
     const int64_t periodUs = 1000000LL / (fps > 0 ? fps : 60);
 
-    // Stage 3: Dedicated Output Writer Thread (isolates stdout/pipe backpressure from NVENC & DXGI!)
-    std::thread outThread([&]() {
+    // Stage 3: Native C++ Network Sender Thread (Winsock2 UDP + 64-bit XOR-FEC, or stdout WS fallback)
+    std::thread netThread([&]() {
         while (true) {
             EncodedAuPacket pkt;
             {
@@ -1085,16 +1729,118 @@ int main(int argc, char** argv) {
                 pkt = std::move(outQueue.front());
                 outQueue.pop_front();
             }
-            if (!write_au_packet(pkt.data.data(), (uint32_t)pkt.data.size(), pkt.flags, pkt.ptsMs, pkt.cap10, pkt.enc10)) {
-                g_stop.store(true);
-                rawCv.notify_all();
-                outCv.notify_all();
-                break;
+            if (g_udp.peerConnected.load()) {
+                // Complete Native C++ Video Delivery: 0 bytes cross Python stdout pipe!
+                g_udp.send_au(pkt.data.data(), pkt.data.size(), pkt.isKey, pkt.ptsMs);
+            } else {
+                if (!write_au_packet(pkt.data.data(), (uint32_t)pkt.data.size(), pkt.flags, pkt.ptsMs, pkt.cap10, pkt.enc10)) {
+                    g_stop.store(true);
+                    notify_pipeline_wake();
+                    break;
+                }
             }
         }
     });
 
-    // Stage 1: Independent DXGI/WGC GPU Capture Thread -> Latest-Frame GPU Ring Buffer
+    // Stage 2b: Dedicated Overlapped NVENC Completion & Bitstream Lock Thread
+    std::thread lockThread([&]() {
+        std::vector<uint8_t> auBuf;
+        auBuf.reserve(262144);
+        int consecLockFails = 0;
+        while (true) {
+            InFlightJob job{};
+            {
+                std::unique_lock<std::mutex> lk(asyncMtx);
+                asyncCv.wait(lk, [&]() { return !inFlightQueue.empty() || g_stop.load(); });
+                if (inFlightQueue.empty() && g_stop.load()) break;
+                job = inFlightQueue.front();
+                inFlightQueue.pop_front();
+            }
+
+            bool outKey = false;
+            std::string lerr;
+            bool okLock = enc.finish_slot(job.ticket, job.mapped, auBuf, outKey, lerr);
+            int64_t te1 = now_us();
+
+            {
+                std::lock_guard<std::mutex> rlk(rawMtx);
+                if (job.slot >= 0 && job.slot < NvencSession::kRingSize) {
+                    slotInFlight[job.slot] = false;
+                }
+            }
+            {
+                std::lock_guard<std::mutex> alk(asyncMtx);
+                if (job.ticket >= 0 && job.ticket < NvencSession::kAsyncDepth) {
+                    ticketInUse[job.ticket] = false;
+                }
+            }
+            asyncCv.notify_all();
+            rawCv.notify_one();
+
+            if (okLock) {
+                consecLockFails = 0;
+                double encMs = (double)(te1 - job.submitUs) / 1000.0;
+                {
+                    std::lock_guard<std::mutex> slk(statMtx);
+                    ++statEnc;
+                    statEncSumMs += encMs;
+                    if (encMs > statEncMaxMs) statEncMaxMs = encMs;
+                    if (outKey) {
+                        int64_t reqUs = g_idr_req_us.exchange(0);
+                        if (reqUs > 0 && te1 > reqUs) {
+                            lastIdrMs = (double)(te1 - reqUs) / 1000.0;
+                        }
+                    }
+                }
+                EncodedAuPacket pkt;
+                pkt.data.swap(auBuf);
+                auBuf.reserve(262144);
+                pkt.flags = (uint8_t)((outKey ? 1 : 0) | (job.meta.isFresh ? 2 : 0));
+                pkt.ptsMs = job.meta.ptsMs;
+                pkt.cap10 = (uint16_t)std::min<int64_t>(65535, job.meta.capUs / 10);
+                pkt.enc10 = (uint16_t)std::min<int64_t>(65535, (te1 - job.submitUs) / 10);
+                pkt.isKey = outKey;
+
+                int droppedOutNow = 0;
+                {
+                    std::lock_guard<std::mutex> olk(outMtx);
+                    if (outQueue.size() >= kMaxOutQueue) {
+                        if (outKey) {
+                            droppedOutNow = (int)outQueue.size();
+                            outQueue.clear();
+                            outQueue.push_back(std::move(pkt));
+                        } else {
+                            droppedOutNow = (int)outQueue.size() + 1;
+                            outQueue.clear();
+                            g_force_idr.store(true);
+                        }
+                    } else {
+                        outQueue.push_back(std::move(pkt));
+                    }
+                }
+                if (droppedOutNow > 0) {
+                    std::lock_guard<std::mutex> slk(statMtx);
+                    statOutDropped += droppedOutNow;
+                }
+                outCv.notify_one();
+            } else {
+                ++consecLockFails;
+                {
+                    std::lock_guard<std::mutex> slk(statMtx);
+                    ++statEncFails;
+                    if (!lerr.empty()) statLastEncErr = lerr;
+                }
+                if (consecLockFails >= 30) {
+                    emit_error(std::string("NVENC async lock failed 30 consecutive frames: ") + (lerr.empty() ? "unknown" : lerr));
+                    g_stop.store(true);
+                    notify_pipeline_wake();
+                    break;
+                }
+            }
+        }
+    });
+
+    // Stage 1: Independent DXGI/WGC GPU Capture Thread -> 5-Slot Latest-Frame GPU Ring Buffer
     std::thread capThread([&]() {
         HANDLE paceTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         if (!paceTimer) paceTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
@@ -1110,7 +1856,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> lk(rawMtx);
                 for (int k = 1; k <= NvencSession::kRingSize; ++k) {
                     int cand = (lastCapSlot + k) % NvencSession::kRingSize;
-                    if (cand != encodingSlot && cand != latestSlot) {
+                    if (!slotInFlight[cand] && cand != latestSlot) {
                         writeSlot = cand;
                         break;
                     }
@@ -1132,8 +1878,7 @@ int main(int argc, char** argv) {
                 if (reattachFails > 15) {
                     emit_error(useWgcWin ? "WGC game window closed or lost" : "DXGI capture lost permanently");
                     g_stop.store(true);
-                    rawCv.notify_all();
-                    outCv.notify_all();
+                    notify_pipeline_wake();
                     break;
                 }
                 Sleep(50);
@@ -1151,7 +1896,6 @@ int main(int argc, char** argv) {
             }
             firstCap = false;
 
-            // Submit D3D11 copy/scale commands before handing GPU texture slot to Async NVENC thread!
             rtxCtx->Flush();
             lastCapSlot = writeSlot;
 
@@ -1165,7 +1909,6 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> lk(rawMtx);
                 if (latestSlot != -1) {
-                    // Encoder was still busy -> discard obsolete unencoded raw GPU texture cleanly (0 latency buildup!)
                     droppedNow = 1;
                 }
                 slotMeta[writeSlot].valid = true;
@@ -1205,104 +1948,90 @@ int main(int argc, char** argv) {
         if (paceTimer) CloseHandle(paceTimer);
     });
 
-    // Stage 2: Asynchronous NVENC Encoder Loop (consumes newest GPU surface slot independently)
+    // Stage 2a: Non-Blocking NVENC Hardware Submit Loop
     int consecEncodeFails = 0;
     bool firstFrame = true;
     int64_t statStartUs = tStartUs;
-    int statEnc = 0, statEncFails = 0;
-    std::string statLastEncErr;
-    double statEncSumMs = 0.0, statEncMaxMs = 0.0, lastIdrMs = 0.0;
-    std::vector<uint8_t> auBuf;
-    auBuf.reserve(262144);
+    uint64_t prevUdpPkts = 0;
 
     while (!g_stop.load()) {
         int reqKbps = g_pending_bitrate.exchange(0);
         if (reqKbps > 0) {
-            enc.reconfigure_bitrate(reqKbps, isLan);
+            // Drain any in-flight async frames briefly before nvEncReconfigureEncoder
+            std::unique_lock<std::mutex> alk(asyncMtx);
+            asyncCv.wait_for(alk, std::chrono::milliseconds(120), [&]() {
+                bool anyBusy = false;
+                for (int i = 0; i < NvencSession::kAsyncDepth; ++i) if (ticketInUse[i]) anyBusy = true;
+                return (!anyBusy && inFlightQueue.empty()) || g_stop.load();
+            });
+            if (!g_stop.load()) {
+                enc.reconfigure_bitrate(reqKbps, isLan);
+            }
         }
 
-        int encSlot = -1;
-        RawFrameMeta meta{};
+        // Acquire a free async ticket (non-blocking whenever < kAsyncDepth frames in flight)
+        int ticket = -1;
         {
-            std::unique_lock<std::mutex> lk(rawMtx);
-            rawCv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
-                return latestSlot != -1 || g_stop.load() || g_pending_bitrate.load() > 0;
+            std::unique_lock<std::mutex> alk(asyncMtx);
+            asyncCv.wait_for(alk, std::chrono::milliseconds(25), [&]() {
+                for (int i = 0; i < NvencSession::kAsyncDepth; ++i) if (!ticketInUse[i]) return true;
+                return g_stop.load();
             });
             if (g_stop.load()) break;
-            if (latestSlot != -1) {
-                encSlot = latestSlot;
-                latestSlot = -1;
-                encodingSlot = encSlot;
-                meta = slotMeta[encSlot];
+            for (int i = 0; i < NvencSession::kAsyncDepth; ++i) {
+                if (!ticketInUse[i]) { ticket = i; break; }
             }
         }
 
-        if (encSlot >= 0) {
-            bool wantIdr = firstFrame || g_force_idr.exchange(false);
-            firstFrame = false;
-
-            int64_t te0 = now_us();
-            bool outKey = false;
-            bool okEnc = enc.encode_slot(encSlot, (uint64_t)meta.ptsMs * 1000ULL, wantIdr, auBuf, outKey);
-            int64_t te1 = now_us();
-
+        if (ticket >= 0) {
+            int encSlot = -1;
+            RawFrameMeta meta{};
             {
-                std::lock_guard<std::mutex> lk(rawMtx);
-                encodingSlot = -1;
+                std::unique_lock<std::mutex> lk(rawMtx);
+                rawCv.wait_for(lk, std::chrono::milliseconds(40), [&]() {
+                    return latestSlot != -1 || g_stop.load() || g_pending_bitrate.load() > 0;
+                });
+                if (g_stop.load()) break;
+                if (latestSlot != -1) {
+                    encSlot = latestSlot;
+                    latestSlot = -1;
+                    slotInFlight[encSlot] = true;
+                    meta = slotMeta[encSlot];
+                }
             }
 
-            if (okEnc) {
-                consecEncodeFails = 0;
-                ++statEnc;
-                double encMs = (double)(te1 - te0) / 1000.0;
-                statEncSumMs += encMs;
-                if (encMs > statEncMaxMs) statEncMaxMs = encMs;
-                if (outKey) {
-                    int64_t reqUs = g_idr_req_us.exchange(0);
-                    if (reqUs > 0 && te1 > reqUs) {
-                        lastIdrMs = (double)(te1 - reqUs) / 1000.0;
-                    }
-                }
-                EncodedAuPacket pkt;
-                pkt.data.swap(auBuf);
-                auBuf.reserve(262144);
-                pkt.flags = (uint8_t)((outKey ? 1 : 0) | (meta.isFresh ? 2 : 0));
-                pkt.ptsMs = meta.ptsMs;
-                pkt.cap10 = (uint16_t)std::min<int64_t>(65535, meta.capUs / 10);
-                pkt.enc10 = (uint16_t)std::min<int64_t>(65535, (te1 - te0) / 10);
-                pkt.isKey = outKey;
+            if (encSlot >= 0) {
+                bool wantIdr = firstFrame || g_force_idr.exchange(false);
+                firstFrame = false;
 
-                int droppedOutNow = 0;
-                {
-                    std::lock_guard<std::mutex> olk(outMtx);
-                    if (outQueue.size() >= kMaxOutQueue) {
-                        if (outKey) {
-                            droppedOutNow = (int)outQueue.size();
-                            outQueue.clear();
-                            outQueue.push_back(std::move(pkt));
-                        } else {
-                            // Output pipe backpressured -> flush stale compressed backlog and trigger clean IDR recovery!
-                            droppedOutNow = (int)outQueue.size() + 1;
-                            outQueue.clear();
-                            g_force_idr.store(true);
-                        }
-                    } else {
-                        outQueue.push_back(std::move(pkt));
+                int64_t ts0 = now_us();
+                NV_ENC_INPUT_PTR mapped = nullptr;
+                std::string serr;
+                bool okSub = enc.submit_slot(encSlot, ticket, (uint64_t)meta.ptsMs * 1000ULL, wantIdr, mapped, serr);
+                if (okSub) {
+                    consecEncodeFails = 0;
+                    {
+                        std::lock_guard<std::mutex> alk(asyncMtx);
+                        ticketInUse[ticket] = true;
+                        inFlightQueue.push_back(InFlightJob{encSlot, ticket, mapped, meta, ts0});
                     }
-                }
-                if (droppedOutNow > 0) {
-                    std::lock_guard<std::mutex> slk(statMtx);
-                    statOutDropped += droppedOutNow;
-                }
-                outCv.notify_one();
-            } else {
-                ++consecEncodeFails;
-                ++statEncFails;
-                if (!enc.lastErr.empty()) statLastEncErr = enc.lastErr;
-                if (consecEncodeFails >= 30) {
-                    emit_error(std::string("NVENC encode failed 30 consecutive frames: ") + (statLastEncErr.empty() ? "unknown" : statLastEncErr));
-                    g_stop.store(true);
-                    break;
+                    asyncCv.notify_one();
+                } else {
+                    {
+                        std::lock_guard<std::mutex> lk(rawMtx);
+                        slotInFlight[encSlot] = false;
+                    }
+                    ++consecEncodeFails;
+                    {
+                        std::lock_guard<std::mutex> slk(statMtx);
+                        ++statEncFails;
+                        if (!serr.empty()) statLastEncErr = serr;
+                    }
+                    if (consecEncodeFails >= 30) {
+                        emit_error(std::string("NVENC submit failed 30 consecutive frames: ") + (serr.empty() ? "unknown" : serr));
+                        g_stop.store(true);
+                        break;
+                    }
                 }
             }
         }
@@ -1311,7 +2040,9 @@ int main(int argc, char** argv) {
         if (now - statStartUs >= 1000000LL) {
             double dt = (double)(now - statStartUs) / 1000000.0;
             int snapFresh = 0, snapRep = 0, snapCapCnt = 0, snapRawDrop = 0, snapOutDrop = 0;
-            double snapCapSum = 0.0, snapCapMax = 0.0;
+            int snapEnc = 0, snapEncFails = 0;
+            double snapCapSum = 0.0, snapCapMax = 0.0, snapEncSum = 0.0, snapEncMax = 0.0, snapIdrMs = 0.0;
+            std::string snapErr;
             {
                 std::lock_guard<std::mutex> slk(statMtx);
                 snapFresh = statFresh; statFresh = 0;
@@ -1321,41 +2052,54 @@ int main(int argc, char** argv) {
                 snapCapMax = statCapMaxMs; statCapMaxMs = 0.0;
                 snapRawDrop = statRawDropped; statRawDropped = 0;
                 snapOutDrop = statOutDropped; statOutDropped = 0;
+                snapEnc = statEnc; statEnc = 0;
+                snapEncFails = statEncFails; statEncFails = 0;
+                snapEncSum = statEncSumMs; statEncSumMs = 0.0;
+                snapEncMax = statEncMaxMs; statEncMaxMs = 0.0;
+                snapIdrMs = lastIdrMs;
+                snapErr = statLastEncErr; statLastEncErr.clear();
             }
+            uint64_t curUdp = g_udp.udpPacketsSent.load();
+            uint64_t udpDelta = curUdp - prevUdpPkts;
+            prevUdpPkts = curUdp;
             double capAvgMs = snapCapCnt > 0 ? (snapCapSum / (double)snapCapCnt) : 0.0;
-            double encAvgMs = statEnc > 0 ? (statEncSumMs / (double)statEnc) : 0.0;
-            char buf[768];
+            double encAvgMs = snapEnc > 0 ? (snapEncSum / (double)snapEnc) : 0.0;
+            char buf[896];
             std::snprintf(
                 buf, sizeof(buf),
-                "{\"type\":\"stats\",\"pipeline\":\"async_3stage\",\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
+                "{\"type\":\"stats\",\"pipeline\":\"async_4stage_native_udp\",\"nvenc_async\":%s,\"udp_active\":%s,"
+                "\"udp_pkts\":%llu,\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
                 "\"cap_ms_avg\":%.2f,\"cap_ms_max\":%.2f,\"enc_ms_avg\":%.2f,\"enc_ms_max\":%.2f,"
                 "\"raw_dropped\":%d,\"out_dropped\":%d,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s,"
                 "\"enc_fails\":%d,\"last_enc_err\":\"%s\"}",
-                snapFresh / dt, snapRep / dt, statEnc / dt,
-                capAvgMs, snapCapMax, encAvgMs, statEncMaxMs,
-                snapRawDrop, snapOutDrop, lastIdrMs,
+                enc.asyncMode ? "true" : "false",
+                g_udp.peerConnected.load() ? "true" : "false",
+                (unsigned long long)udpDelta,
+                snapFresh / dt, snapRep / dt, snapEnc / dt,
+                capAvgMs, snapCapMax, encAvgMs, snapEncMax,
+                snapRawDrop, snapOutDrop, snapIdrMs,
                 curZeroCopy.load() ? "true" : "false",
-                statEncFails,
-                json_escape(statLastEncErr).c_str()
+                snapEncFails,
+                json_escape(snapErr).c_str()
             );
             emit_json(buf);
             statStartUs = now;
-            statEnc = statEncFails = 0;
-            statLastEncErr.clear();
-            statEncSumMs = statEncMaxMs = 0.0;
         }
     }
 
     g_stop.store(true);
-    rawCv.notify_all();
-    outCv.notify_all();
+    notify_pipeline_wake();
+    g_udp.stop();
     if (capThread.joinable()) capThread.join();
-    if (outThread.joinable()) outThread.join();
+    if (lockThread.joinable()) lockThread.join();
+    if (netThread.joinable()) netThread.join();
     g_raw_cv_ptr = nullptr;
+    g_async_cv_ptr = nullptr;
     g_out_cv_ptr = nullptr;
     enc.close();
     wgcCap.close();
     if (ctrlThread.joinable()) ctrlThread.detach();
     timeEndPeriod(1);
+    WSACleanup();
     return 0;
 }

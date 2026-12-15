@@ -515,6 +515,103 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
     cur_kbps = kbps
     cap_mode = 'd3d11_zero_copy' if wk.zero_copy else 'd3d11_cross_adapter'
     ran_ok = False
+    st_lock = threading.Lock()
+
+    def _emit_status_tick():
+        nonlocal last_st, pkts_out, max_send_ms, cur_kbps
+        with st_lock:
+            now = time.monotonic()
+            if now - last_st < 0.95:
+                return
+            st = wk.latest_stats()
+            sys_res = res_sampler.sample()
+            get_v_ms = state.get('_get_player_send_ms')
+            eff_ms = max_send_ms
+            if callable(get_v_ms):
+                try:
+                    v_ms = float(get_v_ms() or 0.0)
+                    if v_ms > eff_ms:
+                        eff_ms = round(v_ms, 2)
+                except Exception:
+                    pass
+            enc_fps_val = round(float(st.get('enc_fps') or pkts_out), 1)
+            cap_avg_val = round(float(st.get('cap_ms_avg') if st.get('cap_ms_avg') is not None else 0.0), 2)
+            cap_max_val = round(float(st.get('cap_ms_max') or 0.0), 2)
+            enc_avg_val = round(float(st.get('enc_ms_avg') if st.get('enc_ms_avg') is not None else 0.0), 2)
+            enc_max_val = round(float(st.get('enc_ms_max') or 0.0), 2)
+            raw_drop_val = int(st.get('raw_dropped') or 0)
+            out_drop_val = int(st.get('out_dropped') or 0)
+            new_kbps, abr_reason = abr.evaluate(
+                eff_send_ms=eff_ms,
+                enc_fps=enc_fps_val,
+                enc_ms_max=enc_max_val,
+                raw_dropped=raw_drop_val,
+                out_dropped=out_drop_val,
+            )
+            if new_kbps is not None and new_kbps != cur_kbps:
+                if wk.reconfigure_bitrate(new_kbps):
+                    cur_kbps = new_kbps
+            status = {
+                'type': 'stream_status',
+                'target': target,
+                'codec': wk.active_codec,
+                'backend': wk.backend,
+                'pipeline': str(st.get('pipeline') or 'async_4stage_native_udp'),
+                'nvenc_async': bool(st.get('nvenc_async', wk.nvenc_async)),
+                'udp_active': bool(st.get('udp_active', wk.udp_active)),
+                'udp_pkts': int(st.get('udp_pkts') or 0),
+                'quality': quality,
+                'fps': fps,
+                'enc_fps': enc_fps_val,
+                'enc_in_fps': enc_fps_val,
+                'fresh_cap_fps': round(float(st.get('fresh_fps') or 0.0), 1),
+                'repeat_fps': round(float(st.get('rep_fps') or 0.0), 1),
+                'gdi_pct': 0.0,
+                'cap_ms_avg': cap_avg_val,
+                'cap_ms_max': cap_max_val,
+                'enc_ms_avg': enc_avg_val,
+                'enc_ms_max': enc_max_val,
+                'raw_dropped': raw_drop_val,
+                'out_dropped': out_drop_val,
+                'max_send_ms': round(max_send_ms, 2),
+                'hub_send_ms_max': round(max_send_ms, 2),
+                'effective_player_send_ms': round(eff_ms, 2),
+                'idr_req_to_out_ms': round(float(st.get('idr_req_to_out_ms') or wk.idr_req_to_out_ms), 2),
+                'cap_mode': cap_mode,
+                'zero_copy': wk.zero_copy,
+                'dxgi_err': '',
+                'dxgi_fails': 0,
+                'retries': 0,
+                'link': 'lan' if is_lan else 'wan',
+                'bitrate_kbps': cur_kbps,
+                'wan_scale': round(abr.scale, 2),
+                'abr_scale': round(abr.scale, 2),
+                'abr_reason': abr_reason,
+                'cpu_pct': sys_res['cpu_pct'],
+                'ram_pct': sys_res['ram_pct'],
+                'ram_avail_mb': sys_res['ram_avail_mb'],
+            }
+            if on_status:
+                on_status(status)
+            try:
+                send(json.dumps(status), opcode=1)
+            except Exception:
+                pass
+            last_st = now
+            pkts_out = 0
+            max_send_ms = 0.0
+
+    def _udp_status_ticker():
+        # Keeps 1 Hz telemetry + ABR ticking even when Native C++ UDP is bypassing stdout pipe 100%!
+        while not stop_local.wait(1.0):
+            if closed.is_set() or state['gen'] != gen:
+                return
+            if wk.udp_active:
+                _emit_status_tick()
+
+    st_thread = threading.Thread(target=_udp_status_ticker, daemon=True)
+    st_thread.start()
+
     try:
         for packet in wk.packets():
             if closed.is_set() or state['gen'] != gen:
@@ -523,89 +620,19 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
             t_s = time.perf_counter()
             send(packet, opcode=2)
             dt_ms = (time.perf_counter() - t_s) * 1000.0
-            pkts_out += 1
-            if dt_ms > max_send_ms:
-                max_send_ms = dt_ms
-            now = time.monotonic()
-            if now - last_st >= 1.0:
-                st = wk.latest_stats()
-                sys_res = res_sampler.sample()
-                get_v_ms = state.get('_get_player_send_ms')
-                eff_ms = max_send_ms
-                if callable(get_v_ms):
-                    try:
-                        v_ms = float(get_v_ms() or 0.0)
-                        if v_ms > eff_ms:
-                            eff_ms = round(v_ms, 2)
-                    except Exception:
-                        pass
-                enc_fps_val = round(float(st.get('enc_fps') or pkts_out), 1)
-                cap_avg_val = round(float(st.get('cap_ms_avg') if st.get('cap_ms_avg') is not None else 0.0), 2)
-                cap_max_val = round(float(st.get('cap_ms_max') or 0.0), 2)
-                enc_avg_val = round(float(st.get('enc_ms_avg') if st.get('enc_ms_avg') is not None else 0.0), 2)
-                enc_max_val = round(float(st.get('enc_ms_max') or 0.0), 2)
-                raw_drop_val = int(st.get('raw_dropped') or 0)
-                out_drop_val = int(st.get('out_dropped') or 0)
-                # Live LAN + WAN Adaptive Smoothness Engine via NVENC nvEncReconfigureEncoder (0 restarts!)
-                new_kbps, abr_reason = abr.evaluate(
-                    eff_send_ms=eff_ms,
-                    enc_fps=enc_fps_val,
-                    enc_ms_max=enc_max_val,
-                    raw_dropped=raw_drop_val,
-                    out_dropped=out_drop_val,
-                )
-                if new_kbps is not None and new_kbps != cur_kbps:
-                    if wk.reconfigure_bitrate(new_kbps):
-                        cur_kbps = new_kbps
-                status = {
-                    'type': 'stream_status',
-                    'target': target,
-                    'codec': wk.active_codec,
-                    'backend': wk.backend,
-                    'pipeline': str(st.get('pipeline') or 'async_3stage'),
-                    'quality': quality,
-                    'fps': fps,
-                    'enc_fps': enc_fps_val,
-                    'enc_in_fps': enc_fps_val,
-                    'fresh_cap_fps': round(float(st.get('fresh_fps') or 0.0), 1),
-                    'repeat_fps': round(float(st.get('rep_fps') or 0.0), 1),
-                    'gdi_pct': 0.0,
-                    'cap_ms_avg': cap_avg_val,
-                    'cap_ms_max': cap_max_val,
-                    'enc_ms_avg': enc_avg_val,
-                    'enc_ms_max': enc_max_val,
-                    'raw_dropped': raw_drop_val,
-                    'out_dropped': out_drop_val,
-                    'max_send_ms': round(max_send_ms, 2),
-                    'hub_send_ms_max': round(max_send_ms, 2),
-                    'effective_player_send_ms': round(eff_ms, 2),
-                    'idr_req_to_out_ms': round(float(st.get('idr_req_to_out_ms') or wk.idr_req_to_out_ms), 2),
-                    'cap_mode': cap_mode,
-                    'zero_copy': wk.zero_copy,
-                    'dxgi_err': '',
-                    'dxgi_fails': 0,
-                    'retries': 0,
-                    'link': 'lan' if is_lan else 'wan',
-                    'bitrate_kbps': cur_kbps,
-                    'wan_scale': round(abr.scale, 2),
-                    'abr_scale': round(abr.scale, 2),
-                    'abr_reason': abr_reason,
-                    'cpu_pct': sys_res['cpu_pct'],
-                    'ram_pct': sys_res['ram_pct'],
-                    'ram_avail_mb': sys_res['ram_avail_mb'],
-                }
-                if on_status:
-                    on_status(status)
-                send(json.dumps(status), opcode=1)
-                last_st = now
-                pkts_out = 0
-                max_send_ms = 0.0
+            with st_lock:
+                pkts_out += 1
+                if dt_ms > max_send_ms:
+                    max_send_ms = dt_ms
+            if time.monotonic() - last_st >= 1.0:
+                _emit_status_tick()
     except (OSError, ValueError):
         closed.set()
     finally:
         stop_local.set()
         wk.close()
         wt.join(timeout=0.3)
+        st_thread.join(timeout=0.3)
     return ran_ok
 
 
@@ -1234,8 +1261,27 @@ class VideoBroadcastHub:
             if ch is not None and ch.remove_subscriber(sub):
                 self._channels.pop(key, None)
 
+    def find_active_native_worker(self, target):
+        """Return (NativeNvencWorker, _SharedVideoChannel) for an already-running native C++ stream on target."""
+        tgt = str(target or '')
+        with self._lock:
+            channels = list(self._channels.values())
+        for ch in channels:
+            if ch.stop.is_set() or str(ch.key[0]) != tgt:
+                continue
+            with ch.lock:
+                enc = getattr(ch, '_active_encoder', None)
+            if enc is not None and bool(getattr(enc, 'native_udp', False)) and not getattr(enc, 'closed', True):
+                return enc, ch
+        return None, None
+
 
 _VIDEO_HUB = VideoBroadcastHub()
+
+
+def find_active_native_worker(target):
+    """Locate a live NativeNvencWorker with built-in C++ Winsock2 UDP support for target."""
+    return _VIDEO_HUB.find_active_native_worker(target)
 
 
 def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, encoder_factory, on_status=None, is_spectator=False, native_worker=None):

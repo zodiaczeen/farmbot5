@@ -7,6 +7,7 @@ Supervises `bin/farmbot7_nvenc.exe` behind an A/B switch:
 - Live bitrate reconfiguration via stdin JSON {"cmd":"bitrate","kbps":N}.
 - Emits the exact 5-byte [!BI key_flag, ts_ms] + Annex-B packet format expected by VideoBroadcastHub & Android APK.
 """
+import base64
 import json
 import os
 import struct
@@ -68,11 +69,21 @@ class NativeNvencWorker:
         self.adapter = ''
         self.cap_adapter = ''
         self.zero_copy = False
+        self.nvenc_async = False
+        self.native_udp = False
+        self.udp_active = False
+        self.udp_port = 0
+        self.udp_public_ip = ''
+        self.udp_public_port = 0
+        self.udp_error = ''
         self.last_error = ''
         self.idr_req_to_out_ms = 0.0
         self.closed = False
         self._lock = threading.Lock()
         self._ready_ev = threading.Event()
+        self._udp_ready_ev = threading.Event()
+        self._on_udp_ctrl = None
+        self._on_udp_closed = None
         self._last_idr_at = 0.0
         self._latest_stats = {}
 
@@ -129,19 +140,57 @@ class NativeNvencWorker:
                         self.adapter = str(msg.get('adapter') or '')
                         self.cap_adapter = str(msg.get('cap_adapter') or '')
                         self.zero_copy = bool(msg.get('zero_copy', False))
+                        self.nvenc_async = bool(msg.get('nvenc_async', False))
+                        self.native_udp = bool(msg.get('native_udp', False))
                     self._ready_ev.set()
                 elif mtype == 'stats':
                     with self._lock:
                         self._latest_stats = msg
                         self.idr_req_to_out_ms = float(msg.get('idr_req_to_out_ms') or self.idr_req_to_out_ms)
+                        self.udp_active = bool(msg.get('udp_active', False))
+                elif mtype == 'udp_ready':
+                    with self._lock:
+                        self.udp_port = int(msg.get('port') or 0)
+                        self.udp_public_ip = str(msg.get('public_ip') or '')
+                        self.udp_public_port = int(msg.get('public_port') or 0)
+                        self.udp_error = ''
+                    self._udp_ready_ev.set()
+                elif mtype == 'udp_error':
+                    with self._lock:
+                        self.udp_error = str(msg.get('error') or 'native_udp_error')
+                    self._udp_ready_ev.set()
+                elif mtype == 'udp_peer':
+                    with self._lock:
+                        self.udp_active = True
+                elif mtype == 'udp_closed':
+                    cb = None
+                    with self._lock:
+                        self.udp_active = False
+                        cb = self._on_udp_closed
+                    if callable(cb):
+                        try:
+                            cb(str(msg.get('reason') or 'closed'))
+                        except Exception:
+                            pass
+                elif mtype == 'udp_ctrl':
+                    cb = self._on_udp_ctrl
+                    if callable(cb):
+                        try:
+                            raw_b = base64.b64decode(str(msg.get('b64') or ''))
+                            parsed = json.loads(raw_b.decode('utf-8', errors='replace'))
+                            cb(int(msg.get('seq') or 0), parsed)
+                        except Exception:
+                            pass
                 elif mtype == 'error':
                     with self._lock:
                         self.last_error = str(msg.get('error') or 'Native worker error')
                     self._ready_ev.set()
+                    self._udp_ready_ev.set()
         except Exception:
             pass
         finally:
             self._ready_ev.set()
+            self._udp_ready_ev.set()
 
     def latest_stats(self):
         with self._lock:
@@ -175,6 +224,57 @@ class NativeNvencWorker:
         kbps = max(400, min(60000, int(kbps)))
         self.bitrate_kbps = kbps
         return self._send_cmd({'cmd': 'bitrate', 'kbps': kbps})
+
+    def start_native_udp(self, token_hex, punch_targets=None, port=0, is_lan=True,
+                         stream_info='', on_control=None, on_closed=None, timeout=2.5):
+        """Activate Complete Native C++ Winsock2 UDP + 64-bit XOR-FEC video delivery (0 Python video frames!)."""
+        if self.closed or not self.native_udp:
+            return {'ok': False, 'error': 'native_udp_unavailable'}
+        with self._lock:
+            self._udp_ready_ev.clear()
+            self.udp_port = 0
+            self.udp_public_ip = ''
+            self.udp_public_port = 0
+            self.udp_error = ''
+            self._on_udp_ctrl = on_control
+            self._on_udp_closed = on_closed
+        peers_csv = ','.join(f'{ip}:{int(p)}' for ip, p in (punch_targets or []) if ip and int(p or 0) > 0)
+        info_b64 = base64.b64encode((stream_info or '').encode('utf-8')).decode('ascii') if stream_info else ''
+        ok_cmd = self._send_cmd({
+            'cmd': 'udp_start',
+            'token': str(token_hex or ''),
+            'port': int(port or 0),
+            'lan': 1 if is_lan else 0,
+            'peers': peers_csv,
+            'info_b64': info_b64,
+        })
+        if not ok_cmd or not self._udp_ready_ev.wait(timeout=float(timeout)):
+            return {'ok': False, 'error': self.udp_error or 'native_udp_timeout'}
+        with self._lock:
+            if self.udp_error or self.udp_port <= 0:
+                return {'ok': False, 'error': self.udp_error or 'native_udp_bind_failed'}
+            return {
+                'ok': True,
+                'port': self.udp_port,
+                'public_ip': self.udp_public_ip,
+                'public_port': self.udp_public_port,
+            }
+
+    def stop_native_udp(self):
+        with self._lock:
+            self.udp_active = False
+            self._on_udp_ctrl = None
+            self._on_udp_closed = None
+        return self._send_cmd({'cmd': 'udp_stop'})
+
+    def send_udp_reply(self, obj):
+        if self.closed or not self.udp_active:
+            return False
+        try:
+            raw = json.dumps(obj).encode('utf-8')
+            return self._send_cmd({'cmd': 'udp_reply', 'b64': base64.b64encode(raw).decode('ascii')})
+        except Exception:
+            return False
 
     def _read_exact(self, n):
         buf = bytearray()

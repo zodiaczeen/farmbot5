@@ -743,24 +743,255 @@ class UdpP2pSession:
         self.manager._remove(self.session_id, self)
 
 
+class NativeCppUdpSession:
+    """Zero-Python video delivery session owned directly by farmbot7_nvenc.exe (Winsock2 UDP + 64-bit XOR-FEC)."""
+
+    def __init__(self, manager, session_id, ctrl, dev_key, perms, cfg, worker, channel):
+        self.manager = manager
+        self.session_id = session_id
+        self.ctrl = ctrl
+        self.dev_key = str(dev_key or 'client')
+        self.perms = dict(perms or {})
+        self.target = str(cfg.get('target') or 'monitor:0')
+        self.gaming = bool(cfg.get('gaming', False))
+        self.is_buddy_only = (
+            bool(self.perms.get('gaming_buddy'))
+            and not bool(self.perms.get('pc_control'))
+            and not bool(self.perms.get('admin'))
+        )
+        self.worker = worker
+        self.channel = channel
+        self.token = secrets.token_bytes(16)
+        self.token_hex = self.token.hex()
+        self.closed = threading.Event()
+        self._used_gamepad = False
+        self.prefer_lan = bool(cfg.get('prefer_lan') or cfg.get('client_is_lan', False))
+        self.bind_port = int(cfg.get('bind_port') or 0)
+        self.lan_ips = _get_local_ipv4s()
+        self.local_port = 0
+        self.public_ip = ''
+        self.public_port = 0
+
+        punch_targets = []
+        for ip_k, port_k in (('client_public_ip', 'client_public_port'), ('client_local_ip', 'client_local_port')):
+            cip = str(cfg.get(ip_k) or '').strip()
+            try:
+                cport = int(cfg.get(port_k) or 0)
+            except (TypeError, ValueError):
+                cport = 0
+            if cip and 1 <= cport <= 65535 and (cip, cport) not in punch_targets:
+                punch_targets.append((cip, cport))
+
+        res = self.worker.start_native_udp(
+            token_hex=self.token_hex,
+            punch_targets=punch_targets,
+            port=self.bind_port,
+            is_lan=self.prefer_lan,
+            stream_info=getattr(channel, 'info_json', '') or '',
+            on_control=self._on_control,
+            on_closed=self._on_udp_closed,
+            timeout=2.5,
+        )
+        if not res.get('ok'):
+            raise RuntimeError(res.get('error') or 'native_udp_start_failed')
+        self.local_port = int(res.get('port') or 0)
+        self.public_ip = str(res.get('public_ip') or '')
+        self.public_port = int(res.get('public_port') or 0)
+        try:
+            self.ctrl.gaming().register_rumble_sink(self.dev_key, self._on_rumble)
+        except Exception:
+            pass
+
+    def _on_rumble(self, large_m, small_m):
+        try:
+            self.worker.send_udp_reply({'type': 'rumble', 'large': large_m, 'small': small_m})
+        except Exception:
+            pass
+
+    def _on_udp_closed(self, _reason):
+        self.close()
+
+    def _on_control(self, ctrl_seq, msg):
+        if self.closed.is_set() or not isinstance(msg, dict):
+            return
+        mtype = msg.get('type')
+        rm = self.ctrl.gaming()
+        if mtype == 'gamepad':
+            if self.perms.get('gaming_buddy') or self.perms.get('pc_control') or self.perms.get('admin'):
+                self._used_gamepad = True
+                if 'seq' not in msg:
+                    msg['seq'] = ctrl_seq
+                try:
+                    rm.route_gamepad(self.dev_key, msg, is_admin=bool(self.perms.get('admin')))
+                except Exception:
+                    pass
+        elif not self.is_buddy_only:
+            if self.gaming and rm.active and rm.locked_no_touch:
+                if mtype != 'audio_route' or not (self.perms.get('admin') or self.perms.get('pc_control')):
+                    return
+            if self.target.startswith('monitor:') and not self.perms.get('pc_control'):
+                return
+            try:
+                with self.ctrl.input_lock:
+                    self.ctrl.session_stream_input(self, self.target, msg)
+            except Exception:
+                pass
+
+    def close(self):
+        if self.closed.is_set():
+            return
+        self.closed.set()
+        try:
+            self.worker.stop_native_udp()
+        except Exception:
+            pass
+        try:
+            self.ctrl.gaming().unregister_rumble_sink(self.dev_key, self._on_rumble)
+        except Exception:
+            pass
+        try:
+            self.ctrl.release_stream_input(self, release_mods=True)
+        except Exception:
+            pass
+        if self._used_gamepad:
+            try:
+                rm = self.ctrl.gaming()
+                rm.clear_device_seq(self.dev_key)
+                my_slot = rm.seat_for_device(self.dev_key)
+                if my_slot > 0 and getattr(rm, 'pool', None) is not None:
+                    rm.pool.reset_slot(my_slot)
+            except Exception:
+                pass
+        self.manager._remove(self.session_id, self)
+
+
+class RawUdpVmRelaySession:
+    """Zero-decode raw UDP datagram forwarder for unconfigured Default Switch LAN -> VM C++ UDP socket."""
+
+    def __init__(self, manager, session_id, vm_ip, vm_port, token_hex):
+        self.manager = manager
+        self.session_id = session_id
+        self.vm_addr = (str(vm_ip), int(vm_port))
+        self.token_hex = str(token_hex)
+        self.closed = threading.Event()
+        self.lan_ips = _get_local_ipv4s()
+        self.public_ip = ''
+        self.public_port = 0
+        self._peer_addr = None
+        self._last_rx = time.monotonic()
+
+        self.sock_ext = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock_ext.bind(('0.0.0.0', 0))
+        self.sock_vm = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock_vm.bind(('0.0.0.0', 0))
+        for s in (self.sock_ext, self.sock_vm):
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
+                s.settimeout(0.25)
+            except OSError:
+                pass
+        self.local_port = self.sock_ext.getsockname()[1]
+        self._t_ext = threading.Thread(target=self._pump_ext_to_vm, daemon=True)
+        self._t_vm = threading.Thread(target=self._pump_vm_to_ext, daemon=True)
+        self._t_ext.start()
+        self._t_vm.start()
+
+    def _pump_ext_to_vm(self):
+        while not self.closed.is_set():
+            if time.monotonic() - self._last_rx > 14.0:
+                break
+            try:
+                data, addr = self.sock_ext.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            self._last_rx = time.monotonic()
+            self._peer_addr = addr
+            try:
+                self.sock_vm.sendto(data, self.vm_addr)
+            except OSError:
+                break
+        self.close()
+
+    def _pump_vm_to_ext(self):
+        while not self.closed.is_set():
+            try:
+                data, _ = self.sock_vm.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            peer = self._peer_addr
+            if peer is not None:
+                try:
+                    self.sock_ext.sendto(data, peer)
+                except OSError:
+                    break
+        self.close()
+
+    def close(self):
+        if self.closed.is_set():
+            return
+        self.closed.set()
+        for s in (self.sock_ext, self.sock_vm):
+            try:
+                s.close()
+            except OSError:
+                pass
+        self.manager._remove(self.session_id, self)
+
+
 class UdpP2pManager:
-    """Tracks active Direct P2P UDP sessions on the PC host."""
+    """Tracks active Direct P2P UDP sessions on the PC host (prefers Native C++ Winsock2 engine)."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._sessions = {}
 
-    def create_offer(self, ctrl, dev_key, perms, cfg):
-        sid = secrets.token_hex(6)
-        sess = UdpP2pSession(self, sid, ctrl, dev_key, perms, cfg)
+    def _register_session(self, sid, sess):
         with self._lock:
-            # Keep at most 4 concurrent P2P sessions (close oldest if exceeded)
             if len(self._sessions) >= 4:
                 old_id = next(iter(self._sessions))
                 old = self._sessions.pop(old_id, None)
                 if old:
                     threading.Thread(target=old.close, daemon=True).start()
             self._sessions[sid] = sess
+
+    def create_raw_vm_relay(self, vm_ip, vm_port, token_hex):
+        sid = secrets.token_hex(6)
+        sess = RawUdpVmRelaySession(self, sid, vm_ip, vm_port, token_hex)
+        self._register_session(sid, sess)
+        return {
+            'ok': True,
+            'session_id': sid,
+            'token': sess.token_hex,
+            'host_public_ip': '',
+            'host_public_port': 0,
+            'host_lan_ips': sess.lan_ips,
+            'host_port': sess.local_port,
+            'transport_engine': 'native_cpp_udp_raw_relay',
+        }
+
+    def create_offer(self, ctrl, dev_key, perms, cfg):
+        sid = secrets.token_hex(6)
+        target = str(cfg.get('target') or 'monitor:0')
+        sess = None
+        engine = 'python_udp'
+        # Complete Native C++ Network Delivery: attach directly to live farmbot7_nvenc.exe when running!
+        if target.startswith(('monitor:', 'hwnd:')):
+            try:
+                import stream_runtime as _sr
+                wk, ch = _sr.find_active_native_worker(target)
+                if wk is not None and ch is not None:
+                    sess = NativeCppUdpSession(self, sid, ctrl, dev_key, perms, cfg, wk, ch)
+                    engine = 'native_cpp_udp'
+            except Exception:
+                sess = None
+        if sess is None:
+            sess = UdpP2pSession(self, sid, ctrl, dev_key, perms, cfg)
+        self._register_session(sid, sess)
         return {
             'ok': True,
             'session_id': sid,
@@ -769,6 +1000,7 @@ class UdpP2pManager:
             'host_public_port': sess.public_port,
             'host_lan_ips': sess.lan_ips,
             'host_port': sess.local_port,
+            'transport_engine': engine,
         }
 
     def close_session(self, session_id):
