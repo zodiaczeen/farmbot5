@@ -1022,6 +1022,7 @@ static std::atomic<bool> g_force_idr{false};
 static std::atomic<int64_t> g_idr_req_us{0};
 static std::atomic<int> g_pending_bitrate{0};
 static std::atomic<int> g_fec_group_size{4}; // Adaptive FEC: 0=off (lossless LAN), 2=high, 4=balanced, 6=light
+static std::atomic<int> g_udp_pacing_kbps{0}; // SCReAM/GCC dynamic token-bucket packet pacing rate (kbps)
 static std::condition_variable* g_raw_cv_ptr = nullptr;
 static std::condition_variable* g_async_cv_ptr = nullptr;
 static std::condition_variable* g_out_cv_ptr = nullptr;
@@ -1393,9 +1394,32 @@ struct NativeUdpTransport {
         }
         uint32_t fid = ++frameId;
         uint8_t flags = isKey ? 1 : 0;
-        const double bytesPerSec = (isLan ? 45000000.0 : 14000000.0) / 8.0;
+        const int cfgPaceKbps = g_udp_pacing_kbps.load();
+        const double paceBps = (cfgPaceKbps >= 1500)
+            ? ((double)cfgPaceKbps * 1000.0)
+            : (isLan ? 16000000.0 : 8000000.0);
+        const double bytesPerSec = paceBps / 8.0;
         const int64_t t0 = now_us();
+        const int64_t maxPaceDeadlineUs = t0 + (isKey ? 10000LL : 6000LL);
         size_t bytesPaced = 0;
+
+        auto pace_wait = [&](size_t sentBytes) {
+            bytesPaced += sentBytes;
+            if (chunkCnt <= 4) return;
+            double wantUs = ((double)bytesPaced / bytesPerSec) * 1000000.0;
+            int64_t nowU = now_us();
+            if (nowU >= maxPaceDeadlineUs) return;
+            double remUs = wantUs - (double)(nowU - t0);
+            if (remUs >= 1200.0) {
+                DWORD ms = (DWORD)std::min(2.0, (remUs - 300.0) / 1000.0);
+                if (ms > 0) Sleep(ms);
+            } else if (remUs >= 120.0) {
+                int64_t targetU = std::min(maxPaceDeadlineUs, t0 + (int64_t)wantUs);
+                while (now_us() < targetU) {
+                    SwitchToThread();
+                }
+            }
+        };
 
         uint8_t dgram[kHeaderLen + 14 + kMaxChunkData];
         dgram[0] = 'F'; dgram[1] = 'B'; dgram[2] = '6'; dgram[3] = 'U';
@@ -1420,15 +1444,7 @@ struct NativeUdpTransport {
             size_t pktLen = 24 + partLen;
             send_raw_to(dgram, pktLen, dst);
             ++udpPacketsSent;
-            bytesPaced += pktLen;
-            if (chunkCnt > 6) {
-                double wantUs = ((double)bytesPaced / bytesPerSec) * 1000000.0;
-                double actualUs = (double)(now_us() - t0);
-                if (wantUs - actualUs >= 250.0) {
-                    int sleepMs = (int)std::min(2.0, (wantUs - actualUs) / 1000.0);
-                    if (sleepMs > 0) Sleep((DWORD)sleepMs);
-                }
-            }
+            pace_wait(pktLen);
         }
 
         // Adaptive 64-bit word-aligned XOR Parity FEC (0=off on spotless LAN, 2..8 driven by receiver loss!)
@@ -1518,6 +1534,11 @@ static void stdin_control_thread() {
             int g = json_get_int(line, "group", 4);
             if (g == 0 || (g >= 2 && g <= 8)) {
                 g_fec_group_size.store(g);
+            }
+        } else if (line.find("\"pace\"") != std::string::npos) {
+            int pk = json_get_int(line, "pace_kbps", 0);
+            if (pk == 0 || (pk >= 1500 && pk <= 60000)) {
+                g_udp_pacing_kbps.store(pk);
             }
         }
         auto pos = line.find("\"kbps\"");

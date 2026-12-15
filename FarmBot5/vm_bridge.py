@@ -371,8 +371,17 @@ class VmGamingBridge:
                     }
                 return {'ok': True, 'already_running': True, 'ip': st['ip'], 'save_sync': sr, 'status': st}
             if st.get('state') == 'Off':
-                free_gb = self._host_free_ram_gb()
-                # Strictly preserve >= 1.5-2.5 GB free physical RAM for Host Windows + VS Code + DWM + Audio/Wi-Fi DPCs!
+                # Independent RamManagerAgent: safe one-shot pre-boot reclamation on idle background bloat apps
+                # so GPU-P static RAM can boot at 5-8 GB instead of starving at 3 GB!
+                _ram_agent = None
+                try:
+                    import resource_network_agent as _rna
+                    _ram_agent = _rna.get_orchestrator(auto_start=True).ram
+                    _prep = _ram_agent.prepare_for_vm_boot(min_target_free_gb=6.5)
+                    free_gb = float(_prep.get('after_gb') or self._host_free_ram_gb())
+                except Exception:
+                    free_gb = self._host_free_ram_gb()
+                # Strictly preserve >= 2.5 GB free physical RAM for Host Windows + DWM + Audio/Wi-Fi DPCs!
                 if free_gb < 3.0:
                     self._last_error = f'Not enough free host RAM ({free_gb:.1f} GB free; close a few browser tabs to reach >= 3.0 GB free)'
                     return {'ok': False, 'error': self._last_error, 'status': st}
@@ -383,17 +392,17 @@ class VmGamingBridge:
                 self._boot_save_baseline.clear()
                 self._last_error = ''
                 # Microsoft GPU-P requires STATIC RAM (DynamicMemoryEnabled=$false).
-                # Scale static VM RAM smoothly to available host headroom (VM uses its 12 GB NVMe pagefile for game overflow).
-                if free_gb >= 6.8:
-                    chosen_mb = 4096
-                elif free_gb >= 6.0:
+                # Scale static VM RAM smoothly up to 8 GB via RamManagerAgent (eliminating 3 GB Elden Ring paging!)
+                if _ram_agent is not None:
+                    chosen_mb = max(3072, int(_ram_agent.recommend_vm_ram_mb(free_gb) or 3072))
+                elif free_gb >= 8.5:
+                    chosen_mb = 6144
+                elif free_gb >= 6.8:
+                    chosen_mb = 4608
+                elif free_gb >= 5.5:
                     chosen_mb = 3584
-                elif free_gb >= 5.2:
-                    chosen_mb = 3072
-                elif free_gb >= 4.3:
-                    chosen_mb = 2560
                 else:
-                    chosen_mb = 2048
+                    chosen_mb = 3072
                 startup_bytes = int(chosen_mb) * 1024 * 1024
                 ps = (
                     f"Set-VM -Name '{self.vm_name}' -AutomaticStartAction Nothing -ErrorAction SilentlyContinue; "
@@ -420,6 +429,11 @@ class VmGamingBridge:
                 cur = self.status(force=True)
                 if cur.get('state') == 'Running' and cur.get('farmbot_ready'):
                     self._booting = False
+                    try:
+                        import resource_network_agent as _rna
+                        _rna.get_orchestrator(auto_start=True).ram.optimize_guest_vm_memory(self, boot_gen=self._boot_gen)
+                    except Exception:
+                        pass
                     sr = self._ensure_saves_imported(
                         game_hint=game_hint,
                         require_save_sync=require_save_sync,

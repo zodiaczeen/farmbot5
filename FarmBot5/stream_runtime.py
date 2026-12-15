@@ -614,6 +614,12 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
     base_q = state.setdefault('_base_quality', quality)
     abr = AdaptiveBitrateController(kbps, fps=fps, is_lan=is_lan, quality=quality, base_quality=base_q)
     state['_abr'] = abr
+    try:
+        import resource_network_agent as _rna
+        _agent_orch = _rna.get_orchestrator(auto_start=True)
+        _agent_orch.net.register_flow(target, base_kbps=kbps, is_lan=is_lan, worker=wk)
+    except Exception:
+        _agent_orch = None
     last_fec_group = abr.recommended_fec_group()
     res_sampler = _SystemResourceSampler()
     res_sampler.sample()  # prime baseline CPU tick counters
@@ -660,10 +666,38 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                 raw_dropped=raw_drop_val,
                 out_dropped=out_drop_val,
             )
+            net_dec = None
+            if _agent_orch is not None:
+                try:
+                    _agent_orch.ram.ingest_guest_ram(sys_res['ram_pct'], sys_res['ram_avail_mb'])
+                    rx_fb = getattr(abr, '_rx_fb', None) or {}
+                    net_dec = _agent_orch.net.observe(
+                        target,
+                        rtt_ms=rx_fb.get('rtt_ms', 0.0),
+                        loss_pct=rx_fb.get('loss_pct', 0.0),
+                        jitter_ms=rx_fb.get('jitter_ms', 0.0),
+                        fec_recovered=rx_fb.get('fec_recovered', 0),
+                        send_ms=eff_ms,
+                        queue_age_ms=rx_fb.get('queue_age_ms', 0.0),
+                        late_frames=rx_fb.get('late_frames', 0),
+                        base_kbps=kbps,
+                        is_lan=is_lan,
+                    )
+                    net_kbps = int(net_dec.get('target_kbps') or cur_kbps)
+                    cand_kbps = new_kbps if new_kbps is not None else cur_kbps
+                    if net_dec.get('state') in ('congested', 'queuing') and net_kbps < cand_kbps:
+                        new_kbps = net_kbps
+                        abr_reason = str(net_dec.get('reason') or abr_reason)
+                except Exception:
+                    net_dec = None
             if new_kbps is not None and new_kbps != cur_kbps:
                 if wk.reconfigure_bitrate(new_kbps):
                     cur_kbps = new_kbps
             want_fec = abr.recommended_fec_group()
+            if net_dec is not None:
+                nf = int(net_dec.get('fec_group') or 0)
+                if nf > 0 and (want_fec == 0 or nf < want_fec):
+                    want_fec = nf
             if want_fec != last_fec_group and callable(getattr(wk, 'reconfigure_fec', None)):
                 if wk.reconfigure_fec(want_fec):
                     last_fec_group = want_fec
@@ -714,6 +748,9 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                 'cpu_pct': sys_res['cpu_pct'],
                 'ram_pct': sys_res['ram_pct'],
                 'ram_avail_mb': sys_res['ram_avail_mb'],
+                'net_state': (net_dec or {}).get('state', 'steady'),
+                'pacing_kbps': int((net_dec or {}).get('pacing_kbps') or 0),
+                'qdelay_ms': float((net_dec or {}).get('qdelay_ms') or 0.0),
             }
             if on_status:
                 on_status(status)
@@ -754,6 +791,11 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
         closed.set()
     finally:
         stop_local.set()
+        if _agent_orch is not None:
+            try:
+                _agent_orch.net.unregister_flow(target)
+            except Exception:
+                pass
         wk.close()
         wt.join(timeout=0.3)
         st_thread.join(timeout=0.3)

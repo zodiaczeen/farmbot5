@@ -567,6 +567,63 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
         self.assertIn('def bind_udp_telemetry(self, run_id):', sr_src)
         self.assertIn('if len(self._udp_timeline) >= 1800:', sr_src)
 
+    def test_independent_ram_and_network_orchestrator_agent(self):
+        import resource_network_agent as rna
+
+        orch = rna.IndependentResourceNetworkOrchestrator()
+        orch.start()
+        try:
+            snap = orch.snapshot()
+            self.assertTrue(snap['ok'])
+            self.assertTrue(snap['ram_agent']['running'])
+            self.assertTrue(snap['network_agent']['running'])
+            self.assertIn('SCReAM', snap['network_agent']['algorithm'])
+
+            # 1. RAM recommender scales smoothly up to 8 GB without starving Elden Ring at 3 GB
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(2.5), 0)
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(5.5), 4096)
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(7.2), 5120)
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(8.5), 6144)
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(10.5), 8192)
+            # Protected processes must never be in reclaimable list
+            self.assertFalse(rna.PROTECTED_PROCS & rna.RECLAIMABLE_BG_PROCS)
+
+            # 2. SCReAM + GCC Trendline NetworkFlowAgent: dampens single Wi-Fi spike, cuts on sustained queue/loss, pushes C++ pacing
+            fake_wk = mock.MagicMock()
+            fake_wk.closed = False
+            fake_wk.set_udp_pacing.return_value = True
+            orch.net.register_flow('monitor:0', base_kbps=10000, is_lan=True, worker=fake_wk)
+            fake_wk.set_udp_pacing.assert_called_with(12500)
+
+            # Prime baseline min_rtt ~ 3ms
+            for _ in range(4):
+                d = orch.net.observe('monitor:0', rtt_ms=3.0, loss_pct=0.0, jitter_ms=1.5)
+            self.assertEqual(d['state'], 'steady')
+            self.assertEqual(d['fec_group'], 0)
+
+            # Sustained queuing delay + Wi-Fi packet loss -> reduces bitrate, tightens pacing, enables proactive FEC
+            for rtt in (25.0, 48.0, 75.0, 95.0):
+                d = orch.net.observe('monitor:0', rtt_ms=rtt, loss_pct=4.0, jitter_ms=22.0, fec_recovered=3)
+            self.assertIn(d['state'], ('congested', 'queuing'))
+            self.assertLess(d['target_kbps'], 10000)
+            self.assertLess(d['pacing_kbps'], 12500)
+            self.assertIn(d['fec_group'], (2, 4))
+            self.assertGreaterEqual(fake_wk.set_udp_pacing.call_count, 2)
+
+            # Clean recovery ramps smoothly back up
+            low_kb = d['target_kbps']
+            for _ in range(8):
+                d_rec = orch.net.observe('monitor:0', rtt_ms=3.5, loss_pct=0.0, jitter_ms=1.0, fec_recovered=0)
+            self.assertGreater(d_rec['target_kbps'], low_kb)
+        finally:
+            orch.stop()
+
+        # 3. C++ pacer handles dynamic pace_kbps without colliding with bitrate kbps
+        cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
+        self.assertIn('g_udp_pacing_kbps', cpp)
+        self.assertIn('"pace_kbps"', cpp)
+        self.assertIn('pace_wait(pktLen)', cpp)
+
 
 if __name__ == '__main__':
     unittest.main()

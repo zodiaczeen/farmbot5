@@ -233,6 +233,13 @@ class NativeNvencWorker:
             g = max(2, min(8, g))
         return self._send_cmd({'cmd': 'fec', 'group': g})
 
+    def set_udp_pacing(self, pace_kbps):
+        """Live token-bucket UDP packet pacing rate (kbps) to prevent keyframe micro-bursts on Wi-Fi."""
+        pk = int(pace_kbps or 0)
+        if pk != 0:
+            pk = max(1500, min(60000, pk))
+        return self._send_cmd({'cmd': 'pace', 'pace_kbps': pk})
+
     def has_native_udp_owner(self):
         with self._lock:
             return bool(self.udp_active or self._udp_owner is not None)
