@@ -162,7 +162,7 @@ class VmGamingBridge:
             gen = self._boot_gen
         base_dir = Path(__file__).resolve().parent
         pairs = [
-            (base_dir / 'native_worker' / 'farmbot7_nvenc.exe', r'C:\FarmBot5\native_worker\farmbot7_nvenc.exe', False),
+            (base_dir / 'bin' / 'farmbot7_nvenc.exe', r'C:\FarmBot5\bin\farmbot7_nvenc.exe', False),
             (base_dir / 'host.py', r'C:\FarmBot5\host.py', True),
             (base_dir / 'udp_p2p.py', r'C:\FarmBot5\udp_p2p.py', True),
             (base_dir / 'stream_runtime.py', r'C:\FarmBot5\stream_runtime.py', True),

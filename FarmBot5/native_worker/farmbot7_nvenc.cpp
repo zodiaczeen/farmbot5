@@ -1975,11 +1975,11 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            // 1. Strict target-FPS ceiling: never start the next capture sooner than (periodUs - 2ms)
+            // 1. Strict target-FPS ceiling: never start the next capture sooner than (periodUs - 500us)
             // after the previous emitted frame so total encode rate stays strictly <= targetFps (<= 60 Hz).
             int64_t nowBefore = now_us();
             if (lastEmitUs > 0 && !g_force_idr.load()) {
-                int64_t minNextCapUs = lastEmitUs + std::max<int64_t>(4000, periodUs - 2000);
+                int64_t minNextCapUs = lastEmitUs + std::max<int64_t>(4000, periodUs - 500);
                 if (nowBefore < minNextCapUs) {
                     sleep_us(minNextCapUs - nowBefore);
                     if (g_stop.load()) break;
