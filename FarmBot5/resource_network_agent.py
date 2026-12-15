@@ -516,7 +516,8 @@ class _FlowState:
             or float(queue_age_ms or 0.0) >= 40.0
         )
         heavy_loss = (loss > 0.0 and self.loss_ewma >= 2.5) or (loss >= 5.0)
-        mild_loss = (loss > 0.0 and self.loss_ewma >= 0.7) or (rec > 0.0 and self.fec_recov_ewma >= 1.5) or (int(late_frames or 0) >= 3)
+        # Never treat Android late_frames alone as network loss (a 35-45 FPS game on 60Hz always reports late_frames > 0!)
+        mild_loss = (loss > 0.0 and self.loss_ewma >= 0.7) or (rec > 0.0 and self.fec_recov_ewma >= 1.5)
 
         # 3. AIMD Rate Control with Wi-Fi Jitter Dampening (require 2 consecutive ticks for delay overuse)
         if heavy_loss:
@@ -564,7 +565,7 @@ class _FlowState:
             self.fec_group = 2  # 50% redundancy (1 parity per 2 data)
         elif self.loss_ewma >= 1.0 or self.fec_recov_ewma >= 2.0 or self.jitter_ewma >= 15.0:
             self.fec_group = 4  # 25% redundancy
-        elif self.loss_ewma >= 0.25 or self.fec_recov_ewma >= 0.5 or self.jitter_ewma >= 7.0 or self.qdelay_ms >= 14.0 or int(late_frames or 0) >= 2 or not self.is_lan:
+        elif self.loss_ewma >= 0.25 or self.fec_recov_ewma >= 0.5 or self.jitter_ewma >= 12.0 or self.qdelay_ms >= 18.0 or not self.is_lan:
             self.fec_group = 6  # ~17% light Wi-Fi shield
         else:
             self.fec_group = 0

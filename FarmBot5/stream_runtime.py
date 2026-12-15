@@ -451,11 +451,13 @@ class AdaptiveBitrateController:
                 if self.fec_clean_ticks >= 6:
                     self.fec_group = 0 if self.is_lan else 6
 
+        # NOTE: Do NOT treat rx_late (Android frame interval > 20.7ms on a 60Hz display) as network congestion!
+        # A 35-45 FPS game (e.g. Elden Ring) naturally produces 22-28ms intervals, which made rx_late=35/s
+        # falsely trigger receiver_congestion + drs_step_down (killing the C++ NVENC/UDP worker every 12s!).
         rx_bad = (
             rx_loss >= 1.5
-            or rx_jit >= (12.0 if self.is_lan else 22.0)
-            or rx_qage >= 35.0
-            or rx_late >= 4
+            or rx_jit >= (18.0 if self.is_lan else 26.0)
+            or rx_qage >= 45.0
             or rtt_inflated
         )
         net_hi_thresh = 35.0 if self.is_lan else 65.0
@@ -479,8 +481,9 @@ class AdaptiveBitrateController:
             self.enc_high_ticks = 0
             self.clean_ticks = 0
             self.drs_clean_ticks = 0
-            # Dynamic Resolution Scaling when already at bitrate floor and severe congestion persists
-            severe = (rx_loss >= 4.0) or (eff_send_ms >= (75.0 if self.is_lan else 120.0)) or (rx_late >= 8)
+            # Dynamic Resolution Scaling ONLY on WAN under real packet loss / send stall — NEVER kill & respawn
+            # the native C++ NVENC/UDP worker on LAN (killing farmbot7_nvenc.exe drops UDP and causes 3-5s freezes!).
+            severe = (not self.is_lan) and ((rx_loss >= 5.0) or (eff_send_ms >= 140.0))
             if severe and self.scale <= self.min_scale + 0.02 and self.quality in self.QUALITY_LADDER:
                 self.drs_bad_ticks += 1
                 idx = self.QUALITY_LADDER.index(self.quality)
@@ -522,7 +525,7 @@ class AdaptiveBitrateController:
 
         self.net_high_ticks = 0
         self.enc_high_ticks = 0
-        rx_ok = (rx is None) or (rx_loss < 0.5 and rx_jit < (8.0 if self.is_lan else 15.0) and rx_late <= 1)
+        rx_ok = (rx is None) or (rx_loss < 0.5 and rx_jit < (14.0 if self.is_lan else 20.0) and rx_qage < 30.0)
         # With smart duplicate-frame suppression, a 35 FPS game encodes 35 FPS cleanly (not overloaded!);
         # gate recovery on healthy encode latency when available instead of requiring 45+ FPS.
         enc_healthy = (enc_ms_avg < 15.0 and raw_dropped == 0) if enc_ms_avg > 0.0 else (enc_fps >= self.fps * 0.45 and raw_dropped == 0)

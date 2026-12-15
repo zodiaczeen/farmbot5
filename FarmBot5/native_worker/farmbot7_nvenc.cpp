@@ -2004,12 +2004,12 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // 2. Smart duplicate-frame keepalive gating (never exceeds 50ms freeze threshold!):
-            //    - Normal gameplay / static screen: 32ms (~31 FPS floor) -> 0 duplicates when game >= 31 FPS, <36ms on static!
-            //    - GPU/NVENC under pressure (enc_ms >= 18ms): stretch keepalive to 46ms (~22 FPS floor, stays < 50ms!).
+            // 2. Smart duplicate-frame keepalive gating (strictly keeps frame gaps < 40ms!):
+            //    - Normal gameplay / static screen: 25ms (~40 FPS floor) -> stays well below 50ms freeze threshold!
+            //    - GPU/NVENC under pressure (enc_ms >= 18ms): stretch keepalive to 36ms (~28 FPS floor).
             int64_t sinceEmitUs = (lastEmitUs > 0) ? (nowBefore - lastEmitUs) : (periodUs * 4);
             double encEwmaMs = gEncEwmaX10.load(std::memory_order_relaxed) / 10.0;
-            int64_t repeatGapUs = (encEwmaMs >= 18.0) ? 46000LL : 32000LL;
+            int64_t repeatGapUs = (encEwmaMs >= 18.0) ? 36000LL : 25000LL;
             int64_t remToRepeatUs = (lastEmitUs > 0) ? (repeatGapUs - sinceEmitUs) : 0LL;
 
             // Only wait the REMAINING budget until repeatGapUs (2..14ms) so AcquireNextFrame timeout

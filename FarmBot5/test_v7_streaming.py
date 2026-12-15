@@ -238,14 +238,21 @@ class TestPhase2AsyncNativeEngine(unittest.TestCase):
         self.assertLess(kb, 12000)
         self.assertEqual(reason, 'receiver_congestion')
         self.assertEqual(abr.recommended_fec_group(), 2)
-        # 3. Sustained severe congestion at bitrate floor -> Dynamic Resolution Scaling steps down 1080u -> 1080
+        # 3a. LAN must NEVER trigger DRS (killing C++ NVENC/UDP worker) or flag 38 FPS game late_frames as congestion
         abr.scale = abr.min_scale
+        for _ in range(5):
+            abr.ingest_receiver_feedback({'loss_pct': 0.0, 'fec_rec': 0, 'jitter_ms': 4.0, 'q_age_ms': 2.0, 'ren_fps': 38, 'late': 38, 'rtt_ms': 5.0})
+            _, r_lan = abr.evaluate(eff_send_ms=2.0, enc_fps=38.0, enc_ms_avg=10.0)
+            self.assertNotIn(r_lan, ('drs_step_down', 'receiver_congestion', 'receiver_pressure'))
+        # 3b. Sustained severe WAN packet loss at bitrate floor -> Dynamic Resolution Scaling steps down 1080u -> 1080
+        abr_wan = stream_runtime.AdaptiveBitrateController(3800, fps=60, is_lan=False, quality='1080u', base_quality='1080u')
+        abr_wan.scale = abr_wan.min_scale
         stepped_q = None
         for _ in range(4):
-            abr.ingest_receiver_feedback({'loss_pct': 5.0, 'fec_rec': 6, 'jitter_ms': 25.0, 'q_age_ms': 50.0, 'ren_fps': 42, 'late': 9, 'rtt_ms': 60.0})
-            _, r = abr.evaluate(eff_send_ms=2.0, enc_fps=58.0)
+            abr_wan.ingest_receiver_feedback({'loss_pct': 5.5, 'fec_rec': 6, 'jitter_ms': 28.0, 'q_age_ms': 50.0, 'ren_fps': 42, 'late': 9, 'rtt_ms': 120.0})
+            _, r = abr_wan.evaluate(eff_send_ms=2.0, enc_fps=58.0)
             if r == 'drs_step_down':
-                stepped_q = abr.recommended_quality()
+                stepped_q = abr_wan.recommended_quality()
         self.assertEqual(stepped_q, '1080')
 
     def test_vm_ping_forwards_to_vm_and_android_transport_handover_isolated(self):
