@@ -121,7 +121,11 @@ public class UdpP2pClient {
     }
 
     public void startAsync(String target, String quality, int fps, String codec, boolean gaming) {
-        new Thread(() -> runSession(target, quality, fps, codec, gaming), "FarmBot6-UdpP2P").start();
+        startAsync(target, quality, fps, codec, gaming, false, "");
+    }
+
+    public void startAsync(String target, String quality, int fps, String codec, boolean gaming, boolean preferLan, String runId) {
+        new Thread(() -> runSession(target, quality, fps, codec, gaming, preferLan, runId), "FarmBot7-UdpP2P").start();
     }
 
     public boolean sendControlJson(String jsonText) {
@@ -263,7 +267,7 @@ public class UdpP2pClient {
         return out;
     }
 
-    private void runSession(String target, String quality, int fps, String codec, boolean gaming) {
+    private void runSession(String target, String quality, int fps, String codec, boolean gaming, boolean preferLan, String runId) {
         try {
             DatagramSocket s = new DatagramSocket();
             s.setReceiveBufferSize(512 * 1024);
@@ -272,7 +276,7 @@ public class UdpP2pClient {
 
             String localIp = getLocalIpv4();
             int localPort = s.getLocalPort();
-            String[] stun = stunDiscover(s, rng);
+            String[] stun = preferLan ? new String[]{"", "0"} : stunDiscover(s, rng);
             if (closed.get()) return;
 
             JSONObject req = new JSONObject();
@@ -281,6 +285,8 @@ public class UdpP2pClient {
             req.put("fps", fps);
             req.put("codec", codec);
             req.put("gaming", gaming);
+            req.put("prefer_lan", preferLan);
+            if (runId != null && !runId.isEmpty()) req.put("run_id", runId);
             req.put("client_local_ip", localIp);
             req.put("client_local_port", localPort);
             req.put("client_public_ip", stun[0]);

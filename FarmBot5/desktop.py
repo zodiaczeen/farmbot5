@@ -252,11 +252,16 @@ class Shell(QMainWindow):
                     if Path(identity.get('engine_root', '')).resolve() != self.root:
                         raise RuntimeError('Existing host uses a different engine folder')
                     # Allow attaching cleanly whenever the running background host serves the SAME engine root
-                    # and is on the same or newer release (prevents thin desktop viewer from blocking newer host updates).
+                    # and is on the same or newer major release (prevents thin desktop viewer from blocking v7 host upgrades).
                     running_build = str(identity.get('build') or '')
                     local_build = str(_host_module().APK_VERSION_NAME or '')
-                    if running_build and local_build and running_build.split('.')[0] != local_build.split('.')[0]:
-                        raise RuntimeError('Existing host major version differs; restart background host')
+                    try:
+                        r_maj = int(running_build.split('.')[0]) if running_build else 0
+                        l_maj = int(local_build.split('.')[0]) if local_build else 0
+                    except ValueError:
+                        r_maj, l_maj = 0, 0
+                    if r_maj and l_maj and r_maj < l_maj:
+                        raise RuntimeError('Existing host major version is older; restart background host')
             except Exception:
                 attached = False
             if not attached:

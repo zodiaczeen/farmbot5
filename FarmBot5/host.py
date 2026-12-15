@@ -25,13 +25,13 @@ import zipfile
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 657
-APK_VERSION_NAME = '6.0.0-alpha58'
+APK_VERSION_CODE = 700
+APK_VERSION_NAME = '7.0.0-alpha1'
 _WOL_CACHE = None
 
 
@@ -4057,7 +4057,12 @@ class Handler(BaseHTTPRequestHandler):
                         return
                     try:
                         vm_q = u.query if 'target=' in (u.query or '') else ((u.query + '&' if u.query else '') + 'target=vm%3Agaming')
-                        ok_vm, err_vm = c.vm().proxy_websocket(self.connection, path, vm_q, self.headers)
+                        client_ip_vm = self.client_address[0] if self.client_address else ''
+                        is_proxied_vm = bool(self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For'))
+                        client_is_lan_vm = (not is_proxied_vm) and (client_ip_vm in ('127.0.0.1', '::1') or _is_private_ipv4(client_ip_vm))
+                        ok_vm, err_vm = c.vm().proxy_websocket(
+                            self.connection, path, vm_q, self.headers, client_is_lan=client_is_lan_vm
+                        )
                         if not ok_vm:
                             try:
                                 self.send(503, {'error': err_vm or 'Gaming VM unavailable'})
@@ -4728,17 +4733,22 @@ class Handler(BaseHTTPRequestHandler):
                     'pc_control': self.has_perm('pc_control'),
                     'gaming_buddy': self.has_perm('gaming_buddy'),
                 }
+                b = dict(b)
                 if perms['gaming_buddy'] and not perms['admin'] and not perms['pc_control']:
                     rm = c.gaming()
                     if not rm.active:
                         self.send(403, {'error': 'Waiting for Host to start Gaming Room'})
                         return
-                    b = dict(b)
                     b['target'] = rm.monitor
                     b['gaming'] = True
-                if str(b.get('target') or '') == 'vm:gaming':
-                    self.send(200, {'ok': False, 'error': 'vm:gaming uses zero-decode WebSocket proxy'})
-                    return
+                client_ip_p2p = (self.client_address[0] or '') if self.client_address else ''
+                hdr_proxied_p2p = bool(self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For'))
+                b['client_is_lan'] = (not hdr_proxied_p2p) and (
+                    client_ip_p2p in ('127.0.0.1', '::1', 'localhost')
+                    or client_ip_p2p.startswith(('192.168.', '10.', '172.16.', '172.17.', '172.18.', '172.19.',
+                                                 '172.20.', '172.21.', '172.22.', '172.23.', '172.24.', '172.25.',
+                                                 '172.26.', '172.27.', '172.28.', '172.29.', '172.30.', '172.31.'))
+                )
                 self.send(200, c.p2p().create_offer(c, dev_key, perms, b))
                 return
             if path == '/api/p2p/close':
@@ -5218,7 +5228,7 @@ class Handler(BaseHTTPRequestHandler):
                         vm_st = c.vm().status()
                         if vm_st.get('state') == 'Running' and vm_st.get('farmbot_ready'):
                             sid_rep = str(rec_payload.get('run_id') or rec_payload.get('session_id') or '').strip()
-                            qs_vm = urllib.parse.urlencode({'sid': sid_rep, 'target': 'monitor:0'})
+                            qs_vm = urlencode({'sid': sid_rep, 'target': 'monitor:0'})
                             code_t, raw_t, _ = c.vm().proxy_http('GET', f'/api/session-reports/host-telemetry?{qs_vm}', timeout=3.0, auto_boot=False)
                             if code_t == 200 and raw_t:
                                 vm_tel = json.loads(raw_t.decode('utf-8', errors='replace'))
@@ -5492,7 +5502,12 @@ class Handler(BaseHTTPRequestHandler):
                             pass
         client_ip = self.client_address[0] if self.client_address else ''
         is_proxied = bool(self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For'))
-        is_lan = (not is_proxied) and (client_ip in ('127.0.0.1', '::1') or _is_private_ipv4(client_ip))
+        peer_is_private = (client_ip in ('127.0.0.1', '::1') or _is_private_ipv4(client_ip))
+        proxy_link_hdr = (self.headers.get('X-FarmBot-Client-Link') or '').strip().lower()
+        if peer_is_private and proxy_link_hdr in ('lan', 'wan'):
+            is_lan = (proxy_link_hdr == 'lan') and (not is_proxied)
+        else:
+            is_lan = (not is_proxied) and peer_is_private
         is_gaming_ws = (q.get('gaming', ['0'])[0] == '1')
         is_buddy_only = (self.has_perm('gaming_buddy') and not self.has_perm('pc_control') and not self.has_perm('admin'))
         rm = c.gaming()
@@ -5882,9 +5897,18 @@ class Handler(BaseHTTPRequestHandler):
                         'enc': round(ef, 1) if has_ef else None,
                         'cap_ms': round(float(status.get('cap_ms_avg') or 0.0), 2),
                         'cap_max': round(cm_max, 2),
+                        'enc_ms': round(float(status.get('enc_ms_avg') or 0.0), 2),
+                        'enc_max': round(float(status.get('enc_ms_max') or 0.0), 2),
+                        'raw_drop': int(status.get('raw_dropped') or 0),
+                        'out_drop': int(status.get('out_dropped') or 0),
                         'ws_max': round(ws_wmax, 2),
                         'ovf': int(status.get('host_overflows') or 0),
                         'dxgi_fails': df_d,
+                        'cpu': round(float(status.get('cpu_pct') or 0.0), 1),
+                        'ram': round(float(status.get('ram_pct') or 0.0), 1),
+                        'ram_mb': int(status.get('ram_avail_mb') or 0),
+                        'kbps': int(status.get('bitrate_kbps') or 0),
+                        'abr': str(status.get('abr_reason') or ''),
                     })
                 status_tgt = str(status.get('target') or state['target'])
                 c.session_reports().record_host_metrics(

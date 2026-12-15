@@ -5,6 +5,7 @@ Bypasses Cloudflare Tunnel whenever NAT permits direct UDP hole-punching (cuttin
 from ~130-190ms down to ~35-65ms and eliminating TCP Head-of-Line freezes!).
 Falls back seamlessly to Dual-Socket Cloudflare WebSocket when campus firewalls block UDP.
 """
+import base64
 import hmac
 import json
 import secrets
@@ -12,6 +13,7 @@ import socket
 import struct
 import threading
 import time
+import urllib.parse
 
 MAGIC = b'FB6U'
 PKT_HELLO = 1
@@ -195,6 +197,152 @@ def _get_local_ipv4s():
     return ips
 
 
+class _VmWsClient:
+    """Minimal zero-dependency RFC 6455 WebSocket client for Host->VM in-memory vSwitch bridging."""
+
+    def __init__(self, host, port, path_and_query, auth_token='', is_lan=True, timeout=5.0):
+        self.sock = socket.create_connection((host, int(port)), timeout=timeout)
+        try:
+            self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        self._send_lock = threading.Lock()
+        self._rx_buf = bytearray()
+        self.closed = False
+        ws_key = base64.b64encode(secrets.token_bytes(16)).decode('ascii')
+        lines = [
+            f'GET {path_and_query} HTTP/1.1',
+            f'Host: {host}:{port}',
+            'Upgrade: websocket',
+            'Connection: Upgrade',
+            f'Sec-WebSocket-Key: {ws_key}',
+            'Sec-WebSocket-Version: 13',
+            f'X-FarmBot-Client-Link: {"lan" if is_lan else "wan"}',
+        ]
+        if auth_token:
+            lines.append(f'Authorization: Bearer {auth_token}')
+        req = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin1')
+        self.sock.sendall(req)
+        self.sock.settimeout(timeout)
+        hdr_buf = bytearray()
+        while b'\r\n\r\n' not in hdr_buf:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                self.close()
+                raise OSError('VM WebSocket closed during handshake')
+            hdr_buf.extend(chunk)
+            if len(hdr_buf) > 16384:
+                self.close()
+                raise OSError('VM WebSocket handshake headers too large')
+        sep = hdr_buf.index(b'\r\n\r\n')
+        status_line = hdr_buf[:sep].split(b'\r\n', 1)[0].decode('latin1', errors='replace')
+        if ' 101 ' not in status_line:
+            self.close()
+            raise OSError(f'VM WebSocket upgrade rejected: {status_line}')
+        self._rx_buf.extend(hdr_buf[sep + 4:])
+        self.sock.settimeout(0.25)
+
+    def _read_exact(self, n):
+        while len(self._rx_buf) < n:
+            chunk = self.sock.recv(max(4096, n - len(self._rx_buf)))
+            if not chunk:
+                return None
+            self._rx_buf.extend(chunk)
+        out = bytes(self._rx_buf[:n])
+        del self._rx_buf[:n]
+        return out
+
+    def recv_frame(self):
+        """Read next RFC 6455 frame; returns (opcode, payload) or (None, b'') on timeout, (0, b'') on close."""
+        if self.closed:
+            return 0, b''
+        try:
+            b2 = self._read_exact(2)
+        except socket.timeout:
+            return None, b''
+        except OSError:
+            return 0, b''
+        if b2 is None:
+            return 0, b''
+        opcode = b2[0] & 0x0F
+        masked = (b2[1] & 0x80) != 0
+        plen = b2[1] & 0x7F
+        try:
+            if plen == 126:
+                ext = self._read_exact(2)
+                if ext is None:
+                    return 0, b''
+                plen = struct.unpack('>H', ext)[0]
+            elif plen == 127:
+                ext = self._read_exact(8)
+                if ext is None:
+                    return 0, b''
+                plen = struct.unpack('>Q', ext)[0]
+            mask_key = self._read_exact(4) if masked else b''
+            if masked and mask_key is None:
+                return 0, b''
+            if plen > 16 * 1024 * 1024:
+                return 0, b''
+            payload = self._read_exact(plen) if plen > 0 else b''
+            if payload is None:
+                return 0, b''
+        except (socket.timeout, OSError):
+            return 0, b''
+        if masked and mask_key:
+            arr = bytearray(payload)
+            for i in range(len(arr)):
+                arr[i] ^= mask_key[i & 3]
+            payload = bytes(arr)
+        if opcode == 0x8:
+            return 0, b''
+        if opcode == 0x9:
+            self._send_frame(0xA, payload)
+            return None, b''
+        return opcode, payload
+
+    def _send_frame(self, opcode, payload):
+        if self.closed:
+            return False
+        data = payload if isinstance(payload, (bytes, bytearray)) else str(payload).encode('utf-8')
+        mask = secrets.token_bytes(4)
+        plen = len(data)
+        hdr = bytearray([0x80 | (opcode & 0x0F)])
+        if plen < 126:
+            hdr.append(0x80 | plen)
+        elif plen < 65536:
+            hdr.append(0x80 | 126)
+            hdr.extend(struct.pack('>H', plen))
+        else:
+            hdr.append(0x80 | 127)
+            hdr.extend(struct.pack('>Q', plen))
+        hdr.extend(mask)
+        masked = bytearray(plen)
+        for i in range(plen):
+            masked[i] = data[i] ^ mask[i & 3]
+        try:
+            with self._send_lock:
+                self.sock.sendall(bytes(hdr) + bytes(masked))
+            return True
+        except OSError:
+            return False
+
+    def send_text(self, text):
+        return self._send_frame(0x1, text.encode('utf-8') if isinstance(text, str) else text)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
 class UdpP2pSession:
     """One authenticated Direct UDP P2P streaming + unordered gamepad session."""
 
@@ -231,7 +379,11 @@ class UdpP2pSession:
         self._ctrl_seq = 0
         self._sub = None
         self._ch = None
+        self._vm_ws = None
+        self._vm_ctrl_ws = None
         self._stream_info = ''
+        self.run_id = str(cfg.get('run_id') or '').strip()
+        self.prefer_lan = bool(cfg.get('prefer_lan') or cfg.get('client_is_lan', False))
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind(('0.0.0.0', 0))
@@ -241,7 +393,11 @@ class UdpP2pSession:
         except OSError:
             pass
         self.local_port = self.sock.getsockname()[1]
-        self.public_ip, self.public_port = stun_discover(self.sock, timeout=0.55)
+        if self.prefer_lan:
+            # Skip 550ms public STUN round-trip on LAN so direct Wi-Fi UDP P2P attaches in <15ms!
+            self.public_ip, self.public_port = '', 0
+        else:
+            self.public_ip, self.public_port = stun_discover(self.sock, timeout=0.55)
         self.lan_ips = _get_local_ipv4s()
 
         # Candidate client endpoints to punch toward
@@ -331,6 +487,12 @@ class UdpP2pSession:
                         ch.request_keyframe()
                     except Exception:
                         pass
+                vm_ws = self._vm_ws
+                if vm_ws is not None:
+                    try:
+                        vm_ws.send_text('{"type":"req_kf"}')
+                    except Exception:
+                        pass
             elif ptype == PKT_CONTROL and len(body) >= 5:
                 with self._lock:
                     self.peer_addr = addr
@@ -340,6 +502,21 @@ class UdpP2pSession:
                 except ValueError:
                     continue
                 mtype = msg.get('type')
+                if mtype == 'room_ping':
+                    t1_ms = int(time.monotonic() * 1000.0)
+                    t2_ms = int(time.monotonic() * 1000.0)
+                    self._send_control_reply({'type': 'room_pong', 't': msg.get('t', 0), 't1': t1_ms, 't2': t2_ms})
+                    continue
+                if self.target == 'vm:gaming':
+                    vm_ctrl = self._vm_ctrl_ws
+                    if vm_ctrl is not None:
+                        if mtype == 'gamepad' and 'seq' not in msg:
+                            msg['seq'] = ctrl_seq
+                        try:
+                            vm_ctrl.send_text(json.dumps(msg))
+                        except Exception:
+                            pass
+                    continue
                 if mtype == 'gamepad':
                     if self.perms.get('gaming_buddy') or self.perms.get('pc_control') or self.perms.get('admin'):
                         self._used_gamepad = True
@@ -350,10 +527,6 @@ class UdpP2pSession:
                             rm.route_gamepad(self.dev_key, msg, is_admin=bool(self.perms.get('admin')))
                         except Exception:
                             pass
-                elif mtype == 'room_ping':
-                    t1_ms = int(time.monotonic() * 1000.0)
-                    t2_ms = int(time.monotonic() * 1000.0)
-                    self._send_control_reply({'type': 'room_pong', 't': msg.get('t', 0), 't1': t1_ms, 't2': t2_ms})
                 elif not self.is_buddy_only:
                     if self.gaming and rm.active and rm.locked_no_touch:
                         if mtype != 'audio_route' or not (self.perms.get('admin') or self.perms.get('pc_control')):
@@ -367,6 +540,111 @@ class UdpP2pSession:
                         pass
         self.close()
 
+    def _emit_encoded_packet(self, pkt, is_lan, on_oversize_kf=None):
+        """Split one framed [is_key(1B)][ts_ms(4B)][Annex-B AU] into XOR-FEC UDP datagrams with byte pacing."""
+        if not pkt or len(pkt) < 6:
+            return None
+        is_key = (pkt[0] == 1)
+        ts_ms = struct.unpack_from('>I', pkt, 1)[0]
+        au = pkt[5:]
+        self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
+        dgrams = encode_video_frame_packets(self.token_prefix, self._frame_id, is_key, ts_ms, au)
+        if not dgrams and au:
+            self._send_control_reply({'type': 'udp_oversize', 'frame_id': self._frame_id, 'bytes': len(au)})
+            if callable(on_oversize_kf):
+                try:
+                    on_oversize_kf()
+                except Exception:
+                    pass
+            return 'oversize'
+        t_send0 = time.perf_counter()
+        bytes_paced = 0
+        target_bps = 45_000_000.0 if is_lan else 14_000_000.0
+        bytes_per_sec = target_bps / 8.0
+        for dg in dgrams:
+            self._send_raw(dg)
+            bytes_paced += len(dg)
+            if len(dgrams) > 6:
+                want_elapsed = bytes_paced / bytes_per_sec
+                actual_elapsed = time.perf_counter() - t_send0
+                if want_elapsed - actual_elapsed >= 0.00025:
+                    time.sleep(min(0.002, want_elapsed - actual_elapsed))
+        return (time.perf_counter() - t_send0) * 1000.0
+
+    def _video_loop_vm(self, is_lan):
+        """FarmBot v7 zero-reencode VM -> Direct UDP P2P + XOR-FEC bridge over in-memory Hyper-V vSwitch."""
+        vm = self.ctrl.vm()
+        st = vm.status()
+        ip = st.get('ip') or ''
+        if not st.get('farmbot_ready') or not ip:
+            return
+        tok = vm._auth_token()
+        qs = urllib.parse.urlencode({
+            'target': 'monitor:0',
+            'quality': self.quality,
+            'fps': self.fps,
+            'codec': self.codec,
+            'gaming': '1' if self.gaming else '0',
+            'run_id': self.run_id or self.session_id,
+        })
+        ctrl_qs = urllib.parse.urlencode({
+            'target': 'monitor:0',
+            'mode': 'control',
+            'gaming': '1' if self.gaming else '0',
+        })
+        vm_ws = None
+        vm_ctrl = None
+        try:
+            vm_ws = _VmWsClient(ip, vm.vm_port, f'/ws/stream?{qs}', auth_token=tok, is_lan=is_lan, timeout=5.0)
+            self._vm_ws = vm_ws
+            try:
+                vm_ctrl = _VmWsClient(ip, vm.vm_port, f'/ws/stream?{ctrl_qs}', auth_token=tok, is_lan=is_lan, timeout=3.0)
+                self._vm_ctrl_ws = vm_ctrl
+            except OSError:
+                vm_ctrl = None
+            drop_until_key = False
+            while not self.closed.is_set():
+                op, payload = vm_ws.recv_frame()
+                if op == 0:
+                    break
+                if op is None:
+                    continue
+                if op == 0x1:
+                    txt = payload.decode('utf-8', errors='replace')
+                    try:
+                        obj = json.loads(txt)
+                    except ValueError:
+                        continue
+                    otype = obj.get('type')
+                    if otype == 'stream_info':
+                        self._stream_info = txt
+                        ack_body = self.token + txt.encode('utf-8')
+                        self._send_raw(build_packet(PKT_HELLO_ACK, self.token_prefix, ack_body))
+                    elif otype == 'stream_status':
+                        obj['target'] = 'vm:gaming'
+                        try:
+                            self.ctrl.record_stream_status(obj)
+                        except Exception:
+                            pass
+                elif op == 0x2 and len(payload) >= 6:
+                    is_key = (payload[0] == 1)
+                    if drop_until_key and not is_key:
+                        continue
+                    res = self._emit_encoded_packet(
+                        payload, is_lan,
+                        on_oversize_kf=lambda: vm_ws.send_text('{"type":"req_kf"}'),
+                    )
+                    drop_until_key = (res == 'oversize')
+        except OSError:
+            pass
+        finally:
+            self._vm_ws = None
+            self._vm_ctrl_ws = None
+            if vm_ws is not None:
+                vm_ws.close()
+            if vm_ctrl is not None:
+                vm_ctrl.close()
+
     def _video_loop(self):
         import h264_streamer as _h264
         import stream_runtime as _sr
@@ -376,6 +654,9 @@ class UdpP2pSession:
             peer_ip.startswith('172.') and len(peer_ip.split('.')) == 4
             and peer_ip.split('.')[1].isdigit() and 16 <= int(peer_ip.split('.')[1]) <= 31
         )
+        if self.target == 'vm:gaming':
+            self._video_loop_vm(is_lan)
+            return
         sub, ch = _sr.subscribe_shared_channel(
             self.ctrl,
             self.target,
@@ -404,38 +685,16 @@ class UdpP2pSession:
                 is_key = (pkt[0] == 1)
                 if drop_until_key and not is_key:
                     continue
-                ts_ms = struct.unpack_from('>I', pkt, 1)[0]
-                au = pkt[5:]
-                self._frame_id = (self._frame_id + 1) & 0xFFFFFFFF
-                dgrams = encode_video_frame_packets(self.token_prefix, self._frame_id, is_key, ts_ms, au)
-                if not dgrams and au:
-                    # N1: Oversize frame (>250 chunks): notify client, skip dependent P-frames, request fresh IDR!
+                res = self._emit_encoded_packet(pkt, is_lan, on_oversize_kf=ch.request_keyframe)
+                if res == 'oversize':
                     drop_until_key = True
-                    self._send_control_reply({'type': 'udp_oversize', 'frame_id': self._frame_id, 'bytes': len(au)})
-                    try:
-                        ch.request_keyframe()
-                    except Exception:
-                        pass
                     continue
                 drop_until_key = False
-                # N5: Byte-paced UDP burst smoothing (scales to bitrate instead of hardcoded 4-packet sleep!)
-                t_send0 = time.perf_counter()
-                bytes_paced = 0
-                target_bps = 45_000_000.0 if is_lan else 14_000_000.0  # bits/sec pacing ceiling
-                bytes_per_sec = target_bps / 8.0
-                for dg in dgrams:
-                    self._send_raw(dg)
-                    bytes_paced += len(dg)
-                    if len(dgrams) > 6:
-                        want_elapsed = bytes_paced / bytes_per_sec
-                        actual_elapsed = time.perf_counter() - t_send0
-                        if want_elapsed - actual_elapsed >= 0.00025:
-                            time.sleep(min(0.002, want_elapsed - actual_elapsed))
-                dt_udp_ms = (time.perf_counter() - t_send0) * 1000.0
-                try:
-                    sub.record_delivery(dt_udp_ms, sub.last_queue_age_ms)
-                except Exception:
-                    pass
+                if isinstance(res, float):
+                    try:
+                        sub.record_delivery(res, sub.last_queue_age_ms)
+                    except Exception:
+                        pass
         finally:
             try:
                 sub.close()
@@ -469,6 +728,14 @@ class UdpP2pSession:
                     rm.pool.reset_slot(my_slot)
             except Exception:
                 pass
+        for ws in (self._vm_ws, self._vm_ctrl_ws):
+            if ws is not None:
+                try:
+                    ws.close()
+                except Exception:
+                    pass
+        self._vm_ws = None
+        self._vm_ctrl_ws = None
         try:
             self.sock.close()
         except OSError:

@@ -56,6 +56,59 @@ def _enable_1ms_timer():
     _acquire_1ms_timer()
 
 
+class _SystemResourceSampler:
+    """Zero-dependency 1 Hz Windows CPU & RAM pressure sampler (<0.05ms per call)."""
+
+    def __init__(self):
+        self._prev_idle = 0
+        self._prev_kernel = 0
+        self._prev_user = 0
+
+    def sample(self):
+        out = {'cpu_pct': 0.0, 'ram_pct': 0.0, 'ram_avail_mb': 0}
+        if os.name != 'nt':
+            return out
+        try:
+            class _FILETIME(ctypes.Structure):
+                _fields_ = [('dwLowDateTime', ctypes.c_uint32), ('dwHighDateTime', ctypes.c_uint32)]
+
+            idle_ft, kern_ft, user_ft = _FILETIME(), _FILETIME(), _FILETIME()
+            if ctypes.windll.kernel32.GetSystemTimes(ctypes.byref(idle_ft), ctypes.byref(kern_ft), ctypes.byref(user_ft)):
+                idle = (idle_ft.dwHighDateTime << 32) | idle_ft.dwLowDateTime
+                kern = (kern_ft.dwHighDateTime << 32) | kern_ft.dwLowDateTime
+                user = (user_ft.dwHighDateTime << 32) | user_ft.dwLowDateTime
+                if self._prev_kernel or self._prev_user:
+                    d_idle = max(0, idle - self._prev_idle)
+                    d_sys = max(0, (kern - self._prev_kernel) + (user - self._prev_user))
+                    if d_sys > 0:
+                        out['cpu_pct'] = round(max(0.0, min(100.0, (1.0 - d_idle / float(d_sys)) * 100.0)), 1)
+                self._prev_idle, self._prev_kernel, self._prev_user = idle, kern, user
+        except Exception:
+            pass
+        try:
+            class _MEMSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ('dwLength', ctypes.c_uint32),
+                    ('dwMemoryLoad', ctypes.c_uint32),
+                    ('ullTotalPhys', ctypes.c_uint64),
+                    ('ullAvailPhys', ctypes.c_uint64),
+                    ('ullTotalPageFile', ctypes.c_uint64),
+                    ('ullAvailPageFile', ctypes.c_uint64),
+                    ('ullTotalVirtual', ctypes.c_uint64),
+                    ('ullAvailVirtual', ctypes.c_uint64),
+                    ('ullAvailExtendedVirtual', ctypes.c_uint64),
+                ]
+
+            ms = _MEMSTATUSEX()
+            ms.dwLength = ctypes.sizeof(_MEMSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                out['ram_pct'] = round(float(ms.dwMemoryLoad), 1)
+                out['ram_avail_mb'] = int(ms.ullAvailPhys // (1024 * 1024))
+        except Exception:
+            pass
+        return out
+
+
 class _OwnedBuf:
     """Ref-counted wrapper for pooled GDI buffers with explicit release ownership."""
 
@@ -292,6 +345,103 @@ def _adaptive_wan_bitrate(base_kbps, scale):
     return max(400, int(round(float(base_kbps) * max(0.35, min(1.0, float(scale))))))
 
 
+class AdaptiveBitrateController:
+    """FarmBot v7 Adaptive Smoothness Engine for both LAN and WAN.
+
+    Tracks network delivery congestion independently from GPU encoder overload:
+    - Network congestion (send delay spikes, output drops, queue overflows): steps bitrate down smoothly.
+    - Encoder overload (high encode time / raw frame drops while network is clear): flags encoder pressure
+      and trims bitrate conservatively without misattributing it to Wi-Fi/WAN.
+    - Sustained stability: gradually restores bitrate up to the configured ceiling.
+    """
+
+    def __init__(self, base_kbps, fps=60, is_lan=True, quality='1080'):
+        self.base_kbps = max(400, int(base_kbps))
+        self.fps = max(15, int(fps or 60))
+        self.is_lan = bool(is_lan)
+        self.quality = str(quality or '1080')
+        self.min_scale = 0.45 if self.is_lan else 0.38
+        self.scale = 1.0
+        self.cur_kbps = self.base_kbps
+        self.net_high_ticks = 0
+        self.enc_high_ticks = 0
+        self.clean_ticks = 0
+        self.last_reason = 'stable'
+        self.encoder_overloaded = False
+        self.network_congested = False
+
+    def target_kbps(self):
+        floor_kbps = 1200 if self.is_lan and self.quality != '360' else 400
+        return max(floor_kbps, int(round(self.base_kbps * max(self.min_scale, min(1.0, self.scale)))))
+
+    def evaluate(self, eff_send_ms, enc_fps, enc_ms_max=0.0, raw_dropped=0, out_dropped=0, queue_overflows=0):
+        """Evaluate one 1-second telemetry window. Returns (new_kbps_or_None, reason)."""
+        if self.quality == '360':
+            return None, 'fixed_360'
+        eff_send_ms = float(eff_send_ms or 0.0)
+        enc_fps = float(enc_fps or 0.0)
+        enc_ms_max = float(enc_ms_max or 0.0)
+        raw_dropped = int(raw_dropped or 0)
+        out_dropped = int(out_dropped or 0)
+        queue_overflows = int(queue_overflows or 0)
+
+        net_hi_thresh = 35.0 if self.is_lan else 65.0
+        net_ok_thresh = 16.0 if self.is_lan else 25.0
+        net_bad = (eff_send_ms >= net_hi_thresh) or (out_dropped >= 2) or (queue_overflows >= 1)
+        enc_bad = (not net_bad) and (enc_ms_max >= 28.0 or raw_dropped >= 6)
+
+        self.network_congested = net_bad
+        self.encoder_overloaded = enc_bad
+
+        if net_bad:
+            self.net_high_ticks += 1
+            self.enc_high_ticks = 0
+            self.clean_ticks = 0
+            if self.net_high_ticks >= 2 and self.scale > self.min_scale + 0.01:
+                step = 0.16 if self.is_lan else 0.18
+                self.scale = max(self.min_scale, round(self.scale - step, 2))
+                self.net_high_ticks = 0
+                new_kbps = self.target_kbps()
+                if new_kbps != self.cur_kbps:
+                    self.cur_kbps = new_kbps
+                    self.last_reason = 'network_congestion'
+                    return new_kbps, self.last_reason
+            return None, 'network_pressure'
+
+        if enc_bad:
+            self.enc_high_ticks += 1
+            self.net_high_ticks = 0
+            self.clean_ticks = 0
+            if self.enc_high_ticks >= 3 and self.scale > max(self.min_scale, 0.65):
+                self.scale = max(max(self.min_scale, 0.65), round(self.scale - 0.12, 2))
+                self.enc_high_ticks = 0
+                new_kbps = self.target_kbps()
+                if new_kbps != self.cur_kbps:
+                    self.cur_kbps = new_kbps
+                    self.last_reason = 'encoder_overload'
+                    return new_kbps, self.last_reason
+            return None, 'encoder_pressure'
+
+        self.net_high_ticks = 0
+        self.enc_high_ticks = 0
+        if eff_send_ms < net_ok_thresh and out_dropped == 0 and queue_overflows == 0 and enc_fps >= self.fps * 0.75:
+            if self.scale < 0.999:
+                self.clean_ticks += 1
+                need_clean = 5 if self.is_lan else 6
+                if self.clean_ticks >= need_clean:
+                    step_up = 0.15 if self.is_lan else 0.12
+                    self.scale = min(1.0, round(self.scale + step_up, 2))
+                    self.clean_ticks = 0
+                    new_kbps = self.target_kbps()
+                    if new_kbps != self.cur_kbps:
+                        self.cur_kbps = new_kbps
+                        self.last_reason = 'stability_recovery'
+                        return new_kbps, self.last_reason
+        else:
+            self.clean_ticks = 0
+        return None, 'stable'
+
+
 def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_lan, is_gaming, on_status=None):
     """FarmBot 7 Native C++ D3D11 + NVENC worker path (0 Python pixel copy, 0-restart IDR, live bitrate)."""
     import native_nvenc_encoder as _nne
@@ -359,9 +509,9 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
     last_st = time.monotonic()
     pkts_out = 0
     max_send_ms = 0.0
-    wan_scale = 1.0
-    wan_high = 0
-    wan_clean = 0
+    abr = AdaptiveBitrateController(kbps, fps=fps, is_lan=is_lan, quality=quality)
+    res_sampler = _SystemResourceSampler()
+    res_sampler.sample()  # prime baseline CPU tick counters
     cur_kbps = kbps
     cap_mode = 'd3d11_zero_copy' if wk.zero_copy else 'd3d11_cross_adapter'
     ran_ok = False
@@ -379,6 +529,7 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
             now = time.monotonic()
             if now - last_st >= 1.0:
                 st = wk.latest_stats()
+                sys_res = res_sampler.sample()
                 get_v_ms = state.get('_get_player_send_ms')
                 eff_ms = max_send_ms
                 if callable(get_v_ms):
@@ -388,21 +539,43 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                             eff_ms = round(v_ms, 2)
                     except Exception:
                         pass
+                enc_fps_val = round(float(st.get('enc_fps') or pkts_out), 1)
+                cap_avg_val = round(float(st.get('cap_ms_avg') if st.get('cap_ms_avg') is not None else 0.0), 2)
+                cap_max_val = round(float(st.get('cap_ms_max') or 0.0), 2)
+                enc_avg_val = round(float(st.get('enc_ms_avg') if st.get('enc_ms_avg') is not None else 0.0), 2)
+                enc_max_val = round(float(st.get('enc_ms_max') or 0.0), 2)
+                raw_drop_val = int(st.get('raw_dropped') or 0)
+                out_drop_val = int(st.get('out_dropped') or 0)
+                # Live LAN + WAN Adaptive Smoothness Engine via NVENC nvEncReconfigureEncoder (0 restarts!)
+                new_kbps, abr_reason = abr.evaluate(
+                    eff_send_ms=eff_ms,
+                    enc_fps=enc_fps_val,
+                    enc_ms_max=enc_max_val,
+                    raw_dropped=raw_drop_val,
+                    out_dropped=out_drop_val,
+                )
+                if new_kbps is not None and new_kbps != cur_kbps:
+                    if wk.reconfigure_bitrate(new_kbps):
+                        cur_kbps = new_kbps
                 status = {
                     'type': 'stream_status',
                     'target': target,
                     'codec': wk.active_codec,
                     'backend': wk.backend,
+                    'pipeline': str(st.get('pipeline') or 'async_3stage'),
                     'quality': quality,
                     'fps': fps,
-                    'enc_fps': round(float(st.get('enc_fps') or pkts_out), 1),
-                    'enc_in_fps': round(float(st.get('enc_fps') or pkts_out), 1),
+                    'enc_fps': enc_fps_val,
+                    'enc_in_fps': enc_fps_val,
                     'fresh_cap_fps': round(float(st.get('fresh_fps') or 0.0), 1),
                     'repeat_fps': round(float(st.get('rep_fps') or 0.0), 1),
                     'gdi_pct': 0.0,
-                    'cap_ms_avg': round(float(st.get('cap_ms_max') or 0.0), 2),
-                    'cap_ms_max': round(float(st.get('cap_ms_max') or 0.0), 2),
-                    'enc_ms_max': round(float(st.get('enc_ms_max') or 0.0), 2),
+                    'cap_ms_avg': cap_avg_val,
+                    'cap_ms_max': cap_max_val,
+                    'enc_ms_avg': enc_avg_val,
+                    'enc_ms_max': enc_max_val,
+                    'raw_dropped': raw_drop_val,
+                    'out_dropped': out_drop_val,
                     'max_send_ms': round(max_send_ms, 2),
                     'hub_send_ms_max': round(max_send_ms, 2),
                     'effective_player_send_ms': round(eff_ms, 2),
@@ -414,7 +587,12 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                     'retries': 0,
                     'link': 'lan' if is_lan else 'wan',
                     'bitrate_kbps': cur_kbps,
-                    'wan_scale': round(wan_scale, 2),
+                    'wan_scale': round(abr.scale, 2),
+                    'abr_scale': round(abr.scale, 2),
+                    'abr_reason': abr_reason,
+                    'cpu_pct': sys_res['cpu_pct'],
+                    'ram_pct': sys_res['ram_pct'],
+                    'ram_avail_mb': sys_res['ram_avail_mb'],
                 }
                 if on_status:
                     on_status(status)
@@ -422,27 +600,6 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                 last_st = now
                 pkts_out = 0
                 max_send_ms = 0.0
-                # Live WAN bitrate adaptation via NVENC nvEncReconfigureEncoder (0 restarts!)
-                if not is_lan and quality != '360':
-                    if eff_ms >= 65.0:
-                        wan_high += 1
-                        wan_clean = 0
-                        if wan_high >= 2 and wan_scale > 0.40:
-                            wan_scale = max(0.38, round(wan_scale - 0.18, 2))
-                            new_kbps = _adaptive_wan_bitrate(kbps, wan_scale)
-                            if new_kbps != cur_kbps and wk.reconfigure_bitrate(new_kbps):
-                                cur_kbps = new_kbps
-                            wan_high = 0
-                    elif eff_ms < 25.0:
-                        wan_high = 0
-                        if wan_scale < 1.0:
-                            wan_clean += 1
-                            if wan_clean >= 6:
-                                wan_scale = min(1.0, round(wan_scale + 0.15, 2))
-                                new_kbps = _adaptive_wan_bitrate(kbps, wan_scale)
-                                if new_kbps != cur_kbps and wk.reconfigure_bitrate(new_kbps):
-                                    cur_kbps = new_kbps
-                                wan_clean = 0
     except (OSError, ValueError):
         closed.set()
     finally:

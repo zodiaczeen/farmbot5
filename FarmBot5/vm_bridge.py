@@ -56,7 +56,7 @@ class VmGamingBridge:
         self._telemetry_sink = telemetry_sink
         self._active_run_id = ''
         self._last_backup_ref = ''
-        self._proxy_stats = {'tx_bytes': 0, 'rx_bytes': 0, 'write_stalls': 0, 'max_write_stall_ms': 0.0}
+        self._session_proxy_stats = {}
         self._lock = threading.RLock()
         self._boot_cond = threading.Condition(self._lock)
         self._boot_waiter_active = False
@@ -1267,9 +1267,46 @@ class VmGamingBridge:
         except Exception as exc:
             return 502, json.dumps({'ok': False, 'error': f'VM proxy error: {exc}'}).encode('utf-8'), 'application/json'
 
-    def proxy_websocket(self, client_sock, path, raw_query, req_headers):
+    def _get_or_create_proxy_bucket_unlocked(self, session_key):
+        key = str(session_key or '').strip() or '_unscoped'
+        bucket = self._session_proxy_stats.get(key)
+        if bucket is None:
+            if len(self._session_proxy_stats) >= 32:
+                oldest = next(iter(self._session_proxy_stats))
+                self._session_proxy_stats.pop(oldest, None)
+            bucket = {
+                'run_id': key,
+                'tx_bytes': 0,
+                'rx_bytes': 0,
+                'write_stalls': 0,
+                'max_write_stall_ms': 0.0,
+                'connections': 0,
+                'channels': {},
+            }
+            self._session_proxy_stats[key] = bucket
+        return bucket
+
+    def get_proxy_stats(self, run_id=''):
+        """Return an isolated copy of proxy stats for a specific run_id (never mixes sessions)."""
+        key = str(run_id or '').strip()
+        with self._lock:
+            b = self._session_proxy_stats.get(key) if key else None
+            if not b:
+                return {'run_id': key, 'tx_bytes': 0, 'rx_bytes': 0, 'write_stalls': 0, 'max_write_stall_ms': 0.0, 'connections': 0, 'channels': {}}
+            return {
+                'run_id': b['run_id'],
+                'tx_bytes': b['tx_bytes'],
+                'rx_bytes': b['rx_bytes'],
+                'write_stalls': b['write_stalls'],
+                'max_write_stall_ms': b['max_write_stall_ms'],
+                'connections': b['connections'],
+                'channels': {ck: dict(cv) for ck, cv in b['channels'].items()},
+            }
+
+    def proxy_websocket(self, client_sock, path, raw_query, req_headers, client_is_lan=None):
         """Zero-decode / zero-encode raw TCP WebSocket tunnel to VM's FarmBot5 (:8765).
         Rewrites target=vm:gaming -> target=monitor:0 (VM's RTX 3050 1080p60 Virtual Display).
+        Forwards true host client link classification (LAN vs WAN) so VM selects proper bitrate.
         """
         self.cancel_auto_shutdown()
         st = self.status()
@@ -1285,7 +1322,9 @@ class VmGamingBridge:
         qs = urllib.parse.parse_qsl(raw_query or '', keep_blank_values=True)
         new_qs = []
         ws_run_id = ''
-        is_video_ws = (path == '/ws/stream' and not any(k == 'mode' and v.lower() == 'control' for k, v in qs))
+        is_control_ws = any(k == 'mode' and v.lower() == 'control' for k, v in qs)
+        is_video_ws = (path == '/ws/stream' and not is_control_ws)
+        channel_name = 'audio' if path == '/ws/audio' else ('control' if is_control_ws else 'video')
         for k, v in qs:
             if k == 'token':
                 continue
@@ -1297,8 +1336,21 @@ class VmGamingBridge:
                 new_qs.append((k, v))
         if ws_run_id:
             self.set_active_run_id(ws_run_id)
+        conn_stats_key = ws_run_id or f'conn_{uuid.uuid4().hex[:10]}'
+        with self._lock:
+            bkt = self._get_or_create_proxy_bucket_unlocked(conn_stats_key)
+            bkt['connections'] += 1
+            ch = bkt['channels'].setdefault(channel_name, {'tx_bytes': 0, 'rx_bytes': 0, 'write_stalls': 0, 'max_write_stall_ms': 0.0, 'connections': 0})
+            ch['connections'] += 1
         tok = self._auth_token()
         vm_path = path + ('?' + urllib.parse.urlencode(new_qs) if new_qs else '')
+
+        # Preserve true LAN vs WAN classification across the Host->VM private vSwitch hop!
+        hdr_proxied = bool(req_headers.get('CF-Connecting-IP') or req_headers.get('X-Forwarded-For'))
+        if client_is_lan is None:
+            effective_is_lan = not hdr_proxied
+        else:
+            effective_is_lan = bool(client_is_lan) and (not hdr_proxied)
 
         vm_sock = socket.create_connection((ip, self.vm_port), timeout=6.0)
         try:
@@ -1316,6 +1368,12 @@ class VmGamingBridge:
                 hv = req_headers.get(hk)
                 if hv:
                     lines.append(f'{hk}: {hv}')
+            lines.append(f'X-FarmBot-Client-Link: {"lan" if effective_is_lan else "wan"}')
+            if not effective_is_lan:
+                for fwd_hk in ('CF-Connecting-IP', 'X-Forwarded-For'):
+                    fwd_hv = req_headers.get(fwd_hk)
+                    if fwd_hv:
+                        lines.append(f'{fwd_hk}: {fwd_hv}')
             if tok:
                 lines.append(f'Authorization: Bearer {tok}')
             handshake = ('\r\n'.join(lines) + '\r\n\r\n').encode('latin1', errors='ignore')
@@ -1329,7 +1387,8 @@ class VmGamingBridge:
             stop_ev = threading.Event()
 
             def _pump(src, dst, is_rx=False):
-                local_bytes = 0
+                pending_bytes = 0
+                field = 'rx_bytes' if is_rx else 'tx_bytes'
                 try:
                     while not stop_ev.is_set():
                         try:
@@ -1347,25 +1406,39 @@ class VmGamingBridge:
                         t_w0 = time.monotonic()
                         dst.sendall(chunk)
                         w_ms = (time.monotonic() - t_w0) * 1000.0
-                        local_bytes += len(chunk)
-                        if w_ms >= 150.0:
+                        pending_bytes += len(chunk)
+                        if pending_bytes >= 65536 or w_ms >= 150.0:
                             with self._lock:
-                                self._proxy_stats['write_stalls'] += 1
-                                if w_ms > self._proxy_stats['max_write_stall_ms']:
-                                    self._proxy_stats['max_write_stall_ms'] = round(w_ms, 2)
+                                b = self._get_or_create_proxy_bucket_unlocked(conn_stats_key)
+                                b[field] += pending_bytes
+                                c_b = b['channels'].setdefault(channel_name, {'tx_bytes': 0, 'rx_bytes': 0, 'write_stalls': 0, 'max_write_stall_ms': 0.0, 'connections': 1})
+                                c_b[field] += pending_bytes
+                                if w_ms >= 150.0:
+                                    b['write_stalls'] += 1
+                                    if w_ms > b['max_write_stall_ms']:
+                                        b['max_write_stall_ms'] = round(w_ms, 2)
+                                    c_b['write_stalls'] += 1
+                                    if w_ms > c_b['max_write_stall_ms']:
+                                        c_b['max_write_stall_ms'] = round(w_ms, 2)
+                            pending_bytes = 0
+                        if w_ms >= 150.0:
                             self._emit_event(
                                 'proxy_forward',
                                 'ws_write_stall',
                                 severity='warn',
                                 outcome='delayed',
                                 duration_ms=w_ms,
-                                details={'direction': 'vm_to_client' if is_rx else 'client_to_vm', 'chunk_bytes': len(chunk)},
+                                details={'run_id': ws_run_id, 'channel': channel_name, 'direction': 'vm_to_client' if is_rx else 'client_to_vm', 'chunk_bytes': len(chunk)},
                             )
                 except OSError:
                     pass
                 finally:
-                    with self._lock:
-                        self._proxy_stats['rx_bytes' if is_rx else 'tx_bytes'] += local_bytes
+                    if pending_bytes > 0:
+                        with self._lock:
+                            b = self._get_or_create_proxy_bucket_unlocked(conn_stats_key)
+                            b[field] += pending_bytes
+                            c_b = b['channels'].setdefault(channel_name, {'tx_bytes': 0, 'rx_bytes': 0, 'write_stalls': 0, 'max_write_stall_ms': 0.0, 'connections': 1})
+                            c_b[field] += pending_bytes
                     stop_ev.set()
                     for s in (src, dst):
                         try:
@@ -1414,9 +1487,8 @@ class VmGamingBridge:
                     hm = tel.get('host_metrics') or {}
                     htl = tel.get('host_timeline') or []
                     if hm or htl:
-                        with self._lock:
-                            hm_copy = dict(hm)
-                            hm_copy['proxy_stats'] = dict(self._proxy_stats)
+                        hm_copy = dict(hm)
+                        hm_copy['proxy_stats'] = self.get_proxy_stats(run_id)
                         sink.record_host_metrics(VM_TARGET_ID, hm_copy, session_id=run_id, timeline=htl)
                         sink.set_guest_telemetry_status(run_id, 'matched', 'live_checkpoint')
                         return True

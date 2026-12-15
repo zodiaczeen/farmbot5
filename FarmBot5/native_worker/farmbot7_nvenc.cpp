@@ -17,6 +17,7 @@
 #define _WIN32_WINNT 0x0A00
 #include <windows.h>
 #include <mmsystem.h>
+#include <d3d10.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
@@ -25,10 +26,12 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <io.h>
 #include <iostream>
@@ -237,7 +240,7 @@ struct NvencSession {
     int fps = 60;
     int bitrateKbps = 12000;
 
-    static constexpr int kRingSize = 3;
+    static constexpr int kRingSize = 4;
     ComPtr<ID3D11Texture2D> ringTex[kRingSize];
     NV_ENC_REGISTERED_PTR ringReg[kRingSize]{};
 
@@ -845,29 +848,42 @@ static std::atomic<bool> g_stop{false};
 static std::atomic<bool> g_force_idr{false};
 static std::atomic<int64_t> g_idr_req_us{0};
 static std::atomic<int> g_pending_bitrate{0};
+static std::condition_variable* g_raw_cv_ptr = nullptr;
+static std::condition_variable* g_out_cv_ptr = nullptr;
+
+static void notify_pipeline_wake() {
+    if (g_raw_cv_ptr) g_raw_cv_ptr->notify_all();
+    if (g_out_cv_ptr) g_out_cv_ptr->notify_all();
+}
 
 static void stdin_control_thread() {
     std::string line;
     while (!g_stop.load() && std::getline(std::cin, line)) {
         if (line.find("\"stop\"") != std::string::npos) {
             g_stop.store(true);
+            notify_pipeline_wake();
             break;
         }
         if (line.find("\"idr\"") != std::string::npos) {
             g_idr_req_us.store(now_us());
             g_force_idr.store(true);
+            notify_pipeline_wake();
         }
         auto pos = line.find("\"kbps\"");
         if (pos != std::string::npos) {
             auto colon = line.find(':', pos);
             if (colon != std::string::npos) {
                 int val = std::atoi(line.c_str() + colon + 1);
-                if (val >= 300 && val <= 60000) g_pending_bitrate.store(val);
+                if (val >= 300 && val <= 60000) {
+                    g_pending_bitrate.store(val);
+                    notify_pipeline_wake();
+                }
             }
         }
     }
     // EOF on stdin (parent closed pipe) -> clean exit!
     g_stop.store(true);
+    notify_pipeline_wake();
 }
 
 int main(int argc, char** argv) {
@@ -949,6 +965,12 @@ int main(int argc, char** argv) {
         return 4;
     }
 
+    // Enable D3D11 multithread protection so Capture Thread (rtxCtx) and Async NVENC Thread safely share rtxDev.
+    ComPtr<ID3D10Multithread> d3dMt;
+    if (SUCCEEDED(rtxDev.As(&d3dMt)) && d3dMt) {
+        d3dMt->SetMultithreadProtected(TRUE);
+    }
+
     GpuScaler scaler;
     scaler.init(rtxDev.Get());
 
@@ -996,7 +1018,7 @@ int main(int argc, char** argv) {
     std::string nvName = wide_to_utf8(nvDesc.Description);
     emit_json(
         std::string("{\"type\":\"ready\",\"backend\":\"") + backendName +
-        "\",\"codec\":\"" + (isHevc ? "hevc" : "h264") +
+        "\",\"pipeline\":\"async_3stage\",\"codec\":\"" + (isHevc ? "hevc" : "h264") +
         "\",\"adapter\":\"" + json_escape(nvName) +
         "\",\"cap_adapter\":\"" + json_escape(capAdapterLabel) +
         "\",\"capture_kind\":\"" + (useWgcWin ? "wgc_window" : "dxgi_monitor") +
@@ -1006,25 +1028,190 @@ int main(int argc, char** argv) {
         ",\"fps\":" + std::to_string(fps) + "}"
     );
 
-    // High-resolution WaitableTimer (0% CPU spin -> eliminates Control RTT starvation!)
-    HANDLE paceTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-    if (!paceTimer) paceTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+    // =========================================================================
+    // FarmBot v7 3-Stage Asynchronous GPU Pipeline:
+    //   Stage 1 (capThread):  DXGI/WGC -> Latest-Frame 4-Slot GPU Ring Buffer
+    //   Stage 2 (enc loop):   Async NVENC Encode + Live Bitrate Reconfig
+    //   Stage 3 (outThread):  Dedicated Bounded Packet Writer (never blocks GPU)
+    // =========================================================================
+    struct RawFrameMeta {
+        bool valid = false;
+        bool isFresh = false;
+        int64_t capUs = 0;
+        uint32_t ptsMs = 0;
+    };
+    struct EncodedAuPacket {
+        std::vector<uint8_t> data;
+        uint8_t flags = 0;
+        uint32_t ptsMs = 0;
+        uint16_t cap10 = 0;
+        uint16_t enc10 = 0;
+        bool isKey = false;
+    };
+
+    std::mutex rawMtx;
+    std::condition_variable rawCv;
+    int latestSlot = -1;
+    int encodingSlot = -1;
+    RawFrameMeta slotMeta[NvencSession::kRingSize];
+
+    static constexpr size_t kMaxOutQueue = 4;
+    std::mutex outMtx;
+    std::condition_variable outCv;
+    std::deque<EncodedAuPacket> outQueue;
+
+    std::mutex statMtx;
+    int statFresh = 0, statRep = 0, statCapCnt = 0, statRawDropped = 0;
+    double statCapSumMs = 0.0, statCapMaxMs = 0.0;
+    int statOutDropped = 0;
+    std::atomic<bool> curZeroCopy{isZeroCopy};
+
+    g_raw_cv_ptr = &rawCv;
+    g_out_cv_ptr = &outCv;
 
     std::thread ctrlThread(stdin_control_thread);
 
     const int64_t tStartUs = now_us();
     const int64_t periodUs = 1000000LL / (fps > 0 ? fps : 60);
-    int64_t nextTickUs = tStartUs;
-    uint32_t lastPtsMs = 0;
-    int ringIdx = 0;
-    int reattachFails = 0;
+
+    // Stage 3: Dedicated Output Writer Thread (isolates stdout/pipe backpressure from NVENC & DXGI!)
+    std::thread outThread([&]() {
+        while (true) {
+            EncodedAuPacket pkt;
+            {
+                std::unique_lock<std::mutex> lk(outMtx);
+                outCv.wait(lk, [&]() { return !outQueue.empty() || g_stop.load(); });
+                if (g_stop.load()) break;
+                pkt = std::move(outQueue.front());
+                outQueue.pop_front();
+            }
+            if (!write_au_packet(pkt.data.data(), (uint32_t)pkt.data.size(), pkt.flags, pkt.ptsMs, pkt.cap10, pkt.enc10)) {
+                g_stop.store(true);
+                rawCv.notify_all();
+                outCv.notify_all();
+                break;
+            }
+        }
+    });
+
+    // Stage 1: Independent DXGI/WGC GPU Capture Thread -> Latest-Frame GPU Ring Buffer
+    std::thread capThread([&]() {
+        HANDLE paceTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (!paceTimer) paceTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        int64_t nextTickUs = now_us();
+        uint32_t lastPtsMs = 0;
+        int lastCapSlot = 0;
+        int reattachFails = 0;
+        bool firstCap = true;
+
+        while (!g_stop.load()) {
+            int writeSlot = -1;
+            {
+                std::lock_guard<std::mutex> lk(rawMtx);
+                for (int k = 1; k <= NvencSession::kRingSize; ++k) {
+                    int cand = (lastCapSlot + k) % NvencSession::kRingSize;
+                    if (cand != encodingSlot && cand != latestSlot) {
+                        writeSlot = cand;
+                        break;
+                    }
+                }
+            }
+            if (writeSlot < 0) {
+                Sleep(1);
+                continue;
+            }
+
+            int64_t tc0 = now_us();
+            int grabRes = useWgcWin
+                ? wgcCap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height)
+                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, firstCap ? 100 : 1);
+            int64_t tc1 = now_us();
+
+            if (grabRes < 0) {
+                ++reattachFails;
+                if (reattachFails > 15) {
+                    emit_error(useWgcWin ? "WGC game window closed or lost" : "DXGI capture lost permanently");
+                    g_stop.store(true);
+                    rawCv.notify_all();
+                    outCv.notify_all();
+                    break;
+                }
+                Sleep(50);
+                if (!useWgcWin && cap.attach(rtxDev.Get(), rtxCtx.Get(), nvDesc.AdapterLuid, targetDevName)) {
+                    reattachFails = 0;
+                    curZeroCopy.store(cap.sameAdapter);
+                }
+                continue;
+            }
+            reattachFails = 0;
+            bool hasValid = useWgcWin ? wgcCap.hasValidFrame : cap.hasValidFrame;
+            if (!hasValid) {
+                Sleep(2);
+                continue;
+            }
+            firstCap = false;
+
+            // Submit D3D11 copy/scale commands before handing GPU texture slot to Async NVENC thread!
+            rtxCtx->Flush();
+            lastCapSlot = writeSlot;
+
+            bool isFresh = (grabRes == 1);
+            double capMs = (double)(tc1 - tc0) / 1000.0;
+            uint32_t ptsMs = (uint32_t)((tc1 - tStartUs) / 1000LL);
+            if (ptsMs <= lastPtsMs && lastPtsMs > 0) ptsMs = lastPtsMs + 1;
+            lastPtsMs = ptsMs;
+
+            int droppedNow = 0;
+            {
+                std::lock_guard<std::mutex> lk(rawMtx);
+                if (latestSlot != -1) {
+                    // Encoder was still busy -> discard obsolete unencoded raw GPU texture cleanly (0 latency buildup!)
+                    droppedNow = 1;
+                }
+                slotMeta[writeSlot].valid = true;
+                slotMeta[writeSlot].isFresh = isFresh;
+                slotMeta[writeSlot].capUs = tc1 - tc0;
+                slotMeta[writeSlot].ptsMs = ptsMs;
+                latestSlot = writeSlot;
+            }
+            {
+                std::lock_guard<std::mutex> slk(statMtx);
+                if (isFresh) ++statFresh; else ++statRep;
+                ++statCapCnt;
+                statCapSumMs += capMs;
+                if (capMs > statCapMaxMs) statCapMaxMs = capMs;
+                statRawDropped += droppedNow;
+            }
+            rawCv.notify_one();
+
+            nextTickUs += periodUs;
+            int64_t remUs = nextTickUs - now_us();
+            if (remUs < -periodUs * 2) {
+                nextTickUs = now_us();
+            } else if (remUs > 500) {
+                if (paceTimer) {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -remUs * 10LL;
+                    if (SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                        WaitForSingleObject(paceTimer, 50);
+                    } else {
+                        Sleep((DWORD)(remUs / 1000));
+                    }
+                } else {
+                    Sleep((DWORD)(remUs / 1000));
+                }
+            }
+        }
+        if (paceTimer) CloseHandle(paceTimer);
+    });
+
+    // Stage 2: Asynchronous NVENC Encoder Loop (consumes newest GPU surface slot independently)
     int consecEncodeFails = 0;
     bool firstFrame = true;
-
     int64_t statStartUs = tStartUs;
-    int statFresh = 0, statRep = 0, statEnc = 0, statEncFails = 0;
+    int statEnc = 0, statEncFails = 0;
     std::string statLastEncErr;
-    double statCapMaxMs = 0.0, statEncMaxMs = 0.0, lastIdrMs = 0.0;
+    double statEncSumMs = 0.0, statEncMaxMs = 0.0, lastIdrMs = 0.0;
     std::vector<uint8_t> auBuf;
     auBuf.reserve(262144);
 
@@ -1034,120 +1221,138 @@ int main(int argc, char** argv) {
             enc.reconfigure_bitrate(reqKbps, isLan);
         }
 
-        int64_t tc0 = now_us();
-        int grabRes = useWgcWin
-            ? wgcCap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[ringIdx].Get(), width, height)
-            : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[ringIdx].Get(), width, height, firstFrame ? 100 : 1);
-        int64_t tc1 = now_us();
-
-        if (grabRes < 0) {
-            ++reattachFails;
-            if (reattachFails > 15) {
-                emit_error(useWgcWin ? "WGC game window closed or lost" : "DXGI capture lost permanently");
-                break;
+        int encSlot = -1;
+        RawFrameMeta meta{};
+        {
+            std::unique_lock<std::mutex> lk(rawMtx);
+            rawCv.wait_for(lk, std::chrono::milliseconds(50), [&]() {
+                return latestSlot != -1 || g_stop.load() || g_pending_bitrate.load() > 0;
+            });
+            if (g_stop.load()) break;
+            if (latestSlot != -1) {
+                encSlot = latestSlot;
+                latestSlot = -1;
+                encodingSlot = encSlot;
+                meta = slotMeta[encSlot];
             }
-            Sleep(50);
-            if (!useWgcWin && cap.attach(rtxDev.Get(), rtxCtx.Get(), nvDesc.AdapterLuid, targetDevName)) {
-                reattachFails = 0;
-                isZeroCopy = cap.sameAdapter;
-            }
-            continue;
-        }
-        reattachFails = 0;
-        bool hasValid = useWgcWin ? wgcCap.hasValidFrame : cap.hasValidFrame;
-        if (!hasValid) {
-            Sleep(2);
-            continue;
         }
 
-        bool isFresh = (grabRes == 1);
-        if (isFresh) ++statFresh; else ++statRep;
-        double capMs = (double)(tc1 - tc0) / 1000.0;
-        if (capMs > statCapMaxMs) statCapMaxMs = capMs;
+        if (encSlot >= 0) {
+            bool wantIdr = firstFrame || g_force_idr.exchange(false);
+            firstFrame = false;
 
-        bool wantIdr = firstFrame || g_force_idr.exchange(false);
-        firstFrame = false;
+            int64_t te0 = now_us();
+            bool outKey = false;
+            bool okEnc = enc.encode_slot(encSlot, (uint64_t)meta.ptsMs * 1000ULL, wantIdr, auBuf, outKey);
+            int64_t te1 = now_us();
 
-        uint32_t ptsMs = (uint32_t)((tc1 - tStartUs) / 1000LL);
-        if (ptsMs <= lastPtsMs && statEnc > 0) ptsMs = lastPtsMs + 1;
-        lastPtsMs = ptsMs;
+            {
+                std::lock_guard<std::mutex> lk(rawMtx);
+                encodingSlot = -1;
+            }
 
-        int64_t te0 = now_us();
-        bool outKey = false;
-        bool okEnc = enc.encode_slot(ringIdx, (uint64_t)ptsMs * 1000ULL, wantIdr, auBuf, outKey);
-        int64_t te1 = now_us();
-        ringIdx = (ringIdx + 1) % NvencSession::kRingSize;
-
-        if (okEnc) {
-            consecEncodeFails = 0;
-            ++statEnc;
-            double encMs = (double)(te1 - te0) / 1000.0;
-            if (encMs > statEncMaxMs) statEncMaxMs = encMs;
-            if (outKey) {
-                int64_t reqUs = g_idr_req_us.exchange(0);
-                if (reqUs > 0 && te1 > reqUs) {
-                    lastIdrMs = (double)(te1 - reqUs) / 1000.0;
+            if (okEnc) {
+                consecEncodeFails = 0;
+                ++statEnc;
+                double encMs = (double)(te1 - te0) / 1000.0;
+                statEncSumMs += encMs;
+                if (encMs > statEncMaxMs) statEncMaxMs = encMs;
+                if (outKey) {
+                    int64_t reqUs = g_idr_req_us.exchange(0);
+                    if (reqUs > 0 && te1 > reqUs) {
+                        lastIdrMs = (double)(te1 - reqUs) / 1000.0;
+                    }
                 }
-            }
-            uint8_t flags = (outKey ? 1 : 0) | (isFresh ? 2 : 0);
-            uint16_t cap10 = (uint16_t)std::min<int64_t>(65535, (tc1 - tc0) / 10);
-            uint16_t enc10 = (uint16_t)std::min<int64_t>(65535, (te1 - te0) / 10);
-            if (!write_au_packet(auBuf.data(), (uint32_t)auBuf.size(), flags, ptsMs, cap10, enc10)) {
-                break;
-            }
-        } else {
-            ++consecEncodeFails;
-            ++statEncFails;
-            if (!enc.lastErr.empty()) statLastEncErr = enc.lastErr;
-            if (consecEncodeFails >= 30) {
-                emit_error(std::string("NVENC encode failed 30 consecutive frames: ") + (statLastEncErr.empty() ? "unknown" : statLastEncErr));
-                break;
+                EncodedAuPacket pkt;
+                pkt.data.swap(auBuf);
+                auBuf.reserve(262144);
+                pkt.flags = (uint8_t)((outKey ? 1 : 0) | (meta.isFresh ? 2 : 0));
+                pkt.ptsMs = meta.ptsMs;
+                pkt.cap10 = (uint16_t)std::min<int64_t>(65535, meta.capUs / 10);
+                pkt.enc10 = (uint16_t)std::min<int64_t>(65535, (te1 - te0) / 10);
+                pkt.isKey = outKey;
+
+                int droppedOutNow = 0;
+                {
+                    std::lock_guard<std::mutex> olk(outMtx);
+                    if (outQueue.size() >= kMaxOutQueue) {
+                        if (outKey) {
+                            droppedOutNow = (int)outQueue.size();
+                            outQueue.clear();
+                            outQueue.push_back(std::move(pkt));
+                        } else {
+                            // Output pipe backpressured -> flush stale compressed backlog and trigger clean IDR recovery!
+                            droppedOutNow = (int)outQueue.size() + 1;
+                            outQueue.clear();
+                            g_force_idr.store(true);
+                        }
+                    } else {
+                        outQueue.push_back(std::move(pkt));
+                    }
+                }
+                if (droppedOutNow > 0) {
+                    std::lock_guard<std::mutex> slk(statMtx);
+                    statOutDropped += droppedOutNow;
+                }
+                outCv.notify_one();
+            } else {
+                ++consecEncodeFails;
+                ++statEncFails;
+                if (!enc.lastErr.empty()) statLastEncErr = enc.lastErr;
+                if (consecEncodeFails >= 30) {
+                    emit_error(std::string("NVENC encode failed 30 consecutive frames: ") + (statLastEncErr.empty() ? "unknown" : statLastEncErr));
+                    g_stop.store(true);
+                    break;
+                }
             }
         }
 
         int64_t now = now_us();
         if (now - statStartUs >= 1000000LL) {
             double dt = (double)(now - statStartUs) / 1000000.0;
-            char buf[512];
+            int snapFresh = 0, snapRep = 0, snapCapCnt = 0, snapRawDrop = 0, snapOutDrop = 0;
+            double snapCapSum = 0.0, snapCapMax = 0.0;
+            {
+                std::lock_guard<std::mutex> slk(statMtx);
+                snapFresh = statFresh; statFresh = 0;
+                snapRep = statRep; statRep = 0;
+                snapCapCnt = statCapCnt; statCapCnt = 0;
+                snapCapSum = statCapSumMs; statCapSumMs = 0.0;
+                snapCapMax = statCapMaxMs; statCapMaxMs = 0.0;
+                snapRawDrop = statRawDropped; statRawDropped = 0;
+                snapOutDrop = statOutDropped; statOutDropped = 0;
+            }
+            double capAvgMs = snapCapCnt > 0 ? (snapCapSum / (double)snapCapCnt) : 0.0;
+            double encAvgMs = statEnc > 0 ? (statEncSumMs / (double)statEnc) : 0.0;
+            char buf[768];
             std::snprintf(
                 buf, sizeof(buf),
-                "{\"type\":\"stats\",\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
-                "\"cap_ms_max\":%.2f,\"enc_ms_max\":%.2f,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s,"
+                "{\"type\":\"stats\",\"pipeline\":\"async_3stage\",\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
+                "\"cap_ms_avg\":%.2f,\"cap_ms_max\":%.2f,\"enc_ms_avg\":%.2f,\"enc_ms_max\":%.2f,"
+                "\"raw_dropped\":%d,\"out_dropped\":%d,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s,"
                 "\"enc_fails\":%d,\"last_enc_err\":\"%s\"}",
-                statFresh / dt, statRep / dt, statEnc / dt,
-                statCapMaxMs, statEncMaxMs, lastIdrMs,
-                isZeroCopy ? "true" : "false",
+                snapFresh / dt, snapRep / dt, statEnc / dt,
+                capAvgMs, snapCapMax, encAvgMs, statEncMaxMs,
+                snapRawDrop, snapOutDrop, lastIdrMs,
+                curZeroCopy.load() ? "true" : "false",
                 statEncFails,
                 json_escape(statLastEncErr).c_str()
             );
             emit_json(buf);
             statStartUs = now;
-            statFresh = statRep = statEnc = statEncFails = 0;
+            statEnc = statEncFails = 0;
             statLastEncErr.clear();
-            statCapMaxMs = statEncMaxMs = 0.0;
-        }
-
-        nextTickUs += periodUs;
-        int64_t remUs = nextTickUs - now_us();
-        if (remUs < -periodUs * 2) {
-            nextTickUs = now_us();
-        } else if (remUs > 500) {
-            if (paceTimer) {
-                LARGE_INTEGER due{};
-                due.QuadPart = -remUs * 10LL; // relative 100ns intervals
-                if (SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE)) {
-                    WaitForSingleObject(paceTimer, 50);
-                } else {
-                    Sleep((DWORD)(remUs / 1000));
-                }
-            } else {
-                Sleep((DWORD)(remUs / 1000));
-            }
+            statEncSumMs = statEncMaxMs = 0.0;
         }
     }
 
     g_stop.store(true);
-    if (paceTimer) CloseHandle(paceTimer);
+    rawCv.notify_all();
+    outCv.notify_all();
+    if (capThread.joinable()) capThread.join();
+    if (outThread.joinable()) outThread.join();
+    g_raw_cv_ptr = nullptr;
+    g_out_cv_ptr = nullptr;
     enc.close();
     wgcCap.close();
     if (ctrlThread.joinable()) ctrlThread.detach();

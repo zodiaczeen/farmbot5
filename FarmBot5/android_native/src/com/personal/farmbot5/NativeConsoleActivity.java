@@ -337,6 +337,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     };
     private volatile boolean diagHasFrameRenderedCb = false;
     private volatile long diagLastHwRenderNs = 0L;
+    private volatile int diagRenderStallsGe500 = 0;
     private volatile double diagQueueAgeMaxMs = 0.0;
     private volatile double diagQueueAgeSumMs = 0.0;
     private volatile long diagQueueAgeCount = 0L;
@@ -2033,6 +2034,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagRenderLastVsyncNs = 0L;
         diagRenderIntervalSumMs = 0.0;
         diagRenderIntervalMaxMs = 0.0;
+        diagRenderStallsGe500 = 0;
         diagHasFrameRenderedCb = false;
         diagLastHwRenderNs = 0L;
         diagQueueAgeMaxMs = 0.0;
@@ -2188,6 +2190,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             double renderAvg = diagRenderFrames > 0 ? (diagRenderIntervalSumMs / diagRenderFrames) : 0.0;
             actual.put("render_interval_avg_ms", Math.round(renderAvg * 100.0) / 100.0);
             actual.put("render_interval_max_ms", Math.round(diagRenderIntervalMaxMs * 10.0) / 10.0);
+            actual.put("render_stalls_ge_500ms", diagRenderStallsGe500);
             actual.put("timing_source", diagHasFrameRenderedCb ? "mediacodec_on_frame_rendered" : "legacy_release_vsync_proxy");
             actual.put("display_refresh_hz", Math.round(diagDisplayRefreshHz * 10.0) / 10.0);
             double qAgeAvg = diagQueueAgeCount > 0 ? (diagQueueAgeSumMs / diagQueueAgeCount) : 0.0;
@@ -3188,13 +3191,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                     diagLastHwRenderNs = nanoTime;
                                     if (prevHw > 0L && nanoTime > prevHw) {
                                         double rdt = (nanoTime - prevHw) / 1_000_000.0;
-                                        // Ignore SurfaceFlinger idle-screen coalescing pauses >500ms when decoder itself isn't stalled
-                                        if (rdt < 500.0) {
+                                        // v7 Bug 4 fix: NEVER silently drop >=500ms render stalls (record up to 60s!)
+                                        if (rdt > 0.0 && rdt < 60_000.0) {
                                             diagRenderFrames++;
                                             diagRenderIntervalSumMs += rdt;
                                             diagRenderIntHist.observe(rdt);
                                             if (rdt > diagRenderIntervalMaxMs) diagRenderIntervalMaxMs = rdt;
                                             if (rdt > secRenderMaxGapMs) secRenderMaxGapMs = rdt;
+                                            if (rdt >= 500.0) diagRenderStallsGe500++;
                                         }
                                     }
                                     // End recovery timer on the first REAL rendered hardware frame (R8)!
@@ -3288,10 +3292,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         }, "FarmBot6-MediaCodecIn");
                         feederThread.start();
 
-                        // Phase 2: Attempt Direct P2P UDP + XOR-FEC ONLY on WAN (College/Mobile Data) to bypass Cloudflare!
-                        // On Home Wi-Fi LAN, lossless Dual-Socket TCP WS (/ws/stream + /ws/stream?mode=control) gives
-                        // 8ms RTT with 0% packet loss, zero broken graphics, and zero keyframe hangs!
-                        if (!p2pStarted && !usedLan && currentTarget.startsWith("monitor:")) {
+                        // FarmBot v7: Direct authenticated UDP P2P + XOR-FEC for both LAN & WAN on physical monitors AND Gaming VM!
+                        // Falls back automatically to Dual-Socket WebSocket if UDP cannot establish or stalls.
+                        if (!p2pStarted && (currentTarget.startsWith("monitor:") || "vm:gaming".equals(currentTarget))) {
                             p2pStarted = true;
                             stopP2pClient();
                             final OutputStream mainWsOut = out;
@@ -3354,7 +3357,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 }
                             });
                             p2pClient = client;
-                            client.startAsync(currentTarget, effQuality, currentFps, negotiatedCodec, gamingMode);
+                            client.startAsync(currentTarget, effQuality, currentFps, negotiatedCodec, gamingMode, usedLan, diagRunId);
                         }
 
                         // Stage 3: Hardware SurfaceFlinger VSync Drain Thread:
@@ -3375,21 +3378,39 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         long nowNs = System.nanoTime();
                                         int backlog = packetQueue.size();
                                         if (isLanLink) {
-                                            // P2: On LAN, immediately drop any older decoded output if a newer decoded frame is already waiting!
+                                            // FarmBot v7 Adaptive Frame Pacing on LAN:
+                                            // - If multiple decoded frames are already ready or queue backlog >= 2, flush immediately to newest for minimum latency.
+                                            // - When smooth (backlog <= 1 & Choreographer VSync active), align releaseOutputBuffer(latest, renderTsNs)
+                                            //   to the next OLED VSync edge (capped <= 1.0 frame ahead) to eliminate Wi-Fi AMPDU microstutter!
                                             int latest = outIdx;
+                                            int droppedDec = 0;
                                             while (true) {
                                                 int nextIdx = dec.dequeueOutputBuffer(info, 0);
                                                 if (nextIdx >= 0) {
                                                     dec.releaseOutputBuffer(latest, false);
                                                     diagFramesSkipped++;
                                                     secSkipped++;
+                                                    droppedDec++;
                                                     latest = nextIdx;
                                                 } else {
                                                     break;
                                                 }
                                             }
-                                            dec.releaseOutputBuffer(latest, true);
-                                            lastPresentedNs = nowNs;
+                                            boolean useVsyncPacing = (droppedDec == 0 && backlog <= 1 && lastVsyncNs > 0L
+                                                && lastPresentedNs > 0L && (nowNs - lastPresentedNs) <= framePeriodNs * 2L);
+                                            if (useVsyncPacing) {
+                                                long desiredNs = lastPresentedNs + ((framePeriodNs * 94L) / 100L);
+                                                long renderTsNs = snapToNextVsync(desiredNs, nowNs);
+                                                long maxAheadNs = nowNs + framePeriodNs;
+                                                if (renderTsNs > maxAheadNs) {
+                                                    renderTsNs = maxAheadNs;
+                                                }
+                                                dec.releaseOutputBuffer(latest, renderTsNs);
+                                                lastPresentedNs = renderTsNs;
+                                            } else {
+                                                dec.releaseOutputBuffer(latest, true);
+                                                lastPresentedNs = nowNs;
+                                            }
                                             frames++;
                                         } else {
                                             // WAN (Cellular 4G/5G): hardware VSync-timed presentation capped to <= 1.0 frame ahead

@@ -973,24 +973,47 @@ def analyze_incidents_v3(record):
             pkt_g = float(w.get('pkt_max_ms') or 0.0)
             dec_g = float(w.get('dec_max_ms') or 0.0)
             ren_g = float(w.get('ren_max_ms') or 0.0)
-            # Match by frame_seq first if present, else by bounded clock-uncertainty window
+            # Match by frame_seq first if present, else inspect ALL host samples overlapping
+            # the FULL freeze span [wt - max(1.0, gap_s) - tol, wt + tol] so recovery after a
+            # stall never hides an earlier encoder/capture drop and falsely blames the network!
             hs = None
+            span_cands = []
             match_method = 'none'
             ambiguous = False
+            gap_s = max(1.0, max(pkt_g, dec_g, ren_g) / 1000.0)
+            span_start = max(0.0, wt - gap_s - max_corr_s)
+            span_end = wt + max_corr_s
+            intended_fps_val = float((intended or {}).get('fps') or 60.0)
             if h_tl:
                 wf = w.get('frame_seq')
                 if wf is not None:
                     exact = [x for x in h_tl if x.get('frame_seq') == wf]
                     if exact:
                         hs = exact[0]
+                        span_cands = exact
                         match_method = 'frame_seq'
                 if hs is None:
-                    cands = [x for x in h_tl if abs(float(x.get('t') or 0.0) - wt) <= max_corr_s]
-                    if cands:
-                        cands.sort(key=lambda x: abs(float(x.get('t') or 0.0) - wt))
-                        hs = cands[0]
-                        match_method = 'time_window'
-                        if len(cands) > 1 and abs(float(cands[1].get('t') or 0.0) - wt) <= (clock_unc_ms / 1000.0 + 0.5):
+                    span_cands = [
+                        x for x in h_tl
+                        if span_start <= float(x.get('t') or 0.0) <= span_end
+                    ]
+                    if span_cands:
+                        # Pick the worst evidenced host sample inside the freeze span (lowest enc / highest cap_max / highest ws_max)
+                        def _host_severity(x):
+                            enc_v = x.get('enc')
+                            enc_drop = max(0.0, intended_fps_val - float(enc_v)) if enc_v is not None else 0.0
+                            cap_v = float(x.get('cap_max') or 0.0)
+                            ws_v = float(x.get('ws_max') or 0.0)
+                            return (
+                                1 if (cap_v >= 50.0 or (enc_v is not None and float(enc_v) < intended_fps_val * 0.6)) else 0,
+                                cap_v + enc_drop * 10.0 + ws_v,
+                                -abs(float(x.get('t') or 0.0) - wt),
+                            )
+                        span_cands.sort(key=_host_severity, reverse=True)
+                        hs = span_cands[0]
+                        match_method = 'freeze_span' if gap_s > 1.0 else 'time_window'
+                        near_wt = [x for x in span_cands if abs(float(x.get('t') or 0.0) - wt) <= (clock_unc_ms / 1000.0 + 0.5)]
+                        if len(near_wt) > 1:
                             ambiguous = True
 
             obs = f'Packet gap {pkt_g:.1f} ms | Decode gap {dec_g:.1f} ms | Render gap {ren_g:.1f} ms | fps={w.get("fps")}'
@@ -999,17 +1022,27 @@ def analyze_incidents_v3(record):
                 f'queue_overflows={actual.get("queue_overflows", 0)}'
             )
             if hs:
+                enc_val = hs.get('enc')
+                enc_low = (enc_val is not None and intended_fps_val >= 20.0 and float(enc_val) < intended_fps_val * 0.6)
+                cap_hi = float(hs.get('cap_max') or 0) >= 50.0
+                ws_hi = float(hs.get('ws_max') or 0) >= 50.0
                 rec_s += (
-                    f' | matched_host({match_method}{",ambiguous" if ambiguous else ""}): '
+                    f' | matched_host({match_method}{",ambiguous" if ambiguous else ""}, '
+                    f't=+{hs.get("t")}s, span_samples={len(span_cands)}): '
                     f'cap={hs.get("cap")} cap_max={hs.get("cap_max")}ms '
-                    f'ws_max={hs.get("ws_max")}ms enc={hs.get("enc")}'
+                    f'ws_max={hs.get("ws_max")}ms enc={enc_val}'
                 )
-                if float(hs.get('cap_max') or 0) >= 50.0:
+                if cap_hi:
                     conf = 'confirmed'
-                    unk = 'None (host capture stall directly evidenced)'
+                    unk = 'None (host capture stall directly evidenced during freeze span)'
                     need = 'Check GPU/DXGI contention during window'
                     owner = 'FarmBot5/stream_runtime.py'
-                elif float(hs.get('ws_max') or 0) >= 50.0:
+                elif enc_low:
+                    conf = 'confirmed'
+                    unk = f'Encoder output dropped to {enc_val} FPS during freeze span (capture/GPU/VM scheduling stall)'
+                    need = 'Check VM RAM pressure, GPU utilization, and NVENC encode latency'
+                    owner = 'FarmBot5/native_worker/farmbot7_nvenc.cpp'
+                elif ws_hi:
                     conf = 'confirmed'
                     unk = 'Whether socket backpressure was caused by LAN/WAN congestion or receiver stall'
                     need = 'Host proxy write stall vs phone socket read timestamps'
@@ -1021,7 +1054,7 @@ def analyze_incidents_v3(record):
                     owner = 'FarmBot5/android_native/src/com/personal/farmbot5/NativeConsoleActivity.java'
                 else:
                     conf = 'suspected'
-                    unk = 'Host sample normal while packet arrival stalled; forwarding or network delay suspected'
+                    unk = 'All host samples across freeze span were healthy while packet arrival stalled; forwarding or network delay suspected'
                     need = 'Proxy read/write stall counters and phone arrival sequence numbers'
                     owner = 'FarmBot5/vm_bridge.py'
             else:
