@@ -42,7 +42,7 @@ class AuditFixesTests(unittest.TestCase):
         # 09: Game-scoped roots (elden only touches elden_ring; generic game never touches elden_ring)
         elden_specs = vm_bridge.VmGamingBridge._save_sync_specs('Elden Ring')
         self.assertEqual([s['id'] for s in elden_specs], ['elden_ring'])
-        other_specs = vm_bridge.VmGamingBridge._save_sync_specs('Resident Evil Requiem')
+        other_specs = vm_bridge.VmGamingBridge._save_sync_specs('Unknown game')
         self.assertNotIn('elden_ring', [s['id'] for s in other_specs])
         self.assertIn('goldberg_steam', [s['id'] for s in other_specs])
 
@@ -159,6 +159,32 @@ class AuditFixesTests(unittest.TestCase):
             sd = br3.shutdown_vm(reason='test')
             self.assertFalse(sd['ok'])
             mock_ps.assert_not_called()
+
+    def test_vm_prewarms_without_sync_and_scopes_re9_to_its_existing_save_folder(self):
+        from vm_bridge import VmGamingBridge
+        bridge = VmGamingBridge()
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ, {'APPDATA': td}):
+            self.assertIn('goldberg_steam', [s['id'] for s in bridge._save_sync_specs('Resident Evil Requiem')])
+            folder = Path(td) / 'GSE Saves' / '3764200'
+            folder.mkdir(parents=True)
+            for hint in ('Resident Evil Requiem', 'RE9', r'D:\Resident Evil Requiem\re9.exe'):
+                specs = bridge._save_sync_specs(hint)
+                self.assertEqual([s['id'] for s in specs], ['re9'])
+                self.assertEqual(Path(specs[0]['host']), folder)
+                self.assertEqual(Path(specs[0]['sub']), folder.relative_to(td))
+            self.assertEqual(bridge._save_manifest_key('re9', 'Data.bin'),
+                             bridge._save_manifest_key('gse_saves', os.path.join('3764200', 'Data.bin')))
+            for hint in ('Black Myth Wukong', 'b1', r'D:\Games\b1.exe'):
+                self.assertEqual([s['id'] for s in bridge._save_sync_specs(hint)], ['b1'])
+            with mock.patch.object(bridge, 'sync_saves_host_to_vm') as sync:
+                self.assertTrue(bridge._ensure_saves_imported()['deferred'])
+                sync.assert_not_called()
+                sync.return_value = {'ok': True, 'synced': 0}
+                bridge._ensure_saves_imported('RE9', require_save_sync=True)
+                self.assertEqual(bridge._synced_root_ids, {'re9'})
+                sync.return_value = {'ok': False, 'error': 'inventory failed'}
+                self.assertFalse(bridge._ensure_saves_imported('b1', require_save_sync=True)['ok'])
+                self.assertEqual(bridge._active_game_hint, 'RE9')
 
     def test_03_single_save_mapping_does_not_collapse_in_powershell(self):
         """PowerShell 5.1 wrapped JSON object deserialization handles 0, 1, and 6 specs cleanly without ChildPath System.Object[] errors."""
@@ -411,6 +437,56 @@ console.log(JSON.stringify(data.pcs.map(p => p.id).sort()));
         # 45
         self.assertIn('consecEncodeFails >= 30', nv)
         self.assertIn('last_enc_err', nv)
+
+    def test_tunnel_publish_retries_on_failure_and_recovers_after_sleep(self):
+        import cloudflare_tunnel
+        attempts = []
+        should_succeed = {'val': False}
+
+        def _on_url(u):
+            attempts.append(u)
+            return should_succeed['val']
+
+        mgr = cloudflare_tunnel.CloudflareTunnelManager(port=8765, on_url=_on_url)
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        mgr._exe = 'cloudflared.exe'
+        mgr._proc = fake_proc
+        mgr._mode = 'quick'
+        mgr._url = 'https://live-unit-test.trycloudflare.com'
+        mgr._started_at = time.time() - 60.0
+        mgr._last_probe_at = time.monotonic()
+
+        # 1) Initial publish fails -> _publish_ok MUST remain False so watchdog retries instead of waiting 15 min
+        mgr._trigger_publish_async(mgr._url)
+        deadline = time.monotonic() + 2.0
+        while mgr._publish_inflight and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(mgr._publish_ok)
+        self.assertGreaterEqual(mgr._publish_fail_streak, 1)
+
+        # 2) Watchdog retries once retry backoff elapses and marks _publish_ok=True only on success
+        should_succeed['val'] = True
+        mgr._last_publish_attempt_at = time.monotonic() - 120.0
+        with mock.patch.object(mgr, '_probe_url_health', return_value=True):
+            mgr._check_watchdog_once()
+        deadline = time.monotonic() + 2.0
+        while mgr._publish_inflight and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(mgr._publish_ok)
+        self.assertEqual(mgr._publish_fail_streak, 0)
+
+        # 3) Wall-clock jump (laptop wake from sleep > 45s) immediately forces re-probe & re-publish
+        mgr._last_tick_wall = time.time() - 300.0
+        with mock.patch.object(mgr, '_probe_url_health', return_value=True) as mock_probe:
+            mgr._check_watchdog_once()
+            mock_probe.assert_called()
+        deadline = time.monotonic() + 2.0
+        while mgr._publish_inflight and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(len(attempts), 3)
 
 
 if __name__ == '__main__':

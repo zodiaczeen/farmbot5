@@ -115,43 +115,94 @@ public class FarmBotApi {
         }
         java.util.List<SystemPc> pcs = fetchSystemPcs(ctx);
         if (pcs == null || pcs.isEmpty()) return null;
-        String candidate = null;
+
+        // Build prioritized deduplicated candidate list so a dead/stale legacy pc_id entry
+        // (e.g. offline "desktop-qcuv1lt") NEVER shadows the live "desktop-qcuv1lt-<host8>" entry!
+        java.util.List<SystemPc> ordered = new java.util.ArrayList<>();
+        java.util.Set<String> seenUrls = new java.util.HashSet<>();
+        String legacyPrefix = expectedPcId.isEmpty() ? "" : (expectedPcId.toLowerCase(Locale.US) + "-");
+
+        // Pass 1: online + matching host_id in directory metadata
+        if (!expectedHostId.isEmpty()) {
+            for (SystemPc pc : pcs) {
+                if (pc != null && pc.online && pc.url != null && expectedHostId.equals(pc.hostId) && seenUrls.add(pc.url)) {
+                    ordered.add(pc);
+                }
+            }
+        }
+        // Pass 2: online + exact expectedPcId
         if (!expectedPcId.isEmpty()) {
             for (SystemPc pc : pcs) {
-                if (pc != null && pc.id != null && expectedPcId.equalsIgnoreCase(pc.id.trim())) {
-                    candidate = pc.url;
-                    break;
+                if (pc != null && pc.online && pc.url != null && pc.id != null
+                        && expectedPcId.equalsIgnoreCase(pc.id.trim()) && seenUrls.add(pc.url)) {
+                    ordered.add(pc);
                 }
             }
         }
-        // If we know the cryptographic host_id (e.g. PC was renamed), probe candidates unauthenticated
-        // to find the exact matching host_id — NEVER send cookies during discovery!
-        if (candidate == null && !expectedHostId.isEmpty()) {
+        // Pass 3: online + legacy pc_id prefix migration (<old_slug>-<host8>)
+        if (!legacyPrefix.isEmpty()) {
             for (SystemPc pc : pcs) {
-                if (pc == null || pc.url == null || !pc.url.startsWith("https://")) continue;
-                JSONObject h = fetchHealthIdentity(pc.url);
-                if (h != null && expectedHostId.equals(h.optString("host_id", "").trim())) {
-                    candidate = pc.url;
-                    String newPcId = h.optString("pc_id", "").trim();
-                    if (!newPcId.isEmpty()) {
-                        prefs.edit().putString(KEY_PC_ID, newPcId).apply();
-                    }
-                    break;
+                if (pc != null && pc.online && pc.url != null && pc.id != null
+                        && pc.id.trim().toLowerCase(Locale.US).startsWith(legacyPrefix) && seenUrls.add(pc.url)) {
+                    ordered.add(pc);
                 }
             }
         }
-        if (candidate == null) return null;
-        String fresh = candidate.trim();
-        while (fresh.endsWith("/")) fresh = fresh.substring(0, fresh.length() - 1);
-        if (!fresh.startsWith("https://")) return null;
-        if (!verifySamePcHost(ctx, fresh)) {
-            return null;
+        // Pass 4: any other online PC when we know cryptographic host_id (handles PC renames / ID changes)
+        if (!expectedHostId.isEmpty()) {
+            for (SystemPc pc : pcs) {
+                if (pc != null && pc.online && pc.url != null && seenUrls.add(pc.url)) {
+                    ordered.add(pc);
+                }
+            }
         }
-        String current = getCleanBaseUrl(ctx);
-        if (!fresh.equalsIgnoreCase(current)) {
-            prefs.edit().putString(KEY_URL, fresh).apply();
+        // Pass 5: offline fallback if directory TTL briefly expired while tunnel is actually alive
+        for (SystemPc pc : pcs) {
+            if (pc == null || pc.url == null || !seenUrls.add(pc.url)) continue;
+            boolean idMatch = (!expectedHostId.isEmpty() && expectedHostId.equals(pc.hostId))
+                || (!expectedPcId.isEmpty() && pc.id != null && (
+                    expectedPcId.equalsIgnoreCase(pc.id.trim())
+                    || pc.id.trim().toLowerCase(Locale.US).startsWith(legacyPrefix)));
+            if (idMatch || !expectedHostId.isEmpty()) {
+                ordered.add(pc);
+            }
         }
-        return fresh;
+
+        // Probe candidates UNAUTHENTICATED (/api/health only, ZERO cookies) until exact identity matches!
+        for (SystemPc pc : ordered) {
+            String fresh = pc.url.trim();
+            while (fresh.endsWith("/")) fresh = fresh.substring(0, fresh.length() - 1);
+            if (!fresh.startsWith("https://")) continue;
+            JSONObject h = fetchHealthIdentity(fresh);
+            if (h == null) continue;
+            String gotHostId = h.optString("host_id", "").trim();
+            String gotPcId = h.optString("pc_id", "").trim();
+            boolean matched;
+            if (!expectedHostId.isEmpty()) {
+                matched = !gotHostId.isEmpty() && expectedHostId.equals(gotHostId);
+            } else {
+                matched = !gotPcId.isEmpty() && (
+                    expectedPcId.equalsIgnoreCase(gotPcId)
+                    || gotPcId.toLowerCase(Locale.US).startsWith(legacyPrefix)
+                );
+            }
+            if (!matched) continue;
+
+            SharedPreferences.Editor ed = prefs.edit();
+            if (!gotHostId.isEmpty() && !gotHostId.equals(expectedHostId)) {
+                ed.putString(KEY_HOST_ID, gotHostId);
+            }
+            if (!gotPcId.isEmpty() && !gotPcId.equalsIgnoreCase(expectedPcId)) {
+                ed.putString(KEY_PC_ID, gotPcId);
+            }
+            String current = getCleanBaseUrl(ctx);
+            if (!fresh.equalsIgnoreCase(current)) {
+                ed.putString(KEY_URL, fresh);
+            }
+            ed.apply();
+            return fresh;
+        }
+        return null;
     }
 
     public static class StatusSnapshot {
@@ -224,6 +275,7 @@ public class FarmBotApi {
 
     public static class SystemPc {
         public String id;
+        public String hostId;
         public String name;
         public String owner;
         public String url;
@@ -263,6 +315,7 @@ public class FarmBotApi {
                         if (!u.startsWith("https://")) continue;
                         SystemPc pc = new SystemPc();
                         pc.id = o.optString("id", "pc-" + i);
+                        pc.hostId = o.optString("host_id", "").trim();
                         pc.name = o.optString("name", "FarmBot PC");
                         pc.owner = o.optString("owner", "");
                         pc.url = u;

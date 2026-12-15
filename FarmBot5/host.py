@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 656
-APK_VERSION_NAME = '6.0.0-alpha57'
+APK_VERSION_CODE = 657
+APK_VERSION_NAME = '6.0.0-alpha58'
 _WOL_CACHE = None
 
 
@@ -1283,13 +1283,14 @@ class Controller:
         for attempt in range(3):
             ok, err = cloudflare_tunnel.publish_sync_url(
                 self.cf_sync_url, self.cf_sync_secret, new_url,
-                pc_id=self.pc_id, pc_name=self.pc_name,
+                pc_id=self.pc_id, pc_name=self.pc_name, host_id=self.host_id,
             )
             if ok:
                 self._cf_sync_status = f'Synced {new_url}'
-                return
+                return True
             self._cf_sync_status = f'Sync failed: {err}'
             time.sleep(2.0)
+        return False
 
     def _ensure_cf_mgr(self):
         if self._cf_tunnel is None:

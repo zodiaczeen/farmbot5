@@ -39,7 +39,7 @@ def find_cloudflared():
     return shutil.which('cloudflared') or ''
 
 
-def publish_sync_url(sync_url, sync_secret, tunnel_url, pc_id='', pc_name='', owner=''):
+def publish_sync_url(sync_url, sync_secret, tunnel_url, pc_id='', pc_name='', owner='', host_id=''):
     """Push this PC's active Quick Tunnel URL & identity to the multi-PC Cloudflare Worker registry."""
     su = str(sync_url or '').strip().rstrip('/')
     sk = str(sync_secret or '').strip()
@@ -48,12 +48,15 @@ def publish_sync_url(sync_url, sync_secret, tunnel_url, pc_id='', pc_name='', ow
         return False, 'Sync URL or secret not configured'
     host_name = str(pc_name or socket.gethostname() or 'FarmBot PC').strip()
     pid = str(pc_id or host_name).strip().lower()
-    payload_str = json.dumps({
+    payload = {
         'url': tu,
         'pc_id': pid,
         'name': host_name,
         'owner': str(owner or os.environ.get('USERNAME', '')).strip(),
-    })
+    }
+    if host_id:
+        payload['host_id'] = str(host_id).strip()
+    payload_str = json.dumps(payload)
     req = urllib.request.Request(
         su + '/update',
         data=payload_str.encode('utf-8'),
@@ -183,7 +186,13 @@ class CloudflareTunnelManager:
         self._health_fail_streak = 0
         self._last_probe_at = 0.0
         self._last_publish_at = 0.0
-        self._publish_refresh_sec = 15 * 60.0  # Refresh directory heartbeat every 15 min (< 30 min TTL)
+        self._last_publish_wall = 0.0
+        self._last_publish_attempt_at = 0.0
+        self._publish_ok = False
+        self._publish_inflight = False
+        self._publish_fail_streak = 0
+        self._publish_refresh_sec = 8 * 60.0  # Refresh directory heartbeat every 8 min (well inside 30 min TTL)
+        self._last_tick_wall = time.time()
         atexit.register(self.stop)
 
     def available(self):
@@ -227,10 +236,14 @@ class CloudflareTunnelManager:
             self._health_fail_streak = 0
             self._last_probe_at = time.monotonic()
             self._last_publish_at = 0.0
+            self._last_publish_wall = 0.0
+            self._last_publish_attempt_at = 0.0
+            self._publish_ok = False
+            self._publish_fail_streak = 0
+            self._last_tick_wall = time.time()
             self._spawn_unlocked(exe)
             if self._mode == 'named' and self._url and self.on_url:
-                self._last_publish_at = time.monotonic()
-                threading.Thread(target=self.on_url, args=(self._url,), daemon=True).start()
+                self._trigger_publish_async(self._url)
             if self._watchdog_thread is None or not self._watchdog_thread.is_alive():
                 self._watchdog_thread = threading.Thread(target=self._watchdog_loop, daemon=True, name='CF-TunnelWatchdog')
                 self._watchdog_thread.start()
@@ -279,12 +292,13 @@ class CloudflareTunnelManager:
                     if m:
                         new_url = m.group(0).rstrip('/')
                         with self._lock:
+                            changed = (new_url != self._url)
                             self._url = new_url
                             self._error = ''
-                            self._last_publish_at = time.monotonic()
-                        cb = self.on_url
-                        if cb:
-                            threading.Thread(target=cb, args=(new_url,), daemon=True).start()
+                            if changed:
+                                self._publish_ok = False
+                                self._publish_fail_streak = 0
+                        self._trigger_publish_async(new_url)
                     elif 'ERR ' in line or 'failed to' in line.lower():
                         with self._lock:
                             if not self._url:
@@ -319,16 +333,58 @@ class CloudflareTunnelManager:
                     return False
             return False
 
+    def _trigger_publish_async(self, url):
+        """Invoke on_url(url) asynchronously and record _publish_ok ONLY when publish actually succeeds."""
+        cb = self.on_url
+        if not cb or not url:
+            return False
+        with self._lock:
+            if self._publish_inflight:
+                return False
+            self._publish_inflight = True
+            self._last_publish_attempt_at = time.monotonic()
+
+        def _run():
+            ok = False
+            try:
+                res = cb(url)
+                # Legacy callbacks returning None are treated as success if they did not raise
+                ok = True if res is None else bool(res)
+            except Exception:
+                ok = False
+            with self._lock:
+                self._publish_inflight = False
+                if ok and url == self._url:
+                    self._publish_ok = True
+                    self._publish_fail_streak = 0
+                    self._last_publish_at = time.monotonic()
+                    self._last_publish_wall = time.time()
+                else:
+                    self._publish_ok = False
+                    self._publish_fail_streak += 1
+
+        threading.Thread(target=_run, daemon=True, name='CF-PublishSync').start()
+        return True
+
     def _check_watchdog_once(self):
-        """Inspect tunnel process + quick-tunnel edge health; auto-respawn on death or stale 530 DNS."""
+        """Inspect tunnel process + quick-tunnel edge health; auto-respawn on death, wake, or stale 530 DNS."""
         if self._stop_ev.is_set():
             return False
+        now_w = time.time()
+        now_m = time.monotonic()
         with self._lock:
             exe = self._exe
             proc = self._proc
             mode = self._mode
             url = self._url
             started_at = self._started_at
+            woke_from_sleep = (self._last_tick_wall > 0 and (now_w - self._last_tick_wall) >= 45.0)
+            self._last_tick_wall = now_w
+            if woke_from_sleep:
+                # Laptop resumed from sleep/hibernation: force immediate edge probe & fresh directory publish
+                self._last_probe_at = 0.0
+                self._publish_ok = False
+                self._last_publish_attempt_at = 0.0
         if not exe:
             return False
         # 1. Process crashed/exited unexpectedly -> respawn immediately!
@@ -340,24 +396,38 @@ class CloudflareTunnelManager:
                 self._error = 'Tunnel exited; restarting...'
                 self._url = self._hostname if self._mode == 'named' else ''
                 self._health_fail_streak = 0
+                self._publish_ok = False
+                self._publish_fail_streak = 0
                 self._started_at = time.time()
                 self._spawn_unlocked(exe)
                 if self._mode == 'named' and self._url:
                     named_url = self._url
-                    self._last_publish_at = time.monotonic()
             if named_url and self.on_url:
-                threading.Thread(target=self.on_url, args=(named_url,), daemon=True).start()
+                self._trigger_publish_async(named_url)
             return True
-        # 1b. Periodic directory heartbeat refresh (< 30 min TTL) so stable tunnels never appear offline!
-        now_m = time.monotonic()
-        if url and self.on_url and (now_m - self._last_publish_at) >= self._publish_refresh_sec:
+        # 1b. Guaranteed directory publish & heartbeat refresh (< 30 min TTL):
+        #     - If publish hasn't succeeded yet (e.g. Wi-Fi still reconnecting after wake), retry every 15-60s!
+        #     - Otherwise refresh every 8 min by BOTH monotonic and wall-clock time (survives sleep!).
+        if url and self.on_url:
             with self._lock:
-                self._last_publish_at = now_m
-            threading.Thread(target=self.on_url, args=(url,), daemon=True).start()
-        # 2. Quick tunnel edge route check (every ~20s when healthy, 5s fast re-check after 1st failure)
-        #    so Cloudflare 530/502 Origin DNS errors rotate in ~25-30s instead of 2+ minutes!
+                pub_ok = self._publish_ok
+                last_pub_m = self._last_publish_at
+                last_pub_w = self._last_publish_wall
+                last_try_m = self._last_publish_attempt_at
+                fail_streak = self._publish_fail_streak
+            need_publish = False
+            if not pub_ok:
+                retry_wait = min(60.0, 15.0 * max(1, fail_streak))
+                if (now_m - last_try_m) >= retry_wait or last_try_m <= 0.0:
+                    need_publish = True
+            elif (now_m - last_pub_m) >= self._publish_refresh_sec or (now_w - last_pub_w) >= self._publish_refresh_sec:
+                need_publish = True
+            if need_publish:
+                self._trigger_publish_async(url)
+        # 2. Quick tunnel edge route check (every ~20s when healthy, 5s fast re-check after 1st failure,
+        #    and immediately on laptop wake) so stale 530/DNS tunnels rotate fast!
         probe_interval = 5.0 if self._health_fail_streak >= 1 else 20.0
-        if mode == 'quick' and url and (time.time() - started_at) >= 20.0 and (now_m - self._last_probe_at) >= probe_interval:
+        if mode == 'quick' and url and (woke_from_sleep or (now_w - started_at) >= 20.0) and (now_m - self._last_probe_at) >= probe_interval:
             self._last_probe_at = now_m
             if self._probe_url_health(url, timeout=8.0):
                 self._health_fail_streak = 0
@@ -375,6 +445,8 @@ class CloudflareTunnelManager:
                     self._error = 'Cloudflare quick tunnel stalled (530/DNS); rotating URL...'
                     self._url = ''
                     self._health_fail_streak = 0
+                    self._publish_ok = False
+                    self._publish_fail_streak = 0
                     self._started_at = time.time()
                     self._last_probe_at = time.monotonic()
                     self._spawn_unlocked(exe)

@@ -61,8 +61,9 @@ export default {
         .replace(/^-+|-+$/g, '')
         .slice(0, 48) || 'pc-default';
       const owner = String(body.owner || '').trim().slice(0, 48);
+      const hostId = String(body.host_id || '').trim().slice(0, 64);
 
-      const record = { id: rawId, name: rawName, owner, url: targetUrl, updated_at: now };
+      const record = { id: rawId, host_id: hostId, name: rawName, owner, url: targetUrl, updated_at: now };
       const ttlSec = Math.max(60, Math.floor(PRUNE_WINDOW_MS / 1000));
       // Store each PC under its own KV key (pc:<id>) to eliminate concurrent read-modify-write races
       // and prevent a transient registry read failure from erasing other registered PCs.
@@ -165,6 +166,7 @@ export default {
         .filter((p) => p && p.url)
         .map((p) => ({
           id: p.id || 'pc-default',
+          host_id: p.host_id || '',
           name: p.name || 'FarmBot PC',
           owner: p.owner || '',
           url: p.url,
