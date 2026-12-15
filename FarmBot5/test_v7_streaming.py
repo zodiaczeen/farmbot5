@@ -676,13 +676,13 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
         self.assertEqual(offer.get('host_public_ip'), '1.2.3.4')
         self.assertEqual(offer.get('direct_mode'), 'kernel_winnat')
 
-        # 3. C++ capture loop enforces <= targetFps ceiling, P1 preset, and <50ms remaining-budget keepalive
+        # 3. C++ capture loop enforces drift-free <= targetFps metronome, P1 preset, and GPU-pressure repeat throttling
         cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
         self.assertIn('gEncEwmaX10', cpp)
         self.assertIn('NV_ENC_PRESET_P1_GUID', cpp)
         self.assertIn('copy_last_to_rtx', cpp)
-        self.assertIn('remToRepeatUs', cpp)
-        self.assertIn('minNextCapUs', cpp)
+        self.assertIn('remAfterUs', cpp)
+        self.assertIn('repeatGapUs', cpp)
 
         # 4. ABR recovers bitrate at 34 FPS (smart repeat skip) and ignores single 29ms GPU-P peak when avg is healthy
         import stream_runtime as sr

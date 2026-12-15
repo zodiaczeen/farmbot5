@@ -1206,7 +1206,12 @@ class CaptureLifecycleTests(unittest.TestCase):
             self.assertFalse(mgr._check_watchdog_once())
             self.assertEqual(mgr._health_fail_streak, 1)
             self.assertEqual(len(spawned), 0)
-            # Second consecutive failure triggers automatic quick-tunnel rotation
+            # Second failure increments streak to 2 (no premature rotation on transient DNS lag)
+            mgr._last_probe_at = time.monotonic() - 120.0
+            self.assertFalse(mgr._check_watchdog_once())
+            self.assertEqual(mgr._health_fail_streak, 2)
+            self.assertEqual(len(spawned), 0)
+            # Third consecutive failure triggers automatic quick-tunnel rotation
             mgr._last_probe_at = time.monotonic() - 120.0
             self.assertTrue(mgr._check_watchdog_once())
             self.assertEqual(len(spawned), 1)

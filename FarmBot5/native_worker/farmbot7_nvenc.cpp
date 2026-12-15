@@ -1970,6 +1970,7 @@ int main(int argc, char** argv) {
             Sleep((DWORD)(us / 1000));
         };
         int64_t lastEmitUs = 0;
+        int64_t nextTickUs = now_us();
         uint32_t lastPtsMs = 0;
         int lastCapSlot = 0;
         int reattachFails = 0;
@@ -1992,31 +1993,21 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            // 1. Strict target-FPS ceiling: never start the next capture sooner than (periodUs - 500us)
-            // after the previous emitted frame so total encode rate stays strictly <= targetFps (<= 60 Hz).
+            // 1. Drift-free 60.000 Hz metronome: absorb wait inside DXGI AcquireNextFrame up to nextTickUs,
+            //    never emitting faster than targetFps (strictly <= 60.0 Hz, zero 68-74 FPS catch-up bursts!).
             int64_t nowBefore = now_us();
-            if (lastEmitUs > 0 && !g_force_idr.load()) {
-                int64_t minNextCapUs = lastEmitUs + std::max<int64_t>(4000, periodUs - 500);
-                if (nowBefore < minNextCapUs) {
-                    sleep_us(minNextCapUs - nowBefore);
+            if (!firstCap && !g_force_idr.load()) {
+                int64_t waitBeforeCapUs = (nextTickUs - nowBefore) - 12000LL;
+                if (waitBeforeCapUs > 1000LL) {
+                    sleep_us(waitBeforeCapUs);
                     if (g_stop.load()) break;
                     nowBefore = now_us();
                 }
             }
-
-            // 2. Smart duplicate-frame keepalive gating (strictly keeps frame gaps < 40ms!):
-            //    - Normal gameplay / static screen: 25ms (~40 FPS floor) -> stays well below 50ms freeze threshold!
-            //    - GPU/NVENC under pressure (enc_ms >= 18ms): stretch keepalive to 36ms (~28 FPS floor).
-            int64_t sinceEmitUs = (lastEmitUs > 0) ? (nowBefore - lastEmitUs) : (periodUs * 4);
-            double encEwmaMs = gEncEwmaX10.load(std::memory_order_relaxed) / 10.0;
-            int64_t repeatGapUs = (encEwmaMs >= 18.0) ? 36000LL : 25000LL;
-            int64_t remToRepeatUs = (lastEmitUs > 0) ? (repeatGapUs - sinceEmitUs) : 0LL;
-
-            // Only wait the REMAINING budget until repeatGapUs (2..14ms) so AcquireNextFrame timeout
-            // NEVER stacks on top of repeatGapUs to exceed 50ms!
+            int64_t remUs = nextTickUs - nowBefore;
             UINT dxgiTimeoutMs = firstCap
                 ? 100U
-                : (UINT)std::max<int64_t>(2, std::min<int64_t>(14, remToRepeatUs / 1000LL));
+                : (UINT)std::max<int64_t>(1, std::min<int64_t>(14, remUs / 1000LL));
             int64_t presentUs = 0;
 
             int64_t tc0 = now_us();
@@ -2038,6 +2029,7 @@ int main(int argc, char** argv) {
                     reattachFails = 0;
                     curZeroCopy.store(cap.sameAdapter);
                 }
+                nextTickUs = now_us();
                 continue;
             }
             reattachFails = 0;
@@ -2046,12 +2038,30 @@ int main(int argc, char** argv) {
                 Sleep(2);
                 continue;
             }
+
+            // Pace fresh frame cleanly to nextTickUs if it arrived early (eliminates 16/32ms alternating jitter & >60 FPS bursts!)
+            int64_t remAfterUs = nextTickUs - tc1;
+            if (!firstCap && !g_force_idr.load() && remAfterUs > 1000LL && remAfterUs < periodUs) {
+                sleep_us(remAfterUs);
+                if (g_stop.load()) break;
+                tc1 = now_us();
+            }
+
             bool wasFirstCap = firstCap;
             firstCap = false;
-
             bool isFresh = (grabRes == 1);
+
+            // Advance drift-free metronome; clamp if behind so we NEVER fire catch-up bursts > targetFps!
+            nextTickUs += periodUs;
+            if (nextTickUs < tc1) {
+                nextTickUs = tc1 + periodUs;
+            }
+
+            // 2. GPU-pressure repeat throttle: emit dead-steady 60.0 Hz when NVENC is healthy (enc_ms < 18ms),
+            //    and automatically skip alternate duplicate frames (34ms = ~29 FPS floor) ONLY during heavy GPU spikes!
+            double encEwmaMs = gEncEwmaX10.load(std::memory_order_relaxed) / 10.0;
+            int64_t repeatGapUs = (encEwmaMs >= 18.0) ? 34000LL : (periodUs - 2000LL);
             bool emitRepeat = wasFirstCap || (lastEmitUs == 0) || ((tc1 - lastEmitUs) >= repeatGapUs) || g_force_idr.load();
-            // Skip identical repeat tick completely (zero D3D11 CopyResource, zero Flush, zero NVENC submit!)
             if (!isFresh && !emitRepeat) {
                 continue;
             }
