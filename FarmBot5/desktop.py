@@ -251,8 +251,12 @@ class Shell(QMainWindow):
                         identity = json.loads(r.read())
                     if Path(identity.get('engine_root', '')).resolve() != self.root:
                         raise RuntimeError('Existing host uses a different engine folder')
-                    if identity.get('build') != _host_module().APK_VERSION_NAME:
-                        raise RuntimeError('Existing host must be restarted to load this build')
+                    # Allow attaching cleanly whenever the running background host serves the SAME engine root
+                    # and is on the same or newer release (prevents thin desktop viewer from blocking newer host updates).
+                    running_build = str(identity.get('build') or '')
+                    local_build = str(_host_module().APK_VERSION_NAME or '')
+                    if running_build and local_build and running_build.split('.')[0] != local_build.split('.')[0]:
+                        raise RuntimeError('Existing host major version differs; restart background host')
             except Exception:
                 attached = False
             if not attached:
