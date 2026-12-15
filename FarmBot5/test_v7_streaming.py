@@ -395,14 +395,14 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 800)
-        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha1')
+        self.assertEqual(host.APK_VERSION_CODE, 801)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha2')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="800"', manifest)
-        self.assertIn('android:versionName="8.0.0-alpha1"', manifest)
+        self.assertIn('android:versionCode="801"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha2"', manifest)
         self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=8.0.0-alpha1', iss)
+        self.assertIn('AppVersion=8.0.0-alpha2', iss)
 
 
 class TestV8MidnightVioletUiRedesign(unittest.TestCase):
@@ -458,6 +458,101 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
             '"End Game"',
         ):
             self.assertIn(token, console_java)
+
+    def test_v8_alpha2_dashboard_reporting_and_safety_fixes(self):
+        host_src = (HERE / 'host.py').read_text(encoding='utf-8')
+        self.assertIn("elif path in ('/api/session-report', '/api/session-reports/chunk'):", host_src)
+        self.assertIn('max_len = 4 * 1024 * 1024', host_src)
+
+        js = (HERE / 'web' / 'app.js').read_text(encoding='utf-8')
+        # Browser session reports, pin, and delete must pass raw payload object to api(), not fetch-opts wrapper
+        self.assertIn("api('/api/session-report', payload)", js)
+        self.assertNotIn("api('/api/session-report', { method: 'POST'", js)
+        self.assertNotIn("api('/api/session-reports/pin', { method: 'POST'", js)
+        self.assertNotIn("api('/api/session-reports/delete', { method: 'POST'", js)
+        # Save Sync must not lie as Protected without real verification
+        self.assertNotIn("setV8CheckPill('grChkSave', 'Protected", js)
+        self.assertIn("ss && ss.verified === true", js)
+        # End Game / End Session confirmations, dirty account settings, GPU boost polling guard
+        self.assertIn("title: 'End active game?'", js)
+        self.assertIn("title: 'End Gaming Session for everyone?'", js)
+        self.assertIn('let settingsDirty = false;', js)
+        self.assertIn("title: 'Discard unsaved settings?'", js)
+        self.assertIn('let grRemoteGpuBoostDirty = false;', js)
+        self.assertIn('!grRemoteGpuBoostDirty', js)
+
+        html = (HERE / 'web' / 'index.html').read_text(encoding='utf-8')
+        self.assertIn('id="grChkSave">Unverified<', html)
+        self.assertIn('id="pcOverviewOpenFiles" class="secondary" type="button" data-page="pcfiles"', html)
+        css = (HERE / 'web' / 'style.css').read_text(encoding='utf-8')
+        self.assertIn('.view-only #pcOverviewOpenFiles', css)
+        self.assertIn('.guest-no-files #pcOverviewOpenFiles', css)
+
+    def test_v8_alpha2_native_udp_isolation_stream_matching_and_vm_ip_check(self):
+        import threading
+        # 1. find_active_native_worker must match quality/fps/codec and skip occupied UDP owners
+        hub = stream_runtime.VideoBroadcastHub()
+        wk = mock.MagicMock()
+        wk.native_udp = True
+        wk.closed = False
+        wk.udp_active = False
+        wk.has_native_udp_owner.return_value = False
+        ch = mock.MagicMock()
+        ch.stop.is_set.return_value = False
+        ch.key = ('monitor:0', '720', 60, 'h264', True, False, None)
+        ch.lock = threading.Lock()
+        ch._active_encoder = wk
+        hub._channels[ch.key] = ch
+
+        # Wrong codec or resolution must NOT match
+        self.assertEqual(hub.find_active_native_worker('monitor:0', quality='1080u', fps=60, codec='hevc'), (None, None))
+        self.assertEqual(hub.find_active_native_worker('monitor:0', quality='1080', fps=60, codec='h264'), (None, None))
+        # Exact match succeeds when unoccupied
+        self.assertEqual(hub.find_active_native_worker('monitor:0', quality='720', fps=60, codec='h264'), (wk, ch))
+        # Occupied native UDP worker must NOT be handed to a second viewer
+        wk.has_native_udp_owner.return_value = True
+        self.assertEqual(hub.find_active_native_worker('monitor:0', quality='720', fps=60, codec='h264'), (None, None))
+
+        # 2. NativeNvencWorker exclusive UDP ownership prevents second viewer hijack/stop
+        from native_nvenc_encoder import NativeNvencWorker
+        inst = NativeNvencWorker.__new__(NativeNvencWorker)
+        inst.closed = False
+        inst.native_udp = True
+        inst.udp_active = False
+        inst._udp_owner = None
+        inst._lock = threading.Lock()
+        inst._udp_ready_ev = threading.Event()
+        inst.udp_port = 0
+        inst.udp_public_ip = ''
+        inst.udp_public_port = 0
+        inst.udp_error = ''
+        inst._on_udp_ctrl = None
+        inst._on_udp_closed = None
+        def _fake_send(cmd):
+            if cmd.get('cmd') == 'udp_start':
+                inst.udp_port = 48123
+                inst.udp_active = True
+                inst._udp_ready_ev.set()
+            return True
+        inst._send_cmd = _fake_send
+        r1 = inst.start_native_udp('aa' * 16, owner_id='sess1')
+        self.assertTrue(r1['ok'])
+        r2 = inst.start_native_udp('bb' * 16, owner_id='sess2')
+        self.assertFalse(r2['ok'])
+        self.assertEqual(r2['error'], 'native_udp_busy')
+        # Non-owner cannot stop sess1's UDP stream
+        self.assertFalse(inst.stop_native_udp(owner_id='sess2'))
+        self.assertTrue(inst.udp_active)
+        # Owner CAN stop cleanly
+        self.assertTrue(inst.stop_native_udp(owner_id='sess1'))
+        self.assertFalse(inst.udp_active)
+
+        # 3. Internal/ICS/NAT VM IPs must never be misclassified as External vSwitch
+        import vm_bridge
+        self.assertFalse(vm_bridge.VmGamingBridge._is_vm_ip_on_host_lan('192.168.137.42', ['192.168.137.1', '192.168.1.50']))
+        self.assertFalse(vm_bridge.VmGamingBridge._is_vm_ip_on_host_lan('172.25.37.86', ['172.25.32.1', '192.168.1.50']))
+        self.assertFalse(vm_bridge.VmGamingBridge._is_vm_ip_on_host_lan('10.0.0.5', ['192.168.1.50']))
+        self.assertTrue(vm_bridge.VmGamingBridge._is_vm_ip_on_host_lan('192.168.1.99', ['192.168.1.50']))
 
 
 if __name__ == '__main__':

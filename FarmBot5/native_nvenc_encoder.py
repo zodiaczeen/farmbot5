@@ -72,6 +72,7 @@ class NativeNvencWorker:
         self.nvenc_async = False
         self.native_udp = False
         self.udp_active = False
+        self._udp_owner = None
         self.udp_port = 0
         self.udp_public_ip = ''
         self.udp_public_port = 0
@@ -232,12 +233,21 @@ class NativeNvencWorker:
             g = max(2, min(8, g))
         return self._send_cmd({'cmd': 'fec', 'group': g})
 
+    def has_native_udp_owner(self):
+        with self._lock:
+            return bool(self.udp_active or self._udp_owner is not None)
+
     def start_native_udp(self, token_hex, punch_targets=None, port=0, is_lan=True,
-                         stream_info='', on_control=None, on_closed=None, timeout=2.5, bind_ip=''):
+                         stream_info='', on_control=None, on_closed=None, timeout=2.5, bind_ip='',
+                         owner_id=None):
         """Activate Complete Native C++ Winsock2 UDP + 64-bit XOR-FEC video delivery (0 Python video frames!)."""
         if self.closed or not self.native_udp:
             return {'ok': False, 'error': 'native_udp_unavailable'}
+        claim_id = str(owner_id) if owner_id is not None else f'anon:{id(on_control)}'
         with self._lock:
+            if self.udp_active or (self._udp_owner is not None and self._udp_owner != claim_id):
+                return {'ok': False, 'error': 'native_udp_busy'}
+            self._udp_owner = claim_id
             self._udp_ready_ev.clear()
             self.udp_port = 0
             self.udp_public_ip = ''
@@ -259,9 +269,18 @@ class NativeNvencWorker:
             cmd_obj['bind_ip'] = str(bind_ip).strip()
         ok_cmd = self._send_cmd(cmd_obj)
         if not ok_cmd or not self._udp_ready_ev.wait(timeout=float(timeout)):
+            with self._lock:
+                if self._udp_owner == claim_id:
+                    self._udp_owner = None
+                    self._on_udp_ctrl = None
+                    self._on_udp_closed = None
             return {'ok': False, 'error': self.udp_error or 'native_udp_timeout'}
         with self._lock:
             if self.udp_error or self.udp_port <= 0:
+                if self._udp_owner == claim_id:
+                    self._udp_owner = None
+                    self._on_udp_ctrl = None
+                    self._on_udp_closed = None
                 return {'ok': False, 'error': self.udp_error or 'native_udp_bind_failed'}
             return {
                 'ok': True,
@@ -270,9 +289,12 @@ class NativeNvencWorker:
                 'public_port': self.udp_public_port,
             }
 
-    def stop_native_udp(self):
+    def stop_native_udp(self, owner_id=None):
         with self._lock:
+            if owner_id is not None and self._udp_owner is not None and str(owner_id) != self._udp_owner:
+                return False
             self.udp_active = False
+            self._udp_owner = None
             self._on_udp_ctrl = None
             self._on_udp_closed = None
         return self._send_cmd({'cmd': 'udp_stop'})

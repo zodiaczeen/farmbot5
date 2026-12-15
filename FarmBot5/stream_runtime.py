@@ -1385,18 +1385,38 @@ class VideoBroadcastHub:
             if ch is not None and ch.remove_subscriber(sub):
                 self._channels.pop(key, None)
 
-    def find_active_native_worker(self, target):
-        """Return (NativeNvencWorker, _SharedVideoChannel) for an already-running native C++ stream on target."""
+    def find_active_native_worker(self, target, quality=None, fps=None, codec=None):
+        """Return (NativeNvencWorker, _SharedVideoChannel) for an unoccupied matching native C++ stream."""
         tgt = str(target or '')
+        want_q = str(quality or '').strip().lower()
+        want_fps = int(fps or 0) if fps else 0
+        want_codec = str(codec or '').strip().lower()
+        if want_codec == 'h265':
+            want_codec = 'hevc'
         with self._lock:
             channels = list(self._channels.values())
         for ch in channels:
             if ch.stop.is_set() or str(ch.key[0]) != tgt:
                 continue
+            if want_q and len(ch.key) > 1 and str(ch.key[1]).strip().lower() != want_q:
+                continue
+            if want_fps and len(ch.key) > 2 and int(ch.key[2] or 0) != want_fps:
+                continue
+            if want_codec and len(ch.key) > 3:
+                ch_codec = str(ch.key[3]).strip().lower()
+                if ch_codec == 'h265':
+                    ch_codec = 'hevc'
+                if ch_codec != want_codec:
+                    continue
             with ch.lock:
                 enc = getattr(ch, '_active_encoder', None)
-            if enc is not None and bool(getattr(enc, 'native_udp', False)) and not getattr(enc, 'closed', True):
-                return enc, ch
+            if enc is None or not bool(getattr(enc, 'native_udp', False)) or getattr(enc, 'closed', True):
+                continue
+            # Never hijack a native UDP slot already owned by another active viewer.
+            busy_fn = getattr(enc, 'has_native_udp_owner', None)
+            if (callable(busy_fn) and busy_fn()) or bool(getattr(enc, 'udp_active', False)):
+                continue
+            return enc, ch
         return None, None
 
     def ingest_rx_feedback(self, target, msg):
@@ -1419,9 +1439,9 @@ class VideoBroadcastHub:
 _VIDEO_HUB = VideoBroadcastHub()
 
 
-def find_active_native_worker(target):
-    """Locate a live NativeNvencWorker with built-in C++ Winsock2 UDP support for target."""
-    return _VIDEO_HUB.find_active_native_worker(target)
+def find_active_native_worker(target, quality=None, fps=None, codec=None):
+    """Locate an unoccupied, matching live NativeNvencWorker with built-in C++ Winsock2 UDP support."""
+    return _VIDEO_HUB.find_active_native_worker(target, quality=quality, fps=fps, codec=codec)
 
 
 def record_rx_feedback_for_target(target, msg):

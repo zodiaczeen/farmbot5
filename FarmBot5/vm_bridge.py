@@ -65,6 +65,7 @@ class VmGamingBridge:
         self._synced_root_ids = set()
         self._boot_save_baseline = {}
         self._active_game_hint = ''
+        self._last_save_sync = {'verified': False, 'state': 'unverified', 'game': '', 'error': ''}
         self._cache = {}
         self._cache_ts = 0.0
         self._booting = False
@@ -192,6 +193,11 @@ class VmGamingBridge:
                 info['booting'] = False
                 if isinstance(health, dict):
                     info['vm_version'] = health.get('version', '')
+        if info['state'] == 'Off':
+            with self._lock:
+                self._last_save_sync = {'verified': False, 'state': 'unverified', 'game': '', 'error': ''}
+        with self._lock:
+            info['save_sync'] = dict(self._last_save_sync)
         if info['state'] == 'Off' and self._orchestrator is not None and self._orchestrator.snapshot().get('active'):
             self._stop_memory_governor()
         elif info['state'] == 'Running' and self._orchestrator is not None and not self._orchestrator.snapshot().get('active'):
@@ -497,6 +503,20 @@ class VmGamingBridge:
                 self._synced_root_ids.update(want_ids)
                 if game_hint:
                     self._active_game_hint = str(game_hint)
+                self._last_save_sync = {
+                    'verified': True,
+                    'state': 'verified',
+                    'game': str(game_hint or ''),
+                    'error': '',
+                }
+        else:
+            with self._lock:
+                self._last_save_sync = {
+                    'verified': False,
+                    'state': 'conflict' if sr.get('conflict') else 'failed',
+                    'game': str(game_hint or ''),
+                    'error': str(sr.get('error') or ''),
+                }
         return sr
 
     @staticmethod
@@ -1536,6 +1556,27 @@ class VmGamingBridge:
         except Exception:
             return False
 
+    @staticmethod
+    def _is_vm_ip_on_host_lan(vm_ip, host_lan_ips):
+        """Return True only when vm_ip is a routable non-ICS IPv4 sharing a /24 with a real host LAN adapter."""
+        ip = str(vm_ip or '').strip()
+        if not ip or ip.count('.') != 3:
+            return False
+        if ip.startswith((
+            '127.', '169.254.', '192.168.137.',
+            '172.16.', '172.17.', '172.18.', '172.19.',
+            '172.20.', '172.21.', '172.22.', '172.23.',
+            '172.24.', '172.25.', '172.26.', '172.27.',
+            '172.28.', '172.29.', '172.30.', '172.31.',
+        )):
+            return False
+        vm_prefix = ip.rsplit('.', 1)[0]
+        for hip in (host_lan_ips or []):
+            h = str(hip or '').strip()
+            if h.count('.') == 3 and not h.startswith(('127.', '169.254.', '192.168.137.')) and h.rsplit('.', 1)[0] == vm_prefix:
+                return True
+        return False
+
     def detect_direct_udp_route(self):
         """Detect zero-host-bridge VM-to-phone direct UDP paths (External vSwitch or Kernel WinNAT 47998)."""
         now = time.monotonic()
@@ -1543,14 +1584,34 @@ class VmGamingBridge:
         if cached and (now - cached[0]) < 30.0:
             return dict(cached[1])
         info = {'mode': 'default_switch', 'kernel_nat_port': 0, 'kernel_nat_internal_ip': '', 'vm_direct_lan_ips': []}
-        # 1. Check if VM already has a LAN-routable non-172.16-31 IP (External vSwitch)
+        # 1. Verify External vSwitch explicitly (never assume arbitrary internal/ICS/NAT IPs are externally reachable)
         try:
             st = self.status()
-            vm_ip = str(st.get('ip') or '')
-            if vm_ip and not vm_ip.startswith(('172.16.', '172.17.', '172.18.', '172.19.',
-                                               '172.20.', '172.21.', '172.22.', '172.23.',
-                                               '172.24.', '172.25.', '172.26.', '172.27.',
-                                               '172.28.', '172.29.', '172.30.', '172.31.', '169.254.')):
+            vm_ip = str(st.get('ip') or '').strip()
+            is_external = False
+            if vm_ip and os.name == 'nt':
+                ps_sw = (
+                    f"$nic = Get-VMNetworkAdapter -VMName '{self.vm_name}' -ErrorAction SilentlyContinue | Select-Object -First 1; "
+                    "if ($nic -and $nic.SwitchName) { "
+                    "$sw = Get-VMSwitch -Name $nic.SwitchName -ErrorAction SilentlyContinue; "
+                    "if ($sw -and [string]$sw.SwitchType -eq 'External') { Write-Output 'EXTERNAL' } }"
+                )
+                r_sw = subprocess.run(
+                    ['powershell', '-NoProfile', '-Command', ps_sw],
+                    capture_output=True, text=True, timeout=3.0,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+                )
+                if r_sw.returncode == 0 and 'EXTERNAL' in (r_sw.stdout or ''):
+                    is_external = True
+            if not is_external and vm_ip:
+                try:
+                    import udp_p2p as _u2p
+                    host_ips = _u2p._get_local_ipv4s()
+                except Exception:
+                    host_ips = []
+                if self._is_vm_ip_on_host_lan(vm_ip, host_ips) and os.name != 'nt':
+                    is_external = True
+            if is_external and vm_ip:
                 info['mode'] = 'external_vswitch'
                 info['vm_direct_lan_ips'] = [vm_ip]
         except Exception:

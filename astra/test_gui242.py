@@ -8,7 +8,7 @@ from policy import GuardFailure
 ROOT=Path(__file__).resolve().parent
 class StateRecoveryTests(unittest.TestCase):
     def bot(self):
-        b=ProfileBot.__new__(ProfileBot);b.log=MagicMock();b.device=MagicMock();b.vision=MagicMock();b.profile={'recovery':True};b.transaction_pending=False;b.stats_result_seen=False;b.status=MagicMock();b.snapshot=MagicMock();b.ensure_storage_home=MagicMock();b.combat_start=None;b.combat_end=None;b._wait_for_internet=MagicMock()
+        b=ProfileBot.__new__(ProfileBot);b.log=MagicMock();b.device=MagicMock();b.vision=MagicMock();b.vision.welcome_back.return_value=None;b.vision.matchmaking_unavailable.return_value=None;b.profile={'recovery':True};b.transaction_pending=False;b.stats_result_seen=False;b.status=MagicMock();b.snapshot=MagicMock();b.ensure_storage_home=MagicMock();b.combat_start=None;b.combat_end=None;b._wait_for_internet=MagicMock()
         return b
     def test_result_visual_without_ocr(self):
         for n in ('gui242_stuck_victory.png','gui21_normal_result.png','victory_results.jpg'):

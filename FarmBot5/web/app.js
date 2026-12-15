@@ -998,11 +998,16 @@ const SETTINGS_GROUPS = [
   },
 ];
 
+let settingsDirty = false;
+let settingsLoadedSerial = '';
+
 function loadSettings() {
   const serial = $('accountSelect').value;
   const a = getAccount(serial);
   if (!a) return;
   const p = a.profile;
+  settingsLoadedSerial = serial;
+  settingsDirty = false;
   $('accountRunningBadge').hidden = !a.running;
 
   const modes = data.modes || ['run', 'observe', 'calibrate', 'inspect-wall', 'test-wall'];
@@ -1042,9 +1047,19 @@ function loadSettings() {
 
   html += `<div class="form-submit-row">
     <button type="submit" ${a.running ? 'disabled' : ''}>Save account settings</button>
+    <small id="settingsDirtyNote" class="hint-line" hidden style="color:var(--warn);">Unsaved changes</small>
   </div>`;
   $('settings').innerHTML = html;
 }
+
+$('settings').addEventListener('input', () => {
+  settingsDirty = true;
+  if ($('settingsDirtyNote')) $('settingsDirtyNote').hidden = false;
+});
+$('settings').addEventListener('change', () => {
+  settingsDirty = true;
+  if ($('settingsDirtyNote')) $('settingsDirtyNote').hidden = false;
+});
 
 $('settings').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -1058,12 +1073,15 @@ $('settings').addEventListener('submit', async (e) => {
       else profile[key] = input.value === '' ? null : Number(input.value);
     }
   }
-  await post(
+  const saved = await post(
     '/api/profile',
     { serial: $('accountSelect').value, name: f.name.value, profile },
     'Account settings saved'
   );
-  loadSettings();
+  if (saved) {
+    settingsDirty = false;
+    loadSettings();
+  }
 });
 
 $('copyProfileBtn').addEventListener('click', async () => {
@@ -2721,7 +2739,7 @@ async function flushBrowserSessionReport(copyToClipboard = false) {
   if (!payload) return;
   if (!copyToClipboard && payload.duration_sec < 2.0) return;
   try {
-    const res = await api('/api/session-report', { method: 'POST', body: JSON.stringify(payload) });
+    const res = await api('/api/session-report', payload);
     if (copyToClipboard && res?.text) {
       try { await navigator.clipboard.writeText(res.text); } catch (_) {}
       msg(`Session report saved to PC (${res.file || 'session_reports'}) & copied!`);
@@ -3378,7 +3396,7 @@ async function refreshSessionReportsPanel() {
         const fname = btn.getAttribute('data-pin-report');
         const nextPin = btn.getAttribute('data-pinned') !== '1';
         try {
-          await api('/api/session-reports/pin', { method: 'POST', body: JSON.stringify({ name: fname, pinned: nextPin }) });
+          await api('/api/session-reports/pin', { name: fname, pinned: nextPin });
           refreshSessionReportsPanel();
         } catch (e) {
           msg('Pin failed: ' + e.message);
@@ -3389,7 +3407,7 @@ async function refreshSessionReportsPanel() {
       btn.addEventListener('click', async () => {
         const fname = btn.getAttribute('data-del-report');
         try {
-          await api('/api/session-reports/delete', { method: 'POST', body: JSON.stringify({ name: fname }) });
+          await api('/api/session-reports/delete', { name: fname });
           refreshSessionReportsPanel();
         } catch (e) {
           msg('Delete blocked: ' + e.message);
@@ -4242,7 +4260,9 @@ function switchPage(nextPage, groupHint) {
     refreshLdplayer(false);
   }
   if (page === 'previews') renderPreviewsTab(true);
-  if (page === 'accounts') loadSettings();
+  if (page === 'accounts' && (!settingsDirty || settingsLoadedSerial !== $('accountSelect').value)) {
+    loadSettings();
+  }
   if (page === 'strategy') loadStrategy(false);
   if (page === 'analytics') {
     renderAnalytics();
@@ -4452,7 +4472,22 @@ $('pairForm').addEventListener('submit', async (e) => {
   }
 });
 
-$('accountSelect').addEventListener('change', loadSettings);
+$('accountSelect').addEventListener('change', async () => {
+  const nextSerial = $('accountSelect').value;
+  if (settingsDirty && settingsLoadedSerial && nextSerial !== settingsLoadedSerial) {
+    const ok = await openModal({
+      title: 'Discard unsaved settings?',
+      message: 'You have unsaved account settings changes. Switching accounts will discard them.',
+      confirmText: 'Discard & Switch',
+      danger: true,
+    });
+    if (!ok) {
+      $('accountSelect').value = settingsLoadedSerial;
+      return;
+    }
+  }
+  loadSettings();
+});
 $('strategySelect').addEventListener('change', () => loadStrategy(true));
 $('scope').addEventListener('change', async () => {
   await refresh();
@@ -4649,6 +4684,7 @@ let latestBuddyInvite = null;
 let gamingAutoJoined = false;
 let gamingDraftGame = { path: '', name: '' };
 let gamingUserPickedTarget = false;
+let grRemoteGpuBoostDirty = false;
 let browserGpRaf = 0;
 let browserGpLastSend = 0;
 let browserGpPrevMask = -1;
@@ -4814,7 +4850,9 @@ function renderGamingRoom(rm, isAdmin) {
   if ($('grCloseGameBtn')) $('grCloseGameBtn').hidden = !(rm.active && rm.state === 'playing');
   if ($('grRestorePrimaryBtn')) $('grRestorePrimaryBtn').hidden = !rm.primary_swapped;
   if ($('grRestoreGpuBtn')) $('grRestoreGpuBtn').hidden = !rm.gpu_profile_active;
-  if ($('grRemoteGpuBoost') && typeof rm.remote_gpu_boost === 'boolean') $('grRemoteGpuBoost').checked = rm.remote_gpu_boost;
+  if ($('grRemoteGpuBoost') && typeof rm.remote_gpu_boost === 'boolean' && !grRemoteGpuBoostDirty) {
+    $('grRemoteGpuBoost').checked = rm.remote_gpu_boost;
+  }
   if ($('grOpenRoomBtn')) $('grOpenRoomBtn').textContent = rm.active ? 'Update Room Settings' : '1. Open Room & Plug Controllers';
 
   const cInfo = rm.controllers || {};
@@ -4994,10 +5032,12 @@ function renderGamingRoom(rm, isAdmin) {
               max_slots: Number($('grSlotsSelect')?.value || '2'),
               monitor: $('grMonitorSelect')?.value || 'monitor:1',
               locked_no_touch: !!$('grNoTouchLock')?.checked,
+              remote_gpu_boost: !!$('grRemoteGpuBoost')?.checked,
               game_path: b.dataset.path,
               game_name: b.dataset.name,
             }, `Opened Gaming Room for ${b.dataset.name}`);
             if (!opened) return;
+            grRemoteGpuBoostDirty = false;
           }
           const started = await post('/api/gaming/start', { game_path: b.dataset.path, game_name: b.dataset.name }, `Launching ${b.dataset.name}...`);
           if (started) {
@@ -5137,12 +5177,16 @@ $('grOpenRoomBtn')?.addEventListener('click', async () => {
     max_slots: Number($('grSlotsSelect')?.value || '2'),
     monitor: $('grMonitorSelect')?.value || 'monitor:1',
     locked_no_touch: !!$('grNoTouchLock')?.checked,
+    remote_gpu_boost: !!$('grRemoteGpuBoost')?.checked,
     game_path: gamingDraftGame.path || selLine?.dataset?.path || (gamingRoomState && gamingRoomState.game_path) || '',
     game_name: gamingDraftGame.name || selLine?.dataset?.name || (gamingRoomState && gamingRoomState.game_name) || '',
   };
   const endpoint = (gamingRoomState && gamingRoomState.active) ? '/api/gaming/config' : '/api/gaming/open';
   const res = await post(endpoint, payload, 'Gaming Room ready & Xbox controllers plugged!');
-  if (res) loadGamingRoom(true);
+  if (res) {
+    grRemoteGpuBoostDirty = false;
+    loadGamingRoom(true);
+  }
 });
 $('grNoTouchLock')?.addEventListener('change', async () => {
   if (gamingRoomState && gamingRoomState.active) {
@@ -5184,9 +5228,11 @@ $('grRestoreGpuBtn')?.addEventListener('click', async () => {
   loadGamingRoom(true);
 });
 $('grRemoteGpuBoost')?.addEventListener('change', async () => {
+  grRemoteGpuBoostDirty = true;
   if (gamingRoomState && gamingRoomState.active) {
-    await post('/api/gaming/config', { remote_gpu_boost: !!$('grRemoteGpuBoost').checked },
+    const res = await post('/api/gaming/config', { remote_gpu_boost: !!$('grRemoteGpuBoost').checked },
       $('grRemoteGpuBoost').checked ? 'Remote-Only RTX Profile ON' : 'Remote-Only RTX Profile OFF');
+    if (res) grRemoteGpuBoostDirty = false;
     loadGamingRoom(true);
   }
 });
@@ -5245,12 +5291,28 @@ $('grStartGameBtn')?.addEventListener('click', async () => {
   }
 });
 $('grCloseGameBtn')?.addEventListener('click', async () => {
-  await post('/api/gaming/close-game', { end_session: false }, 'Game closed instantly & Monitor 1 restored!');
+  const gname = (gamingRoomState && gamingRoomState.game_name) || 'the active game';
+  const ok = await openModal({
+    title: 'End active game?',
+    message: `Close ${gname} now and restore Monitor 1? Make sure your game progress is saved first.`,
+    confirmText: 'Close Game',
+    danger: true,
+  });
+  if (!ok) return;
+  await post('/api/gaming/close-game', { end_session: false }, 'Game closed & Monitor 1 restored!');
   loadGamingRoom(true);
 });
 $('grEndRoomBtn')?.addEventListener('click', async () => {
+  const ok = await openModal({
+    title: 'End Gaming Session for everyone?',
+    message: 'All connected players will be disconnected and virtual Xbox controllers will be unplugged. Save your game first.',
+    confirmText: 'End Session',
+    danger: true,
+  });
+  if (!ok) return;
   await post('/api/gaming/end', {}, 'Gaming Room ended & virtual Xbox controllers unplugged');
   gamingAutoJoined = false;
+  grRemoteGpuBoostDirty = false;
   loadGamingRoom(true);
 });
 $('grToggleBrowserBtn')?.addEventListener('click', () => {
@@ -5473,23 +5535,29 @@ async function openV8PresetPicker() {
 }
 
 function openV8QuickSearch() {
+  const perms = (data && data.access_perms) || {};
+  const isAdmin = !data || data.access_role === 'control' || !!perms.admin;
+  const allowFiles = isAdmin || !!perms.files;
+  const allowBot = isAdmin || !!perms.bot_control;
+  const allowPc = isAdmin || !!perms.pc_control;
+  const isBuddyOnly = !isAdmin && !!perms.gaming_buddy && !perms.pc_control && !perms.bot_control && !perms.files;
   const items = [
-    { title: 'Home', sub: 'Continue playing, quick tiles & PC specs', run: () => switchPage('pcoverview', 'home') },
+    !isBuddyOnly && { title: 'Home', sub: 'Continue playing, quick tiles & PC specs', run: () => switchPage('pcoverview', 'home') },
     { title: 'Play · Game Library', sub: 'Launch PC games, controllers & Gaming VM', run: () => switchPage('gamingroom', 'play') },
-    { title: 'Remote Desktop Console', sub: 'Live 60 FPS hardware control for PC monitors', run: () => switchPage('desktop', 'pc') },
-    { title: 'All 4 Live Grid', sub: 'Simultaneous 2×2 preview of monitors & emulators', run: () => switchPage('previews', 'pc') },
-    { title: 'BotFarm', sub: 'Clash of Clans automation accounts & LDPlayer', run: () => switchPage('overview', 'farm') },
-    { title: 'Farm Accounts', sub: 'Per-account settings and bindings', run: () => switchPage('accounts', 'farm') },
-    { title: 'Attack Strategy', sub: 'Troop, hero order & spell deployment editor', run: () => switchPage('strategy', 'farm') },
-    { title: 'Farm Analytics', sub: 'Loot rates, charts & verified ledger totals', run: () => switchPage('analytics', 'farm') },
-    { title: 'PC Files & Vault', sub: 'Browse PC drives, preview media & Phone Vault', run: () => switchPage('pcfiles', 'more') },
-    { title: 'Diagnostics & Devices', sub: 'Session reports, pairing, audio & updates', run: () => switchPage('diagnostics', 'more') },
-    { title: 'Logs & Captures', sub: 'Worker logs, host log & error screenshots', run: () => switchPage('logs', 'farm') },
-    { title: 'Open Monitor 1 Fullscreen', sub: 'Jump straight to main display', run: () => openScreenInConsole('monitor:0', true) },
-    { title: 'Open Monitor 2 Fullscreen', sub: 'Jump straight to second display', run: () => openScreenInConsole('monitor:1', true) },
+    !isBuddyOnly && { title: 'Remote Desktop Console', sub: 'Live 60 FPS hardware control for PC monitors', run: () => switchPage('desktop', 'pc') },
+    !isBuddyOnly && { title: 'All 4 Live Grid', sub: 'Simultaneous 2×2 preview of monitors & emulators', run: () => switchPage('previews', 'pc') },
+    allowBot && { title: 'BotFarm', sub: 'Clash of Clans automation accounts & LDPlayer', run: () => switchPage('overview', 'farm') },
+    isAdmin && { title: 'Farm Accounts', sub: 'Per-account settings and bindings', run: () => switchPage('accounts', 'farm') },
+    isAdmin && { title: 'Attack Strategy', sub: 'Troop, hero order & spell deployment editor', run: () => switchPage('strategy', 'farm') },
+    allowBot && { title: 'Farm Analytics', sub: 'Loot rates, charts & verified ledger totals', run: () => switchPage('analytics', 'farm') },
+    allowFiles && { title: 'PC Files & Vault', sub: 'Browse PC drives, preview media & Phone Vault', run: () => switchPage('pcfiles', 'more') },
+    isAdmin && { title: 'Diagnostics & Devices', sub: 'Session reports, pairing, audio & updates', run: () => switchPage('diagnostics', 'more') },
+    isAdmin && { title: 'Logs & Captures', sub: 'Worker logs, host log & error screenshots', run: () => switchPage('logs', 'farm') },
+    allowPc && { title: 'Open Monitor 1 Fullscreen', sub: 'Jump straight to main display', run: () => openScreenInConsole('monitor:0', true) },
+    allowPc && { title: 'Open Monitor 2 Fullscreen', sub: 'Jump straight to second display', run: () => openScreenInConsole('monitor:1', true) },
     { title: 'Stream Quality Preset', sub: `Current: ${getV8StreamPreset().label}`, run: () => openV8PresetPicker() },
     { title: 'Switch Theme', sub: 'Cycle Midnight Violet / OLED / Light / System', run: () => $('v8ThemeBtn')?.click() },
-  ];
+  ].filter(Boolean);
   const lib = (gamingRoomState && gamingRoomState.library) || [];
   lib.forEach((g) => {
     items.push({
@@ -5568,6 +5636,8 @@ function updateV8PlayHealthChecks(rm) {
     setV8CheckPill('grChkPad', 'Virtual Pad', '');
   }
   const vm = (rm && rm.vm) || {};
+  const targetMon = (rm && rm.active && rm.monitor) || ($('grMonitorSelect') && $('grMonitorSelect').value) || '';
+  const usingVm = targetMon === 'vm:gaming' || (!targetMon && !!vm.available);
   if (vm.available) {
     if (vm.state === 'Running') {
       setV8CheckPill('grChkVm', vm.farmbot_ready ? `Ready (${vm.ram_gb || '?'} GB) ✓` : 'Starting…', vm.farmbot_ready ? 'ok' : 'warn');
@@ -5576,10 +5646,19 @@ function updateV8PlayHealthChecks(rm) {
     } else {
       setV8CheckPill('grChkVm', 'Ready (Auto-Boot) ✓', 'ok');
     }
-    setV8CheckPill('grChkSave', 'Protected ✓', 'ok');
+    const ss = vm.save_sync || null;
+    if (!usingVm) {
+      setV8CheckPill('grChkSave', 'Local PC', '');
+    } else if (ss && ss.verified === true) {
+      setV8CheckPill('grChkSave', 'Verified ✓', 'ok');
+    } else if (ss && (ss.state === 'conflict' || ss.state === 'failed' || ss.error)) {
+      setV8CheckPill('grChkSave', ss.state === 'conflict' ? 'Conflict — check' : 'Sync failed', 'err');
+    } else {
+      setV8CheckPill('grChkSave', 'Unverified', '');
+    }
   } else {
     setV8CheckPill('grChkVm', 'Direct PC', '');
-    setV8CheckPill('grChkSave', 'Native PC', 'ok');
+    setV8CheckPill('grChkSave', 'Local PC', '');
   }
   const connOk = $('connection')?.classList.contains('ok');
   setV8CheckPill('grChkNet', connOk ? 'Connected ✓' : 'Checking…', connOk ? 'ok' : 'warn');

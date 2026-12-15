@@ -1346,7 +1346,7 @@ footer {
 
 /* View-only and granular restricted guest capabilities (also enforced strictly on backend). */
 .view-only [data-act], .view-only [data-save-name], .view-only .name-row input,
-.view-only [data-page="pcfiles"], .view-only [data-page="accounts"],
+.view-only [data-page="pcfiles"], .view-only #pcOverviewOpenFiles, .view-only [data-page="accounts"],
 .view-only [data-page="strategy"], .view-only [data-page="logs"],
 .view-only [data-page="diagnostics"], .view-only #overviewReset,
 .view-only #ldplayerPanel, .view-only #inputToggle, .view-only #fsInputToggle,
@@ -1354,7 +1354,7 @@ footer {
 .guest-restricted [data-page="accounts"], .guest-restricted [data-page="strategy"],
 .guest-restricted [data-page="logs"], .guest-restricted [data-page="diagnostics"],
 .guest-restricted #overviewReset,
-.guest-no-files [data-page="pcfiles"],
+.guest-no-files [data-page="pcfiles"], .guest-no-files #pcOverviewOpenFiles,
 .guest-no-bot [data-page="overview"], .guest-no-bot [data-page="analytics"],
 .guest-no-bot [data-act], .guest-no-bot [data-save-name], .guest-no-bot #ldplayerPanel,
 .guest-no-pc [data-hot], .guest-no-pc #desktopText, .guest-no-pc #sendText { display: none !important; }

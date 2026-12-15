@@ -829,6 +829,7 @@ class NativeCppUdpSession:
             on_closed=self._on_udp_closed,
             timeout=2.5,
             bind_ip=self.bind_ip,
+            owner_id=self.session_id,
         )
         if not res.get('ok'):
             raise RuntimeError(res.get('error') or 'native_udp_start_failed')
@@ -887,7 +888,12 @@ class NativeCppUdpSession:
             return
         self.closed.set()
         try:
-            self.worker.stop_native_udp()
+            self.worker.stop_native_udp(owner_id=self.session_id)
+        except TypeError:
+            try:
+                self.worker.stop_native_udp()
+            except Exception:
+                pass
         except Exception:
             pass
         try:
@@ -1028,7 +1034,12 @@ class UdpP2pManager:
         if target.startswith(('monitor:', 'hwnd:')):
             try:
                 import stream_runtime as _sr
-                wk, ch = _sr.find_active_native_worker(target)
+                wk, ch = _sr.find_active_native_worker(
+                    target,
+                    quality=cfg.get('quality'),
+                    fps=cfg.get('fps'),
+                    codec=cfg.get('codec'),
+                )
                 if wk is not None and ch is not None:
                     sess = NativeCppUdpSession(self, sid, ctrl, dev_key, perms, cfg, wk, ch)
                     engine = 'native_cpp_udp'

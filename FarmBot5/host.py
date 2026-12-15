@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 800
-APK_VERSION_NAME = '8.0.0-alpha1'
+APK_VERSION_CODE = 801
+APK_VERSION_NAME = '8.0.0-alpha2'
 _WOL_CACHE = None
 
 
@@ -4632,7 +4632,12 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         try:
             self._check_origin()
-            max_len = 12 * 1024 * 1024 if path == '/api/upload-capture' else 65536
+            if path == '/api/upload-capture':
+                max_len = 12 * 1024 * 1024
+            elif path in ('/api/session-report', '/api/session-reports/chunk'):
+                max_len = 4 * 1024 * 1024
+            else:
+                max_len = 65536
             b = self.body(max_bytes=max_len)
             if path == '/api/pair':
                 try:
