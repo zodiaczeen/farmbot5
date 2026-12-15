@@ -975,6 +975,37 @@ class VmGamingBridge:
                             continue
 
                         if not force_host_overwrite and (guest_diverged or guest_newer):
+                            # Clean fast-forward: if ONLY Guest advanced since last verified sync (e.g., unclean PC reboot
+                            # after playing in VM) and Host did NOT change, safely back up Host and pull Guest -> Host
+                            # (with strict .sl2 playtime/slot non-regression check) instead of dead-ending with 409!
+                            host_unchanged = bool(prev_sha and h_sha == prev_sha)
+                            can_ff = host_unchanged
+                            if can_ff and h_full.lower().endswith('.sl2'):
+                                h_sum = self.parse_elden_ring_sl2_summary(h_full)
+                                g_sum = self.parse_elden_ring_sl2_summary(bak_tmp)
+                                if not (g_sum.get('valid') and h_sum.get('valid')
+                                        and g_sum.get('active_slots', 0) >= h_sum.get('active_slots', 0)
+                                        and g_sum.get('total_seconds', 0) >= h_sum.get('total_seconds', 0)):
+                                    can_ff = False
+                            if can_ff:
+                                try:
+                                    self._make_immutable_backup(h_full, run_tag, 'host_pre_fastforward', rid, rel, h_sha)
+                                    tmp_h = f'{h_full}.fb_in_{uuid.uuid4().hex}'
+                                    shutil.copy2(bak_tmp, tmp_h)
+                                    if self._file_sha256(tmp_h) == g_sha:
+                                        os.replace(tmp_h, h_full)
+                                        st_ff = os.stat(h_full)
+                                        ff_ticks = int(st_ff.st_mtime_ns // 100) + 116444736000000000
+                                        new_baseline[mkey] = {'sha256': g_sha, 'size': st_ff.st_size, 'host_ticks': ff_ticks}
+                                        manifest[mkey] = new_baseline[mkey]
+                                        synced += 1
+                                        continue
+                                    try:
+                                        os.remove(tmp_h)
+                                    except OSError:
+                                        pass
+                                except Exception:
+                                    pass
                             conflicts.append({
                                 'id': rid,
                                 'rel': rel,
