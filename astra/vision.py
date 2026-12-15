@@ -86,7 +86,7 @@ class Vision:
             scores[max(0, y-h):y+h, max(0, x-w):x+w] = -1
         return points
 
-    def strict_match(self, image, name: str, box: Box, threshold: float = 0.95):
+    def strict_match(self, image, name: str, box: Box, threshold: float = 0.95, max_error: float = 24.0):
         """Also reject dimmed controls behind popups; correlation alone cannot."""
         found = self.match(image, name, box, threshold)
         if not found:
@@ -94,8 +94,12 @@ class Vision:
         template = self.template(name)
         left, top = found.x - found.width // 2, found.y - found.height // 2
         actual = image[top:top + found.height, left:left + found.width]
-        error = np.abs(actual.astype(np.float32) - template.astype(np.float32)).mean()
-        return found if error <= 12.0 else None
+        error = float(np.abs(actual.astype(np.float32) - template.astype(np.float32)).mean())
+        if error > max_error:
+            return None
+        if float(actual.mean()) < float(template.mean()) * 0.78:
+            return None
+        return found
 
     def text(self, image, box: Box, digits: bool = False, variant: int = 0, price=False) -> str:
         crop = self.crop(image, box)

@@ -705,6 +705,8 @@ class ProfileBot(engine.Bot):
             raise GuardFailure('Battle recovery disabled in this profile; inspect current screen')
         if self.transaction_pending:raise GuardFailure('Unverified purchase; manual inspection required')
         attempt=0
+        last_unknown_frame=None
+        static_unknown_since=None
         # F3: Require battle/result evidence (or confirmed deployment) before crediting a raid as completed.
         completed=(phase=='return') or (getattr(self,'combat_start',None) is not None) or bool(getattr(self,'stats_result_seen',False))
         while True:
@@ -747,6 +749,21 @@ class ProfileBot(engine.Bot):
                     phase='search';completed=False
                 else:
                     self.log.warning('Recovery: no verified control on current frame')
+                if state == 'unknown' and hasattr(frame, 'shape') and hasattr(frame, 'astype'):
+                    try:
+                        import numpy as _np
+                        small = frame[::8, ::8].astype(_np.int16)
+                        if last_unknown_frame is not None and last_unknown_frame.shape == small.shape and float(_np.abs(small - last_unknown_frame).mean()) < 1.0:
+                            if static_unknown_since is None:
+                                static_unknown_since = time.monotonic()
+                        else:
+                            last_unknown_frame = small
+                            static_unknown_since = time.monotonic()
+                    except Exception:
+                        pass
+                else:
+                    last_unknown_frame = None
+                    static_unknown_since = None
             except Exception as exc:
                 self.log.warning('Battle recovery attempt rejected: %s',exc,exc_info=True)
             if attempt%6==0:
@@ -781,6 +798,20 @@ class ProfileBot(engine.Bot):
                                 'com.android.launcher', 'com.ldmnq.launcher',
                                 'com.ldmnq.ldlauncher', 'com.google.android.apps.nexuslauncher',
                             ))
+                            # If Clash of Clans itself is in foreground but frozen pixel-identical on an
+                            # unknown/loading splash screen for >=60s (18+ recovery attempts), force-restart it!
+                            if (not need_launch and attempt >= 18 and 'com.supercell.clashofclans' in focus_low
+                                    and static_unknown_since is not None and (time.monotonic() - static_unknown_since) >= 60.0):
+                                self.log.warning('Clash of Clans frozen on static loading/unknown screen for %.0fs; force-restarting app', time.monotonic() - static_unknown_since)
+                                super().status('game_reconnecting', attempt=attempt, kind='frozen_relaunch', reason='Clash of Clans frozen on loading screen; restarting app')
+                                try:
+                                    self.device.command('shell', 'am', 'force-stop', 'com.supercell.clashofclans')
+                                    self._interruptible_sleep(2)
+                                except Exception:
+                                    pass
+                                last_unknown_frame = None
+                                static_unknown_since = None
+                                need_launch = True
                     if need_launch:
                         self.log.warning('Clash of Clans not in foreground; launching/refocusing automatically')
                         super().status('game_reconnecting',attempt=attempt,kind='app_relaunch',reason='Clash of Clans closed or covered; relaunching')
