@@ -135,6 +135,24 @@ class VmGamingBridge:
         except Exception as exc:
             return False, str(exc)
 
+    def _run_in_vm(self, guest_script, timeout=15):
+        """Execute a PowerShell script block inside the Hyper-V guest via PowerShell Direct (VMBus)."""
+        if os.name != 'nt':
+            return False, 'Non-Windows host'
+        import base64 as _b64
+        b64 = _b64.b64encode(str(guest_script or '').encode('utf-8')).decode('ascii')
+        u = str(self.vm_user or 'gamibg').replace("'", "''")
+        p = str(self.vm_pass or '123456').replace("'", "''")
+        vmn = str(self.vm_name or DEFAULT_VM_NAME).replace("'", "''")
+        host_cmd = (
+            f"$pw = ConvertTo-SecureString '{p}' -AsPlainText -Force; "
+            f"$cred = New-Object System.Management.Automation.PSCredential('{u}', $pw); "
+            f"$code = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}')); "
+            f"$sb = [scriptblock]::Create($code); "
+            f"Invoke-Command -VMName '{vmn}' -Credential $cred -ScriptBlock $sb"
+        )
+        return self._run_ps(host_cmd, timeout=timeout)
+
     def _probe_vm_health(self, ip, timeout=1.5):
         if not ip:
             return False, None
