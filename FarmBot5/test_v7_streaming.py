@@ -771,6 +771,15 @@ class CloudflareTurnTests(unittest.TestCase):
         self.assertTrue(rw['turn_enabled'])
         self.assertEqual(rw['source'], 'worker')
 
+        # Custom / Self-hosted Azure coturn (zero card / zero Cloudflare dependency)
+        mgr_c = cft.CloudflareTurnManager(custom_url='20.193.10.20', custom_user='farmbot', custom_pass='s3cr3t_turn')
+        rc = mgr_c.get_ice_servers(force=True)
+        self.assertTrue(rc['turn_enabled'])
+        self.assertEqual(rc['source'], 'custom_turn')
+        udp_cc = mgr_c.get_turn_udp_creds()
+        self.assertEqual(udp_cc, {'host': '20.193.10.20', 'port': 3478, 'username': 'farmbot', 'credential': 's3cr3t_turn'})
+        self.assertNotIn('s3cr3t_turn', json.dumps(mgr_c.status()))
+
     def test_webrtc_yaml_includes_cloudflare_turn_ice_servers(self):
         import webrtc_media as wm
         import tempfile

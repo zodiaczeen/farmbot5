@@ -162,14 +162,18 @@ def _http_json(method, url, headers=None, payload=None, timeout=6.0):
 
 
 class CloudflareTurnManager:
-    """Thread-safe Cloudflare Realtime TURN credential fetcher & cache."""
+    """Thread-safe TURN credential fetcher & cache (supports Custom/Azure coturn, Cloudflare TURN, or Worker /turn)."""
 
-    def __init__(self, key_id='', api_token='', sync_url='', sync_secret='', ttl_sec=43200):
+    def __init__(self, key_id='', api_token='', sync_url='', sync_secret='',
+                 custom_url='', custom_user='', custom_pass='', ttl_sec=43200):
         self._lock = threading.Lock()
         self._key_id = str(key_id or '').strip()
         self._api_token = str(api_token or '').strip()
         self._sync_url = str(sync_url or '').strip().rstrip('/')
         self._sync_secret = str(sync_secret or '').strip()
+        self._custom_url = str(custom_url or '').strip()
+        self._custom_user = str(custom_user or '').strip()
+        self._custom_pass = str(custom_pass or '').strip()
         self._ttl_sec = max(600, min(86400, int(ttl_sec or 43200)))
 
         self._cached_ice = []
@@ -179,7 +183,8 @@ class CloudflareTurnManager:
         self._last_attempt_at = 0.0
         self._last_error = ''
 
-    def configure(self, key_id=None, api_token=None, sync_url=None, sync_secret=None):
+    def configure(self, key_id=None, api_token=None, sync_url=None, sync_secret=None,
+                  custom_url=None, custom_user=None, custom_pass=None):
         changed = False
         with self._lock:
             if key_id is not None:
@@ -202,6 +207,21 @@ class CloudflareTurnManager:
                 if v != self._sync_secret:
                     self._sync_secret = v
                     changed = True
+            if custom_url is not None:
+                v = str(custom_url).strip()
+                if v != self._custom_url:
+                    self._custom_url = v
+                    changed = True
+            if custom_user is not None:
+                v = str(custom_user).strip()
+                if v != self._custom_user:
+                    self._custom_user = v
+                    changed = True
+            if custom_pass is not None:
+                v = str(custom_pass).strip()
+                if v != self._custom_pass:
+                    self._custom_pass = v
+                    changed = True
             if changed:
                 self._cached_expires_at = 0.0
                 self._last_attempt_at = 0.0
@@ -212,7 +232,43 @@ class CloudflareTurnManager:
         tok = self._api_token or str(os.environ.get('CF_TURN_API_TOKEN') or '').strip()
         surl = self._sync_url
         ssec = self._sync_secret
-        return kid, tok, surl, ssec
+        curl = self._custom_url or str(os.environ.get('FARMBOT_TURN_URL') or '').strip()
+        cusr = self._custom_user or str(os.environ.get('FARMBOT_TURN_USER') or '').strip()
+        cpwd = self._custom_pass or str(os.environ.get('FARMBOT_TURN_PASS') or '').strip()
+        return kid, tok, surl, ssec, curl, cusr, cpwd
+
+    @staticmethod
+    def _build_custom_ice(custom_url, custom_user, custom_pass):
+        """Build standard RTCIceServer list from a self-hosted coturn host/IP or turn: URL."""
+        raw = str(custom_url or '').strip()
+        if not raw or not custom_user or not custom_pass:
+            return []
+        # Accept '1.2.3.4', '1.2.3.4:3478', 'turn:1.2.3.4:3478', or comma-separated list
+        urls = []
+        for part in raw.split(','):
+            p = part.strip()
+            if not p:
+                continue
+            if p.lower().startswith(('turn:', 'turns:')):
+                urls.append(p)
+                if '?transport=' not in p.lower() and p.lower().startswith('turn:'):
+                    urls.append(f'{p}?transport=udp')
+                    urls.append(f'{p}?transport=tcp')
+            else:
+                host_port = p if ':' in p else f'{p}:3478'
+                urls.append(f'turn:{host_port}?transport=udp')
+                urls.append(f'turn:{host_port}?transport=tcp')
+        # Deduplicate while preserving order
+        seen = []
+        for u in urls:
+            if u not in seen:
+                seen.append(u)
+        if not seen:
+            return []
+        return [
+            {'urls': ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302']},
+            {'urls': seen, 'username': custom_user, 'credential': custom_pass},
+        ]
 
     def _fetch_direct(self, key_id, api_token, ttl):
         url = f'{CF_TURN_API_BASE}/{urllib.parse.quote(key_id, safe="")}/credentials/generate-ice-servers'
@@ -249,7 +305,7 @@ class CloudflareTurnManager:
         """Return {'ok': True, 'turn_enabled': bool, 'source': str, 'expires_in_sec': int, 'iceServers': [...]}."""
         now = time.monotonic()
         with self._lock:
-            kid, tok, surl, ssec = self._effective_keys_unlocked()
+            kid, tok, surl, ssec, curl, cusr, cpwd = self._effective_keys_unlocked()
             ttl = self._ttl_sec
             # Serve cached TURN creds while at least 1h remains (or 45s retry backoff on failure/STUN-only)
             if not force:
@@ -277,7 +333,12 @@ class CloudflareTurnManager:
         source = 'stun_only'
         err = ''
 
-        if kid and tok:
+        if curl and cusr and cpwd:
+            servers = self._build_custom_ice(curl, cusr, cpwd)
+            if servers and extract_turn_udp_creds(servers):
+                turn_enabled = True
+                source = 'custom_turn'
+        if not turn_enabled and kid and tok:
             servers, err = self._fetch_direct(kid, tok, ttl)
             if servers:
                 turn_enabled = bool(extract_turn_udp_creds(servers))
@@ -327,8 +388,10 @@ class CloudflareTurnManager:
         """Safe status summary for UI/diagnostics (never exposes API tokens or TURN credentials)."""
         now = time.monotonic()
         with self._lock:
-            kid, tok, surl, ssec = self._effective_keys_unlocked()
+            kid, tok, surl, ssec, curl, cusr, cpwd = self._effective_keys_unlocked()
             return {
+                'custom_configured': bool(curl and cusr and cpwd),
+                'custom_host': curl.split(',')[0].strip() if curl else '',
                 'direct_configured': bool(kid and tok),
                 'worker_configured': bool(surl and ssec),
                 'turn_enabled': bool(self._cached_turn_enabled),

@@ -557,6 +557,9 @@ class Controller:
         self.cf_sync_secret = str(settings.get('cf_sync_secret', '') or '').strip()
         self.cf_turn_key_id = str(settings.get('cf_turn_key_id', '') or '').strip()
         self.cf_turn_api_token = str(settings.get('cf_turn_api_token', '') or '').strip()
+        self.turn_custom_url = str(settings.get('turn_custom_url', '') or '').strip()
+        self.turn_custom_user = str(settings.get('turn_custom_user', '') or '').strip()
+        self.turn_custom_pass = str(settings.get('turn_custom_pass', '') or '').strip()
         self._cf_sync_status = ''
         self._cf_tunnel = None
         self._cf_turn = None
@@ -609,6 +612,9 @@ class Controller:
                 api_token=self.cf_turn_api_token,
                 sync_url=self.cf_sync_url,
                 sync_secret=self.cf_sync_secret,
+                custom_url=self.turn_custom_url,
+                custom_user=self.turn_custom_user,
+                custom_pass=self.turn_custom_pass,
             )
         return self._cf_turn
 
@@ -625,13 +631,20 @@ class Controller:
                 'error': str(exc),
             }
 
-    def configure_turn(self, key_id='', api_token=''):
+    def configure_turn(self, key_id='', api_token='', turn_url=None, username=None, credential=None):
         kid = str(key_id or '').strip()
         tok = str(api_token or '').strip()
         with self.lock:
-            self.cf_turn_key_id = kid
-            if tok or not kid:
-                self.cf_turn_api_token = tok
+            if key_id or api_token or (turn_url is None and username is None and credential is None):
+                self.cf_turn_key_id = kid
+                if tok or not kid:
+                    self.cf_turn_api_token = tok
+            if turn_url is not None:
+                self.turn_custom_url = str(turn_url or '').strip()
+            if username is not None:
+                self.turn_custom_user = str(username or '').strip()
+            if credential is not None:
+                self.turn_custom_pass = str(credential or '').strip()
             self._save_host_settings()
         mgr = self.turn_manager()
         mgr.configure(
@@ -639,6 +652,9 @@ class Controller:
             api_token=self.cf_turn_api_token,
             sync_url=self.cf_sync_url,
             sync_secret=self.cf_sync_secret,
+            custom_url=self.turn_custom_url,
+            custom_user=self.turn_custom_user,
+            custom_pass=self.turn_custom_pass,
         )
         res = mgr.get_ice_servers(force=True)
         return {'ok': True, 'turn': mgr.status(), 'turn_enabled': bool(res.get('turn_enabled'))}
@@ -1348,6 +1364,9 @@ class Controller:
                 'cf_sync_secret': self.cf_sync_secret,
                 'cf_turn_key_id': self.cf_turn_key_id,
                 'cf_turn_api_token': self.cf_turn_api_token,
+                'turn_custom_url': self.turn_custom_url,
+                'turn_custom_user': self.turn_custom_user,
+                'turn_custom_pass': self.turn_custom_pass,
             },
         )
 
@@ -5326,9 +5345,15 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/turn/config':
                 if not self._is_local_direct():
-                    self.send(403, {'error': 'Cloudflare TURN can only be configured locally on the PC'})
+                    self.send(403, {'error': 'TURN relay can only be configured locally on the PC'})
                     return
-                self.send(200, c.configure_turn(b.get('key_id', ''), b.get('api_token', '')))
+                self.send(200, c.configure_turn(
+                    b.get('key_id', ''),
+                    b.get('api_token', ''),
+                    turn_url=b.get('turn_url') if 'turn_url' in b else None,
+                    username=b.get('username') if 'username' in b else None,
+                    credential=b.get('credential') if 'credential' in b else None,
+                ))
                 return
             if path == '/api/pc-action':
                 self.send(200, c.pc_action(str(b.get('action', ''))))
