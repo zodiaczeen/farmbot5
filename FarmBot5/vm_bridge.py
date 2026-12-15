@@ -201,22 +201,30 @@ class VmGamingBridge:
             "}; "
             "if ($pyChanged) { "
             "  Invoke-Command -Session $s -ScriptBlock { "
-            "    Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | Where-Object { $_.CommandLine -like '*host.py*' -and $_.CommandLine -notlike '*host_service.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } "
+            "    $oldPids = @(Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | Where-Object { $_.CommandLine -like '*host.py*' -and $_.CommandLine -notlike '*host_service.py*' } | Select-Object -ExpandProperty ProcessId); "
+            "    foreach ($op in $oldPids) { Stop-Process -Id $op -Force -ErrorAction SilentlyContinue }; "
+            "    Start-Sleep -Milliseconds 1800; "
+            "    for ($w = 0; $w -lt 20; $w++) { "
+            "      $curPids = @(Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | Where-Object { $_.CommandLine -like '*host.py*' -and $_.CommandLine -notlike '*host_service.py*' } | Select-Object -ExpandProperty ProcessId); "
+            "      $newPid = $curPids | Where-Object { $oldPids -notcontains $_ } | Select-Object -First 1; "
+            "      if ($newPid) { try { $h = Invoke-WebRequest -UseBasicParsing -Uri 'http://127.0.0.1:8765/api/health' -TimeoutSec 2; if ($h.StatusCode -eq 200) { break } } catch {} }; "
+            "      Start-Sleep -Milliseconds 500 "
+            "    } "
             "  } "
             "}; "
             "Write-Output \"updated=$updated pyChanged=$pyChanged\" "
             "} finally { Remove-PSSession $s -ErrorAction SilentlyContinue }"
         )
-        ok, out = self._run_ps(ps, timeout=30)
+        ok, out = self._run_ps(ps, timeout=45)
         if ok:
             with self._lock:
                 self._runtime_synced_gen = gen
             if 'pyChanged=True' in (out or ''):
-                deadline = time.monotonic() + 6.0
+                deadline = time.monotonic() + 10.0
                 while time.monotonic() < deadline:
-                    time.sleep(0.6)
                     if self.status(force=True).get('farmbot_ready'):
                         break
+                    time.sleep(0.5)
         return {'ok': ok, 'detail': (out or '').strip()}
 
     def _probe_vm_health(self, ip, timeout=1.5):
