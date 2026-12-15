@@ -1,0 +1,165 @@
+name: FarmBot Cloud Build & Tests
+
+on:
+  push:
+    branches: [v6-native]
+  workflow_dispatch:
+    inputs:
+      build_windows_exe:
+        description: "Also build Windows FarmBot5.exe & FarmBot5-Setup.exe in the cloud"
+        required: false
+        default: false
+        type: boolean
+      publish_apk_release:
+        description: "Publish signed APK to apk-latest release (requires FARMBOT_KEYSTORE_B64 secret)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  unit-tests:
+    name: Python & Worker Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Install Python test dependencies
+        run: python -m pip install --upgrade pip && pip install numpy pillow opencv-python-headless
+      - name: Run FarmBot5 core tests
+        working-directory: FarmBot5
+        run: python -m unittest test_audit_fixes test_session_report_v3 test_host_unit test_host test_stress_mechanics -v
+      - name: Run Astra core tests
+        working-directory: astra
+        run: python -m unittest test_gui22 test_patch test_vision -v
+
+  build-android-apk:
+    name: Build Android APK (Cloud)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Ensure Android SDK 35 & build-tools 35.0.0
+        run: |
+          yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0" > /dev/null
+      - name: Compile, package, and sign FarmBot5.apk
+        env:
+          FARMBOT_KEYSTORE_B64: ${{ secrets.FARMBOT_KEYSTORE_B64 }}
+          FARMBOT_KEYSTORE_PASS: ${{ secrets.FARMBOT_KEYSTORE_PASS }}
+        run: |
+          set -euo pipefail
+          BT="${ANDROID_HOME}/build-tools/35.0.0"
+          PLATFORM="${ANDROID_HOME}/platforms/android-35/android.jar"
+          ROOT="${GITHUB_WORKSPACE}/FarmBot5/android_native"
+          BUILD="${ROOT}/build"
+          KEYSTORE="${ROOT}/ci_farmbot5.jks"
+          KS_PASS="${FARMBOT_KEYSTORE_PASS:-farmbot5release}"
+          OUT_APK="${GITHUB_WORKSPACE}/FarmBot5/FarmBot5.apk"
+          OUT_META="${GITHUB_WORKSPACE}/FarmBot5/FarmBot5.apk.json"
+
+          rm -rf "${BUILD}"
+          mkdir -p "${BUILD}/compiled" "${BUILD}/gen" "${BUILD}/classes" "${BUILD}/dex" "${ROOT}/res/mipmap-xxhdpi"
+          cp -f "${GITHUB_WORKSPACE}/FarmBot5/assets/farmbot5.png" "${ROOT}/res/mipmap-xxhdpi/ic_launcher.png"
+
+          "${BT}/aapt2" compile --dir "${ROOT}/res" -o "${BUILD}/compiled/res.zip"
+          "${BT}/aapt2" link -I "${PLATFORM}" --manifest "${ROOT}/AndroidManifest.xml" --java "${BUILD}/gen" -o "${BUILD}/unsigned.apk" "${BUILD}/compiled/res.zip"
+
+          find "${BUILD}/gen" "${ROOT}/src/com/personal/farmbot5" -name '*.java' > "${BUILD}/sources.txt"
+          javac --release 11 -classpath "${PLATFORM}" -d "${BUILD}/classes" @"${BUILD}/sources.txt"
+
+          jar cf "${BUILD}/classes.jar" -C "${BUILD}/classes" .
+          "${BT}/d8" --min-api 26 --lib "${PLATFORM}" --output "${BUILD}/dex" "${BUILD}/classes.jar"
+
+          python3 -c "
+          import zipfile
+          with zipfile.ZipFile('${BUILD}/unsigned.apk', 'a', compression=zipfile.ZIP_DEFLATED) as zf:
+              zf.write('${BUILD}/dex/classes.dex', 'classes.dex')
+          "
+          "${BT}/zipalign" -f -p 4 "${BUILD}/unsigned.apk" "${BUILD}/aligned.apk"
+
+          if [ -n "${FARMBOT_KEYSTORE_B64}" ]; then
+            echo "${FARMBOT_KEYSTORE_B64}" | base64 -d > "${KEYSTORE}"
+            echo "OFFICIAL_KEYSTORE=true" >> "${GITHUB_ENV}"
+          else
+            keytool -genkeypair -keystore "${KEYSTORE}" -storepass "${KS_PASS}" -keypass "${KS_PASS}" \
+              -alias farmbot5 -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=FarmBot5CI, OU=CI, O=FarmBot, L=Cloud, S=Cloud, C=US"
+            echo "OFFICIAL_KEYSTORE=false" >> "${GITHUB_ENV}"
+          fi
+
+          "${BT}/apksigner" sign --ks "${KEYSTORE}" --ks-key-alias farmbot5 \
+            --ks-pass "pass:${KS_PASS}" --key-pass "pass:${KS_PASS}" \
+            --out "${OUT_APK}" "${BUILD}/aligned.apk"
+          "${BT}/apksigner" verify "${OUT_APK}"
+          rm -f "${KEYSTORE}"
+
+          python3 -c "
+          import hashlib, json, re, pathlib
+          apk = pathlib.Path('${OUT_APK}')
+          man = pathlib.Path('${ROOT}/AndroidManifest.xml').read_text(encoding='utf-8')
+          vc = int(re.search(r'android:versionCode=\"(\d+)\"', man).group(1))
+          vn = re.search(r'android:versionName=\"([^\"]+)\"', man).group(1)
+          sha = hashlib.sha256(apk.read_bytes()).hexdigest()
+          meta = {'sha256': sha, 'version_code': vc, 'version_name': vn}
+          pathlib.Path('${OUT_META}').write_text(json.dumps(meta, separators=(',', ':')), encoding='utf-8')
+          print('APK_META=', meta)
+          "
+      - name: Upload APK build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FarmBot5-apk
+          path: |
+            FarmBot5/FarmBot5.apk
+            FarmBot5/FarmBot5.apk.json
+          retention-days: 14
+      - name: Publish signed APK to apk-latest release
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_apk_release == true && env.OFFICIAL_KEYSTORE == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view apk-latest --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload apk-latest FarmBot5/FarmBot5.apk FarmBot5/FarmBot5.apk.json --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create apk-latest FarmBot5/FarmBot5.apk FarmBot5/FarmBot5.apk.json --repo "${GITHUB_REPOSITORY}" --target v6-native --title "FarmBot 5 Latest Android APK"
+          fi
+
+  build-windows-exe:
+    name: Build Windows EXE & Setup Installer (Cloud)
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_windows_exe == true }}
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install PySide6 & PyInstaller
+        run: python -m pip install --upgrade pip && pip install PySide6 pyinstaller
+      - name: Build FarmBot5.exe
+        working-directory: FarmBot5
+        run: pyinstaller --noconfirm --clean FarmBot5.spec
+      - name: Build FarmBot5-Setup.exe with Inno Setup
+        working-directory: FarmBot5
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (Test-Path $iscc) {
+            & $iscc FarmBot5.iss
+          } else {
+            choco install innosetup -y --no-progress
+            & $iscc FarmBot5.iss
+          }
+      - name: Upload Windows installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FarmBot5-windows-installer
+          path: FarmBot5/Output/FarmBot5-Setup.exe
+          retention-days: 14
