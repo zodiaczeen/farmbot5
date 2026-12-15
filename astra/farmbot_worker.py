@@ -889,10 +889,25 @@ class ProfileBot(engine.Bot):
                 _rand.shuffle(heroes)
             self.log.info('Pet-independent hero matches (order=%s, delay=%.2fs): %s',
                           [h[0] for h in heroes], hero_delay, [(h[0],round(h[-1],3)) for h in heroes])
-            for idx_h, (hero,template,threshold,name,_,_,_) in enumerate(heroes):
+            for idx_h, (hero,template,threshold,name,orig_x,_,_) in enumerate(heroes):
                 image=self.snapshot()
                 if self.result(image): return
+                if self.handle_event_reward(image):
+                    image=self.snapshot()
+                    if self.result(image): return
                 found=match_face(image,template,threshold)
+                if not found:
+                    # Retry once after a short settle in case an ability flash/popup transiently occluded the card
+                    time.sleep(.35)
+                    image=self.snapshot()
+                    if self.result(image): return
+                    if self.handle_event_reward(image):
+                        image=self.snapshot()
+                        if self.result(image): return
+                    found=match_face(image,template,threshold)
+                    if not found and orig_x is not None:
+                        slot_box=(max(0,int(orig_x)-95),910,min(1920,int(orig_x)+95),1080)
+                        found=match_face(image,template,max(.83,threshold-.04),box=slot_box)
                 if not found:
                     self.log.warning('Hero not reverified: %s',hero); continue
                 x,y,_=found

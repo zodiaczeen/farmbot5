@@ -1075,7 +1075,12 @@ $('copyProfileBtn').addEventListener('click', async () => {
     confirmText: 'Copy profile',
   });
   if (!ok) return;
-  await post('/api/copy-profile', { source }, 'Settings copied to other account(s)');
+  const res = await post('/api/copy-profile', { source }, 'Settings copied to other account(s)');
+  if (res) {
+    strategy = null;
+    strategySerial = null;
+    loadSettings();
+  }
 });
 
 // Strategy & Calibration Editor
@@ -1449,7 +1454,17 @@ board.addEventListener('pointerup', async (e) => {
     if (!hero) return;
     const res = await post('/api/crop-ref', { serial: strategySerial, kind: 'hero', hero, box }, 'Hero reference registered');
     if (res && res.profile) {
+      const prevOrder = strategy ? strategy.hero_order : null;
+      const prevDelay = strategy ? strategy.hero_deploy_delay : null;
+      const prevTroops = strategy ? strategy.troop_points : null;
+      const prevHeroPt = strategy ? strategy.hero_point : null;
+      const prevSiegePt = strategy ? strategy.siege_point : null;
       strategy = JSON.parse(JSON.stringify(res.profile));
+      if (Array.isArray(prevOrder) && prevOrder.length) strategy.hero_order = prevOrder;
+      if (Number.isFinite(Number(prevDelay))) strategy.hero_deploy_delay = Number(prevDelay);
+      if (Array.isArray(prevTroops) && prevTroops.length) strategy.troop_points = prevTroops;
+      if (Array.isArray(prevHeroPt) && prevHeroPt.length === 2) strategy.hero_point = prevHeroPt;
+      if (Array.isArray(prevSiegePt) && prevSiegePt.length === 2) strategy.siege_point = prevSiegePt;
       renderPlanList();
       drawStrategy();
     }
@@ -1493,7 +1508,17 @@ board.addEventListener('pointerup', async (e) => {
       'Spell registered — drag its P marker to position target'
     );
     if (res && res.profile) {
+      const prevOrder = strategy ? strategy.hero_order : null;
+      const prevDelay = strategy ? strategy.hero_deploy_delay : null;
+      const prevTroops = strategy ? strategy.troop_points : null;
+      const prevHeroPt = strategy ? strategy.hero_point : null;
+      const prevSiegePt = strategy ? strategy.siege_point : null;
       strategy = JSON.parse(JSON.stringify(res.profile));
+      if (Array.isArray(prevOrder) && prevOrder.length) strategy.hero_order = prevOrder;
+      if (Number.isFinite(Number(prevDelay))) strategy.hero_deploy_delay = Number(prevDelay);
+      if (Array.isArray(prevTroops) && prevTroops.length) strategy.troop_points = prevTroops;
+      if (Array.isArray(prevHeroPt) && prevHeroPt.length === 2) strategy.hero_point = prevHeroPt;
+      if (Array.isArray(prevSiegePt) && prevSiegePt.length === 2) strategy.siege_point = prevSiegePt;
       selectedSpellIdx = strategy.spells.length - 1;
       $('spells').value = JSON.stringify(strategy.spells, null, 2);
       setStrategyMode('spell');
@@ -1568,7 +1593,7 @@ $('saveStrategy').addEventListener('click', async () => {
   if (!strategy) return;
   try {
     const spells = JSON.parse($('spells').value);
-    await post(
+    const res = await post(
       '/api/profile',
       {
         serial: $('strategySelect').value,
@@ -1583,6 +1608,10 @@ $('saveStrategy').addEventListener('click', async () => {
       },
       'Deployment strategy saved'
     );
+    if (res) {
+      await refresh();
+      loadStrategy(true);
+    }
   } catch (e) {
     msg('Invalid spell JSON: ' + e.message);
   }
@@ -4299,7 +4328,17 @@ document.addEventListener('click', async (e) => {
     const [kind, idxStr] = btn.dataset.rmRef.split(':');
     const res = await post('/api/delete-ref', { serial: strategySerial, kind, index: Number(idxStr) }, 'Reference removed');
     if (res && res.profile) {
+      const prevOrder = strategy ? strategy.hero_order : null;
+      const prevDelay = strategy ? strategy.hero_deploy_delay : null;
+      const prevTroops = strategy ? strategy.troop_points : null;
+      const prevHeroPt = strategy ? strategy.hero_point : null;
+      const prevSiegePt = strategy ? strategy.siege_point : null;
       strategy = JSON.parse(JSON.stringify(res.profile));
+      if (Array.isArray(prevOrder) && prevOrder.length) strategy.hero_order = prevOrder;
+      if (Number.isFinite(Number(prevDelay))) strategy.hero_deploy_delay = Number(prevDelay);
+      if (Array.isArray(prevTroops) && prevTroops.length) strategy.troop_points = prevTroops;
+      if (Array.isArray(prevHeroPt) && prevHeroPt.length === 2) strategy.hero_point = prevHeroPt;
+      if (Array.isArray(prevSiegePt) && prevSiegePt.length === 2) strategy.siege_point = prevSiegePt;
       selectedSpellIdx = Math.min(selectedSpellIdx, Math.max(0, strategy.spells.length - 1));
       $('spells').value = JSON.stringify(strategy.spells, null, 2);
       renderPlanList();
@@ -4729,6 +4768,11 @@ function renderGamingRoom(rm, isAdmin) {
   const cInfo = rm.controllers || {};
   const plugged = cInfo.plugged_slots || [];
   const vmInfo = rm.vm || {};
+  if ($('grCheckRam')) $('grCheckRam').hidden = !isAdmin;
+  if (!isAdmin && $('grRamReport')) {
+    $('grRamReport').hidden = true;
+    $('grRamReport').textContent = '';
+  }
   const monSel = $('grMonitorSelect');
   if (monSel) {
     const vmOpt = monSel.querySelector('option[value="vm:gaming"]');
@@ -4762,6 +4806,10 @@ function renderGamingRoom(rm, isAdmin) {
         : '🖥 Headless Gaming VM: OFF (0 MB RAM used · auto-boots on Play, auto-stops on End Session)';
       vmBtn.textContent = running ? '⏹ Stop VM (Free RAM)' : '⚡ Pre-Warm VM';
       vmBtn.dataset.action = running ? 'stop' : 'start';
+      if (isAdmin && Number.isFinite(vmInfo.host_available_gb)) {
+        vmLine.textContent += ' · PC available ' + vmInfo.host_available_gb + ' GB';
+        if (!running && vmInfo.host_available_gb < 3) vmLine.textContent += ' · Boot requires 3 GB';
+      }
     } else {
       vmLine.hidden = true;
       vmBtn.hidden = true;
@@ -4998,6 +5046,24 @@ $('grMonitorSelect')?.addEventListener('change', async () => {
     const lbl = mon === 'vm:gaming' ? 'Headless Gaming VM (RTX 3050)' : (mon === 'monitor:0' ? 'Monitor 1' : 'Monitor 2');
     await post('/api/gaming/config', { monitor: mon }, `Switched Gaming Room to ${lbl}!`);
     loadGamingRoom(true);
+  }
+});
+$('grCheckRam')?.addEventListener('click', async () => {
+  const btn = $('grCheckRam');
+  const line = $('grRamReport');
+  btn.disabled = true;
+  line.hidden = false;
+  line.textContent = 'Checking PC memory…';
+  try {
+    const info = await api('/api/gaming/host-ram', {});
+    const top = info.apps.map(app => app.name + ' ' + app.mb + ' MB').join(' · ');
+    line.textContent = new Date().toLocaleTimeString() + ' · ' + info.available_gb +
+      ' GB available · ' + (info.can_boot ? 'Meets 3 GB minimum' : 'Below 3 GB minimum') +
+      ' · Aim for 6–7 GB before gaming. ' + (top || 'Process details unavailable.');
+  } catch (e) {
+    line.textContent = e.message;
+  } finally {
+    btn.disabled = false;
   }
 });
 $('grVmToggleBtn')?.addEventListener('click', async () => {

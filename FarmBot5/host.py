@@ -671,7 +671,13 @@ class Controller:
         return self._p2p_mgr
 
     def profile(self, s):
-        return self.load(self.profile_path(s), self.default(self.cfg, self.limits, s))
+        defaults = self.default(self.cfg, self.limits, s)
+        loaded = self.load(self.profile_path(s), defaults)
+        if isinstance(loaded, dict):
+            merged = dict(defaults)
+            merged.update(loaded)
+            return merged
+        return defaults
 
     def running(self, s):
         return s in self.procs and self.procs[s].poll() is None
