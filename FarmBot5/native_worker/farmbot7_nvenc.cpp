@@ -1953,6 +1953,7 @@ int main(int argc, char** argv) {
     bool firstFrame = true;
     int64_t statStartUs = tStartUs;
     uint64_t prevUdpPkts = 0;
+    uint64_t statsSeq = 0;
 
     while (!g_stop.load()) {
         int reqKbps = g_pending_bitrate.exchange(0);
@@ -2064,14 +2065,16 @@ int main(int argc, char** argv) {
             prevUdpPkts = curUdp;
             double capAvgMs = snapCapCnt > 0 ? (snapCapSum / (double)snapCapCnt) : 0.0;
             double encAvgMs = snapEnc > 0 ? (snapEncSum / (double)snapEnc) : 0.0;
+            ++statsSeq;
             char buf[896];
             std::snprintf(
                 buf, sizeof(buf),
-                "{\"type\":\"stats\",\"pipeline\":\"async_4stage_native_udp\",\"nvenc_async\":%s,\"udp_active\":%s,"
+                "{\"type\":\"stats\",\"stats_seq\":%llu,\"pipeline\":\"async_4stage_native_udp\",\"nvenc_async\":%s,\"udp_active\":%s,"
                 "\"udp_pkts\":%llu,\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
                 "\"cap_ms_avg\":%.2f,\"cap_ms_max\":%.2f,\"enc_ms_avg\":%.2f,\"enc_ms_max\":%.2f,"
                 "\"raw_dropped\":%d,\"out_dropped\":%d,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s,"
                 "\"enc_fails\":%d,\"last_enc_err\":\"%s\"}",
+                (unsigned long long)statsSeq,
                 enc.asyncMode ? "true" : "false",
                 g_udp.peerConnected.load() ? "true" : "false",
                 (unsigned long long)udpDelta,

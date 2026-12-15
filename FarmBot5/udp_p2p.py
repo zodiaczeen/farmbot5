@@ -129,12 +129,13 @@ def encode_video_frame_packets(token_prefix, frame_id, is_key, ts_ms, payload_by
             if g_len < 2:
                 continue
             max_len = max(len(c) for c in group)
-            parity = bytearray(max_len)
+            # XOR chunks in bulk. Little endian implicitly pads the tail
+            # of the shorter last chunk with zeros, preserving the wire format.
+            parity = 0
             len_xor = 0
             for c in group:
                 len_xor ^= len(c)
-                for i, b in enumerate(c):
-                    parity[i] ^= b
+                parity ^= int.from_bytes(c, 'little')
             # Body: frame_id(4B) + group_start(1B) + group_len(1B) + flags(1B) + ts_ms(4B) + len_xor(2B) + chunk_cnt(1B) + parity
             fhdr = struct.pack(
                 '>IBBBIHB',
@@ -146,12 +147,12 @@ def encode_video_frame_packets(token_prefix, frame_id, is_key, ts_ms, payload_by
                 len_xor & 0xFFFF,
                 chunk_cnt,
             )
-            out.append(build_packet(PKT_FEC_PARITY, token_prefix, fhdr + bytes(parity)))
+            out.append(build_packet(PKT_FEC_PARITY, token_prefix, fhdr + parity.to_bytes(max_len, 'little')))
     return out
 
 
 def decode_xor_fec_recovery(chunks_map, group_start, group_len, len_xor, parity_data):
-    """If exactly 1 chunk in [group_start, group_start + group_len) is missing, recover it via XOR."""
+    """If exactly 1 chunk in [group_start, group_start + group_len) is missing, recover it via bulk XOR."""
     missing_idx = -1
     for i in range(group_start, group_start + group_len):
         if i not in chunks_map:
@@ -160,20 +161,20 @@ def decode_xor_fec_recovery(chunks_map, group_start, group_len, len_xor, parity_
             missing_idx = i
     if missing_idx < 0:
         return None  # Already complete
-    rec = bytearray(parity_data)
+    rec_int = int.from_bytes(parity_data, 'little')
+    max_len = len(parity_data)
     rec_len = int(len_xor)
     for i in range(group_start, group_start + group_len):
         if i == missing_idx:
             continue
         c = chunks_map[i]
         rec_len ^= len(c)
-        if len(c) > len(rec):
-            rec.extend(b'\x00' * (len(c) - len(rec)))
-        for j, b in enumerate(c):
-            rec[j] ^= b
-    if rec_len < 0 or rec_len > len(rec):
+        if len(c) > max_len:
+            max_len = len(c)
+        rec_int ^= int.from_bytes(c, 'little')
+    if rec_len < 0 or rec_len > max_len:
         return None
-    return missing_idx, bytes(rec[:rec_len])
+    return missing_idx, rec_int.to_bytes(max_len, 'little')[:rec_len]
 
 
 def _get_local_ipv4s():

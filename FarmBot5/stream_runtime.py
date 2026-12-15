@@ -516,14 +516,19 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
     cap_mode = 'd3d11_zero_copy' if wk.zero_copy else 'd3d11_cross_adapter'
     ran_ok = False
     st_lock = threading.Lock()
+    last_stats_seq = 0
 
     def _emit_status_tick():
-        nonlocal last_st, pkts_out, max_send_ms, cur_kbps
+        nonlocal last_st, pkts_out, max_send_ms, cur_kbps, last_stats_seq
         with st_lock:
             now = time.monotonic()
             if now - last_st < 0.95:
                 return
             st = wk.latest_stats()
+            cur_stats_seq = int(st.get('stats_seq') or 0)
+            stats_stale = (cur_stats_seq > 0 and cur_stats_seq == last_stats_seq)
+            if cur_stats_seq > 0:
+                last_stats_seq = cur_stats_seq
             sys_res = res_sampler.sample()
             get_v_ms = state.get('_get_player_send_ms')
             eff_ms = max_send_ms
@@ -534,13 +539,15 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                         eff_ms = round(v_ms, 2)
                 except Exception:
                     pass
-            enc_fps_val = round(float(st.get('enc_fps') or pkts_out), 1)
-            cap_avg_val = round(float(st.get('cap_ms_avg') if st.get('cap_ms_avg') is not None else 0.0), 2)
-            cap_max_val = round(float(st.get('cap_ms_max') or 0.0), 2)
-            enc_avg_val = round(float(st.get('enc_ms_avg') if st.get('enc_ms_avg') is not None else 0.0), 2)
-            enc_max_val = round(float(st.get('enc_ms_max') or 0.0), 2)
-            raw_drop_val = int(st.get('raw_dropped') or 0)
-            out_drop_val = int(st.get('out_dropped') or 0)
+            enc_fps_val = 0.0 if stats_stale else round(float(st.get('enc_fps') or pkts_out), 1)
+            fresh_fps_val = 0.0 if stats_stale else round(float(st.get('fresh_fps') or 0.0), 1)
+            rep_fps_val = 0.0 if stats_stale else round(float(st.get('rep_fps') or 0.0), 1)
+            cap_avg_val = 0.0 if stats_stale else round(float(st.get('cap_ms_avg') if st.get('cap_ms_avg') is not None else 0.0), 2)
+            cap_max_val = 0.0 if stats_stale else round(float(st.get('cap_ms_max') or 0.0), 2)
+            enc_avg_val = 0.0 if stats_stale else round(float(st.get('enc_ms_avg') if st.get('enc_ms_avg') is not None else 0.0), 2)
+            enc_max_val = 0.0 if stats_stale else round(float(st.get('enc_ms_max') or 0.0), 2)
+            raw_drop_val = 0 if stats_stale else int(st.get('raw_dropped') or 0)
+            out_drop_val = 0 if stats_stale else int(st.get('out_dropped') or 0)
             new_kbps, abr_reason = abr.evaluate(
                 eff_send_ms=eff_ms,
                 enc_fps=enc_fps_val,
@@ -557,15 +564,17 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                 'codec': wk.active_codec,
                 'backend': wk.backend,
                 'pipeline': str(st.get('pipeline') or 'async_4stage_native_udp'),
+                'stats_seq': cur_stats_seq,
+                'stats_stale': stats_stale,
                 'nvenc_async': bool(st.get('nvenc_async', wk.nvenc_async)),
                 'udp_active': bool(st.get('udp_active', wk.udp_active)),
-                'udp_pkts': int(st.get('udp_pkts') or 0),
+                'udp_pkts': 0 if stats_stale else int(st.get('udp_pkts') or 0),
                 'quality': quality,
                 'fps': fps,
                 'enc_fps': enc_fps_val,
                 'enc_in_fps': enc_fps_val,
-                'fresh_cap_fps': round(float(st.get('fresh_fps') or 0.0), 1),
-                'repeat_fps': round(float(st.get('rep_fps') or 0.0), 1),
+                'fresh_cap_fps': fresh_fps_val,
+                'repeat_fps': rep_fps_val,
                 'gdi_pct': 0.0,
                 'cap_ms_avg': cap_avg_val,
                 'cap_ms_max': cap_max_val,

@@ -168,6 +168,45 @@ class TestPhase2AsyncNativeEngine(unittest.TestCase):
         self.assertTrue(ps1.is_file())
         self.assertIn('Add-NetNatStaticMapping', ps1.read_text(encoding='utf-8'))
 
+    def test_bulk_xor_fec_encode_decode_bit_exact_and_stats_seq_guard(self):
+        import struct
+        tok = b'\x11\x22\x33\x44\x55\x66\x77\x88'
+        # Non-multiple of MAX_CHUNK_DATA (1152) so final chunk is shorter (tests zero tail padding!)
+        payload = bytes((i * 37 + 13) & 0xFF for i in range(1152 * 3 + 317))
+        pkts = udp_p2p.encode_video_frame_packets(tok, 42, False, 12345, payload)
+        chunks = {}
+        fecs = []
+        for raw in pkts:
+            ptype, body = udp_p2p.parse_packet(raw, tok)
+            if ptype == udp_p2p.PKT_VIDEO_CHUNK:
+                fid, idx, cnt, flags, ts_ms = struct.unpack_from('>IBBBI', body, 0)
+                chunks[idx] = body[11:]
+            elif ptype == udp_p2p.PKT_FEC_PARITY:
+                fid, gs, gl, flags, ts_ms, lxor, cnt = struct.unpack_from('>IBBBIHB', body, 0)
+                fecs.append((gs, gl, lxor, body[14:]))
+        self.assertEqual(len(chunks), 4)
+        self.assertTrue(fecs)
+        # Verify recovery of every missing chunk (including short final chunk if grouped)
+        for gs, gl, lxor, pdata in fecs:
+            # Verify parity matches reference byte-by-byte XOR
+            grp = [chunks[i] for i in range(gs, gs + gl)]
+            ref = bytearray(max(len(c) for c in grp))
+            for c in grp:
+                for i, b in enumerate(c):
+                    ref[i] ^= b
+            self.assertEqual(pdata, bytes(ref))
+            for drop_i in range(gs, gs + gl):
+                partial = {k: v for k, v in chunks.items() if k != drop_i}
+                rec = udp_p2p.decode_xor_fec_recovery(partial, gs, gl, lxor, pdata)
+                self.assertIsNotNone(rec)
+                self.assertEqual(rec[0], drop_i)
+                self.assertEqual(rec[1], chunks[drop_i])
+        # Verify stats_seq stale-window guard in C++ and stream_runtime.py
+        cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
+        sr = (HERE / 'stream_runtime.py').read_text(encoding='utf-8')
+        self.assertIn('stats_seq', cpp)
+        self.assertIn('stats_stale', sr)
+
 
 class TestPhase3AbrAndVmUdpP2p(unittest.TestCase):
     def test_abr_steps_down_on_lan_network_congestion_and_recovers(self):
