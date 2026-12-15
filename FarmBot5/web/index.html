@@ -3,19 +3,28 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <title>FarmBot 5 · Control Center</title>
-  <link rel="stylesheet" href="/style.css?v=546">
+  <title>FarmBot · Remote Gaming &amp; PC Companion</title>
+  <link rel="stylesheet" href="/style.css?v=800">
 </head>
 <body>
-  <header>
+  <header class="v8-topbar">
     <div class="brand">
       <span class="logo">F</span>
       <div>
-        <strong>FarmBot <em>5.4</em></strong>
-        <small>CONTROL CENTER</small>
+        <strong>FarmBot</strong>
+        <small>REMOTE GAMING &amp; PC</small>
       </div>
     </div>
     <div class="header-right">
+      <button id="v8SearchBtn" class="secondary small-btn v8-icon-btn" type="button" title="Quick search (Ctrl+K)">
+        <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+        <span class="v8-hide-xs">Search</span>
+        <kbd class="v8-kbd v8-hide-sm">Ctrl K</kbd>
+      </button>
+      <button id="v8ThemeBtn" class="secondary small-btn v8-icon-btn" type="button" title="Switch theme (Midnight Violet / OLED / Light / System)">
+        <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+        <span id="v8ThemeLabel" class="v8-hide-sm">Midnight</span>
+      </button>
       <span id="sleepBadge" class="tag" hidden>PC Awake</span>
       <span id="connection" class="tag"><span class="dot"></span>Connecting</span>
     </div>
@@ -49,35 +58,82 @@
       </div>
     </section>
 
-    <div id="app" hidden>
-      <p id="viewOnlyBanner" class="panel" hidden>View-only device · screen viewing is available; controls and files are disabled.</p>
-      <div id="liveAccessPrompt" class="panel stack" hidden style="border:2px solid #A78BFA;background:rgba(45,25,84,0.92);margin-bottom:12px;"></div>
-      <nav id="nav" aria-label="Primary">
-        <button data-page="pcoverview" class="active">Overview</button>
-        <button data-page="gamingroom">🎮 Gaming Room</button>
-        <button data-page="desktop">Live Console</button>
-        <button data-page="previews">All 4 Live</button>
-        <button data-page="pcfiles">PC Files</button>
-        <button data-page="overview">BotFarm</button>
-        <button data-page="accounts">Accounts</button>
-        <button data-page="strategy">Strategy</button>
-        <button data-page="analytics">Analytics</button>
-        <button data-page="logs">Logs</button>
-        <button data-page="diagnostics">Diagnostics</button>
-      </nav>
+    <div id="app" class="v8-shell" hidden>
+      <aside id="v8Rail" class="v8-rail" aria-label="Primary navigation">
+        <div class="v8-rail-brand">
+          <span class="logo">F</span>
+          <span>FarmBot</span>
+        </div>
+        <nav id="nav" class="v8-nav" aria-label="Primary">
+          <button data-page="pcoverview" data-v8-group="home" class="active" type="button">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg>
+            <span>Home</span>
+          </button>
+          <button data-page="gamingroom" data-v8-group="play" type="button">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6H18Q21 6 22 17Q22 20.5 18 18L15 15H9L6 18Q2 20.5 2 17Q3 6 6 6M6.5 11H10.5M8.5 9V13M15.5 11.5H15.7M18 9.5H18.2"/></svg>
+            <span>Play</span>
+          </button>
+          <button data-page="desktop" data-v8-group="pc" type="button">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4H22V17H2ZM12 17V21M7 21H17"/></svg>
+            <span>Remote PC</span>
+          </button>
+          <button data-page="overview" data-v8-group="farm" type="button">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z"/></svg>
+            <span>Farm</span>
+          </button>
+          <button data-page="diagnostics" data-v8-group="more" type="button">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/></svg>
+            <span>More</span>
+          </button>
+        </nav>
+        <div class="v8-rail-foot">
+          <button data-page="pcfiles" class="v8-rail-sub" type="button">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5H10L12 8H22V20H2Z"/></svg>
+            <span>PC Files</span>
+          </button>
+          <small id="v8RailMeta">FarmBot v8 · Midnight Violet</small>
+        </div>
+      </aside>
 
-      <!-- GAMING ROOM (SINGLE PLAYER & 2-4 PLAYER LOCAL MULTIPLAYER CO-OP) -->
+      <div class="v8-workspace">
+        <p id="viewOnlyBanner" class="panel" hidden>View-only device · screen viewing is available; controls and files are disabled.</p>
+        <div id="liveAccessPrompt" class="panel stack" hidden style="border:2px solid var(--accent);background:rgba(48,41,75,0.92);margin-bottom:12px;"></div>
+
+        <!-- Contextual Sub-Navigation Pills for Remote PC, Farm & More -->
+        <div id="v8Subnav" class="v8-subnav" hidden>
+          <button data-page="desktop" data-sub-group="pc" type="button">Live Console</button>
+          <button data-page="previews" data-sub-group="pc" type="button">All 4 Live Grid</button>
+          <button data-page="overview" data-sub-group="farm" type="button">BotFarm</button>
+          <button data-page="accounts" data-sub-group="farm" type="button">Accounts</button>
+          <button data-page="strategy" data-sub-group="farm" type="button">Strategy</button>
+          <button data-page="analytics" data-sub-group="farm" type="button">Analytics</button>
+          <button data-page="logs" data-sub-group="farm" type="button">Logs</button>
+          <button data-page="pcfiles" data-sub-group="more" type="button">PC Files</button>
+          <button data-page="diagnostics" data-sub-group="more" type="button">Diagnostics &amp; Devices</button>
+          <button data-page="logs" data-sub-group="more" type="button">System Logs</button>
+        </div>
+
+      <!-- GAMING ROOM (PLAY HUB — LIBRARY, PRE-GAME CHECK & MULTIPLAYER) -->
       <section id="gamingroom" class="page" hidden>
         <div class="heading">
           <div>
-            <small>CLOUD CO-OP · ZERO-DELAY XINPUT · SHARED 60 FPS NVENC</small>
-            <h1>🎮 Gaming Room</h1>
+            <small>REMOTE GAMING · LOW-LATENCY XINPUT · ASYNC NVENC</small>
+            <h1>Play</h1>
           </div>
           <div class="actions">
             <span id="grStatusTag" class="tag">Idle</span>
-            <button id="grEnterFsBtn" type="button" hidden>🎮 Enter Game Fullscreen (60 FPS)</button>
+            <button id="grPresetBtn" class="secondary" type="button">Balanced ▾</button>
+            <button id="grEnterFsBtn" type="button" hidden>Resume Stream</button>
             <button id="grRefreshBtn" class="secondary" type="button">Refresh</button>
           </div>
+        </div>
+
+        <!-- Pre-Game Verified Health Check Strip -->
+        <div id="grHealthStrip" class="v8-health-strip">
+          <div class="v8-check-pill"><span class="v8-check-k">Controller</span><strong id="grChkPad">Checking…</strong></div>
+          <div class="v8-check-pill"><span class="v8-check-k">Gaming VM</span><strong id="grChkVm">Checking…</strong></div>
+          <div class="v8-check-pill"><span class="v8-check-k">Save Sync</span><strong id="grChkSave">Protected</strong></div>
+          <div class="v8-check-pill"><span class="v8-check-k">Network</span><strong id="grChkNet">Checking…</strong></div>
         </div>
 
         <div id="grBuddyHero" class="panel stack" hidden>
@@ -90,20 +146,21 @@
           </div>
           <p id="grBuddyHint" class="small-note">Connect your Bluetooth/USB-C controller or use the built-in On-Screen Virtual Xbox Pad once in fullscreen.</p>
           <div class="actions">
-            <button id="grReadyBtn" type="button">🎮 Ready / Detect Controller</button>
-            <button id="grBuddyJoinFsBtn" class="accent-outline" type="button">🎮 Join Game Fullscreen (60 FPS)</button>
+            <button id="grReadyBtn" type="button">Ready / Detect Controller</button>
+            <button id="grBuddyJoinFsBtn" class="accent-outline" type="button">Join Game Fullscreen</button>
           </div>
         </div>
 
         <div id="grTopShelfPanel" class="panel stack" style="margin-bottom:14px;">
-          <div class="heading" style="flex-wrap:wrap;gap:6px;">
+          <div class="heading" style="flex-wrap:wrap;gap:8px;">
             <div>
-              <small>PINNED GAMES &middot; 1-TAP PLAY ON MONITOR 2</small>
-              <h2>🎮 My Game Shelf</h2>
+              <small>GAME LIBRARY · 1-TAP PLAY</small>
+              <h2>My Games</h2>
             </div>
             <div class="actions" style="gap:6px;">
-              <button id="grTopScanBtn" class="secondary small-btn" type="button">🔍 Auto-Scan Games</button>
-              <button id="grTopBrowseBtn" class="secondary small-btn" type="button">+ Add from PC</button>
+              <input id="grSearchInput" type="search" placeholder="Search library…" style="min-width:160px;max-width:220px;">
+              <button id="grTopScanBtn" class="secondary small-btn" type="button">Auto-Scan</button>
+              <button id="grTopBrowseBtn" class="secondary small-btn" type="button">+ Add Game</button>
             </div>
           </div>
           <div id="grLibraryList" class="gr-game-grid"></div>
@@ -145,6 +202,8 @@
               <button id="grEndRoomBtn" class="danger secondary" type="button" hidden>End Session</button>
               <button id="grVmToggleBtn" class="secondary" type="button" hidden>⚡ Start VM</button>
             </div>
+            <button id="grCheckRam" class="secondary" type="button" hidden>Check PC RAM</button>
+            <p id="grRamReport" class="hint-line" hidden></p>
             <p id="grVmStatusLine" class="hint-line" hidden></p>
             <p id="grControllerStatus" class="hint-line">Controllers: click "Open Room &amp; Plug Controllers" first so Mortal Kombat / FIFA detects all players before launch.</p>
 
@@ -214,19 +273,91 @@
         </div>
       </section>
 
-      <!-- PC OVERVIEW (DEFAULT HOME DASHBOARD) -->
+      <!-- HOME HUB (CONTINUE PLAYING, QUICK ACTIONS, FARM ACTIVITY & SESSION HEALTH) -->
       <section id="pcoverview" class="page">
         <div class="heading">
           <div>
-            <small>PC COMMAND CENTER</small>
-            <h1 id="pcOverviewTitle">My PC Overview</h1>
+            <small>REMOTE GAMING &amp; PC COMPANION</small>
+            <h1 id="pcOverviewTitle">Home</h1>
           </div>
           <div class="actions">
-            <button id="pcOverviewOpenMon1" type="button">Open PC1 Fullscreen (60 FPS)</button>
-            <button id="pcOverviewOpenFiles" class="secondary" type="button">Browse PC Files</button>
+            <button id="pcOverviewOpenMon1" type="button">Open Desktop</button>
+            <button id="pcOverviewOpenFiles" class="secondary" type="button">PC Files</button>
             <button id="pcOverviewRefresh" class="secondary" type="button">Refresh</button>
           </div>
         </div>
+
+        <!-- Continue Playing Hero Banner -->
+        <div id="v8Hero" class="v8-hero">
+          <svg class="v8-hero-art" viewBox="0 0 940 260" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+            <defs><linearGradient id="v8Sky" x2="0" y2="1"><stop stop-color="#383969"/><stop offset=".6" stop-color="#ab80bd"/><stop offset="1" stop-color="#fdac83"/></linearGradient></defs>
+            <path fill="url(#v8Sky)" d="M0 0H940V260H0Z"/>
+            <circle cx="660" cy="100" r="58" fill="#ffdeab"/>
+            <path fill="#76619d" d="M0 80L330 170L470 98L540 155L610 120L669 156L800 66L940 160V260H0Z"/>
+            <path fill="#4c477a" d="M0 140L336 181L475 129L592 178L714 146L821 104L940 136V260H0Z"/>
+            <path fill="#282d53" d="M0 120L285 220L509 165L631 202L735 172L780 120L840 130L940 74V260H0Z"/>
+            <path fill="#191e39" d="M0 141L460 223L501 212L580 235L711 218L819 166L940 138V260H0ZM774 128V88H768L782 57L794 88H789V126L810 129V69H805L817 39L829 69H825V149Z"/>
+            <path stroke="#ffd59a" stroke-width="3" d="M782 95V102M817 78V89M817 102V110"/>
+          </svg>
+          <div class="v8-hero-body">
+            <div id="v8HeroTag" class="v8-hero-tag">Continue playing</div>
+            <h2 id="v8HeroTitle">Ready to play</h2>
+            <p id="v8HeroMeta">Gaming VM · Adaptive NVENC · Low-latency stream</p>
+            <div class="actions">
+              <button id="v8HeroPlayBtn" type="button">Resume</button>
+              <button id="v8HeroPresetBtn" class="secondary" type="button">Balanced ▾</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4 Quick-Action Vector Tiles -->
+        <div class="v8-quick-grid">
+          <button class="v8-tile" type="button" data-page="desktop">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4H22V17H2ZM12 17V21M7 21H17"/></svg>
+            <strong>Remote Desktop</strong>
+            <small id="v8TilePcSub">Monitors &amp; touch</small>
+          </button>
+          <button class="v8-tile" type="button" data-page="gamingroom">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 6H18Q21 6 22 17Q22 20.5 18 18L15 15H9L6 18Q2 20.5 2 17Q3 6 6 6M6.5 11H10.5M8.5 9V13"/></svg>
+            <strong>Game Library</strong>
+            <small id="v8TilePlaySub">Launch &amp; co-op</small>
+          </button>
+          <button class="v8-tile" type="button" data-page="overview">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3H10V10H3ZM14 3H21V10H14ZM3 14H10V21H3ZM14 14H21V21H14Z"/></svg>
+            <strong>BotFarm</strong>
+            <small id="v8TileFarmSub">Emulators &amp; raids</small>
+          </button>
+          <button class="v8-tile" type="button" data-page="pcfiles">
+            <svg class="v8-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 5H10L12 8H22V20H2Z"/></svg>
+            <strong>PC Files</strong>
+            <small id="v8TileFilesSub">Browse &amp; Vault</small>
+          </button>
+        </div>
+
+        <!-- Duo: Live Farm Activity & Latest Session Health Sparkline -->
+        <div class="v8-duo">
+          <div class="panel stack">
+            <div class="heading">
+              <div><small>AUTOMATION STATUS</small><h2>Farm Activity</h2></div>
+              <button class="secondary small-btn" type="button" data-page="overview">Open Farm</button>
+            </div>
+            <div id="v8HomeFarmList" class="stack"></div>
+          </div>
+          <div class="panel stack">
+            <div class="heading">
+              <div><small>REAL MEASURED TELEMETRY</small><h2>Last Session</h2></div>
+              <button class="secondary small-btn" type="button" data-page="diagnostics">Reports</button>
+            </div>
+            <div id="v8HealthSummary" class="v8-health-row">
+              <strong id="v8HealthFps">— FPS</strong>
+              <span id="v8HealthRtt">— ms RTT</span>
+              <span id="v8HealthLink" class="tag">No recent report</span>
+            </div>
+            <div id="v8HealthChart" class="v8-sparkline" aria-label="Recent session FPS chart"></div>
+            <small id="v8HealthCaption">Measured from latest saved session report</small>
+          </div>
+        </div>
+
         <div id="pcSpecMetrics" class="metrics"></div>
         <div class="accounts">
           <div class="panel stack">
@@ -234,8 +365,8 @@
               <div><small>MAIN MONITOR LIVE SNAPSHOT</small><h2>Monitor 1</h2></div>
               <button id="pcOverviewMon2Btn" class="secondary small-btn" type="button">Open Monitor 2</button>
             </div>
-            <img id="pcOverviewMonitorImg" alt="Main Monitor Preview" style="width:100%;border-radius:10px;background:#090710;cursor:pointer;min-height:140px;object-fit:contain;">
-            <p class="hint-line">Tap monitor preview to launch 60 FPS Ultra HEVC + S Pen control.</p>
+            <img id="pcOverviewMonitorImg" alt="Main Monitor Preview" style="width:100%;border-radius:12px;background:#080a10;cursor:pointer;min-height:140px;object-fit:contain;">
+            <p class="hint-line">Tap monitor preview to launch full-screen hardware-accelerated control.</p>
           </div>
           <div class="panel stack">
             <div class="heading">
@@ -759,12 +890,13 @@
           <div id="diagChecklist" class="diag-list"></div>
         </div>
       </section>
-    </div>
+      </div> <!-- /.v8-workspace -->
+    </div> <!-- /#app.v8-shell -->
 
     <div id="notice" role="status" aria-live="polite"></div>
   </main>
 
-  <footer id="footerText">FarmBot 5.1 &middot; Engine 2.4.18 &middot; Verified ledger accounting</footer>
+  <footer id="footerText">FarmBot v8 &middot; Midnight Violet &middot; Async NVENC &amp; Native UDP</footer>
 
   <!-- Custom Modal Dialog -->
   <div id="modalOverlay" class="modal-overlay" hidden>
@@ -779,7 +911,7 @@
     </div>
   </div>
 
-  <script src="/stream_client.js?v=632"></script>
-  <script src="/app.js?v=632"></script>
+  <script src="/stream_client.js?v=800"></script>
+  <script src="/app.js?v=800"></script>
 </body>
 </html>

@@ -65,15 +65,15 @@ public class MainActivity extends Activity {
     private static final String KEY_DEVICE_UUID = "my_device_uuid";
     private static final String ACTION_INSTALL_STATUS = "com.personal.farmbot5.APK_INSTALL_STATUS";
 
-    private static final int BG_DARK = Color.parseColor("#0E0B16");
-    private static final int PANEL_BG = Color.parseColor("#1A1526");
-    private static final int PANEL_LINE = Color.parseColor("#342849");
-    private static final int PURPLE_DEEP = Color.parseColor("#7544D5");
-    private static final int PURPLE_LIGHT = Color.parseColor("#A78BFA");
-    private static final int TEXT_WHITE = Color.parseColor("#F7F3FF");
-    private static final int TEXT_MUTED = Color.parseColor("#A699BA");
-    private static final int STATUS_GREEN = Color.parseColor("#6EE7B7");
-    private static final int STATUS_RED = Color.parseColor("#F87171");
+    private static final int BG_DARK = Color.parseColor("#080A10");
+    private static final int PANEL_BG = Color.parseColor("#171E2C");
+    private static final int PANEL_LINE = Color.parseColor("#2B3448");
+    private static final int PURPLE_DEEP = Color.parseColor("#6E56CF");
+    private static final int PURPLE_LIGHT = Color.parseColor("#B9A6FF");
+    private static final int TEXT_WHITE = Color.parseColor("#F4F5FB");
+    private static final int TEXT_MUTED = Color.parseColor("#ABB5CA");
+    private static final int STATUS_GREEN = Color.parseColor("#69E0B6");
+    private static final int STATUS_RED = Color.parseColor("#FF8895");
 
     private FrameLayout rootContainer;
     private LinearLayout mainColumn;
@@ -762,11 +762,11 @@ public class MainActivity extends Activity {
         topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
         topBar.setGravity(Gravity.CENTER_VERTICAL);
-        topBar.setBackgroundColor(Color.parseColor("#140F21"));
+        topBar.setBackgroundColor(Color.parseColor("#121827"));
         topBar.setPadding(dp(10), dp(8), dp(10), dp(8));
 
         // Slide-out Global PC Directory Sidebar button (shows all available PCs in system!)
-        Button sidebarBtn = makeCompactButton("☰", Color.parseColor("#2B1F47"), PANEL_LINE);
+        Button sidebarBtn = makeCompactButton("☰", Color.parseColor("#242D40"), PANEL_LINE);
         sidebarBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
         sidebarBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -778,7 +778,7 @@ public class MainActivity extends Activity {
         topBar.addView(sidebarBtn, sbLp);
 
         // Multi-PC Switcher pill (opens slidebar with all available PCs)
-        pcSwitcherBtn = makeCompactButton(getActivePcName() + " ▾", Color.parseColor("#241B38"), PANEL_LINE);
+        pcSwitcherBtn = makeCompactButton(getActivePcName() + " ▾", Color.parseColor("#1F273A"), PANEL_LINE);
         pcSwitcherBtn.setTypeface(Typeface.DEFAULT_BOLD);
         pcSwitcherBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
@@ -810,7 +810,7 @@ public class MainActivity extends Activity {
         topBar.addView(reloadBtn, rLp);
 
         // Direct one-tap Vault button (works offline anytime!)
-        Button vaultBtn = makeCompactButton("Vault", Color.parseColor("#2B1F47"), PANEL_LINE);
+        Button vaultBtn = makeCompactButton("Vault", Color.parseColor("#30294B"), PANEL_LINE);
         vaultBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             launchPhoneVault("vault");
@@ -865,12 +865,12 @@ public class MainActivity extends Activity {
         updateBanner = new LinearLayout(this);
         updateBanner.setOrientation(LinearLayout.HORIZONTAL);
         updateBanner.setGravity(Gravity.CENTER_VERTICAL);
-        updateBanner.setBackgroundColor(Color.parseColor("#2E1A54"));
+        updateBanner.setBackgroundColor(Color.parseColor("#30294B"));
         updateBanner.setPadding(dp(12), dp(8), dp(12), dp(8));
         updateBanner.setVisibility(View.GONE);
 
         updateBannerText = new TextView(this);
-        updateBannerText.setText("New FarmBot 5 APK available");
+        updateBannerText.setText("New FarmBot APK available");
         updateBannerText.setTextColor(TEXT_WHITE);
         updateBannerText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         updateBannerText.setTypeface(Typeface.DEFAULT_BOLD);
@@ -893,7 +893,7 @@ public class MainActivity extends Activity {
         lockOverlay.setVisibility(View.GONE);
 
         TextView title = new TextView(this);
-        title.setText("FarmBot 5 Locked");
+        title.setText("FarmBot Locked");
         title.setTextColor(TEXT_WHITE);
         title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
         title.setTypeface(Typeface.DEFAULT_BOLD);
@@ -908,7 +908,7 @@ public class MainActivity extends Activity {
         sub.setPadding(0, dp(10), 0, dp(22));
         lockOverlay.addView(sub);
 
-        Button unlockBtn = makeCompactButton("Unlock FarmBot 5", PURPLE_DEEP, 0);
+        Button unlockBtn = makeCompactButton("Unlock FarmBot", PURPLE_DEEP, 0);
         unlockBtn.setPadding(dp(22), dp(12), dp(22), dp(12));
         unlockBtn.setOnClickListener(v -> showBiometricGate());
         lockOverlay.addView(unlockBtn);
@@ -1191,7 +1191,7 @@ public class MainActivity extends Activity {
         card.addView(setupError);
 
         Button connectBtn = new Button(this);
-        connectBtn.setText("Connect to FarmBot 5");
+        connectBtn.setText("Connect to FarmBot");
         connectBtn.setAllCaps(false);
         connectBtn.setTextColor(TEXT_WHITE);
         connectBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);

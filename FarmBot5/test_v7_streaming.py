@@ -395,13 +395,69 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 702)
-        self.assertEqual(host.APK_VERSION_NAME, '7.0.0-alpha3')
+        self.assertEqual(host.APK_VERSION_CODE, 800)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha1')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="702"', manifest)
-        self.assertIn('android:versionName="7.0.0-alpha3"', manifest)
+        self.assertIn('android:versionCode="800"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha1"', manifest)
+        self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=7.0.0-alpha3', iss)
+        self.assertIn('AppVersion=8.0.0-alpha1', iss)
+
+
+class TestV8MidnightVioletUiRedesign(unittest.TestCase):
+    def test_web_dashboard_has_5_tab_nav_subnav_hero_and_all_pages(self):
+        html = (HERE / 'web' / 'index.html').read_text(encoding='utf-8')
+        for token in (
+            'id="v8Rail"', 'data-v8-group="home"', 'data-v8-group="play"',
+            'data-v8-group="pc"', 'data-v8-group="farm"', 'data-v8-group="more"',
+            'id="v8Subnav"', 'id="v8Hero"', 'id="v8HomeFarmList"',
+            'id="v8HealthChart"', 'id="grHealthStrip"', 'id="grSearchInput"',
+            'id="v8ThemeBtn"', 'id="v8SearchBtn"',
+        ):
+            self.assertIn(token, html)
+        for page_id in (
+            'pcoverview', 'gamingroom', 'desktop', 'previews', 'overview',
+            'accounts', 'strategy', 'analytics', 'pcfiles', 'logs', 'diagnostics',
+        ):
+            self.assertIn(f'id="{page_id}" class="page"', html)
+
+    def test_style_css_has_midnight_violet_and_theme_variants(self):
+        css = (HERE / 'web' / 'style.css').read_text(encoding='utf-8').lower()
+        for token in (
+            '#080a10', '#101521', '#171e2c', '#b9a6ff', '#69e0b6', '#ffca78', '#ff8895',
+            'data-theme="oled"', 'data-theme="light"', 'data-theme="system"',
+            'prefers-reduced-motion', '.v8-shell', '.v8-hero', '.v8-sparkline',
+        ):
+            self.assertIn(token, css)
+
+    def test_app_js_wires_v8_navigation_themes_presets_and_hub(self):
+        js = (HERE / 'web' / 'app.js').read_text(encoding='utf-8')
+        for fn in (
+            'function syncV8Navigation(', 'function applyV8Theme(',
+            'function openV8PresetPicker(', 'function openV8QuickSearch(',
+            'function updateV8HomeHub(', 'function updateV8PlayHealthChecks(',
+            'function filterV8GameLibrary(',
+        ):
+            self.assertIn(fn, js)
+
+    def test_android_native_midnight_violet_and_gaming_desktop_separation(self):
+        main_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'MainActivity.java').read_text(encoding='utf-8')
+        for token in ('#080A10', '#171E2C', '#B9A6FF', '#69E0B6', '#FF8895', 'Connect to FarmBot'):
+            self.assertIn(token, main_java)
+
+        console_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'NativeConsoleActivity.java').read_text(encoding='utf-8')
+        for token in (
+            '#EC101521', '#69E0B6', '#FF8895',
+            'if (gamingMode) clipboardRow.setVisibility(View.GONE);',
+            'if (gamingMode) shortcutsToggle.setVisibility(View.GONE);',
+            'if (gamingMode) vaultBtnRef.setVisibility(View.GONE);',
+            'if (gamingMode) penPsRow.setVisibility(View.GONE);',
+            'private void showGamingLeaveDialog()',
+            '"Leave Stream"',
+            '"End Game"',
+        ):
+            self.assertIn(token, console_java)
 
 
 if __name__ == '__main__':

@@ -574,7 +574,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         b.setMinWidth(0);
         b.setMinimumWidth(0);
         b.setPadding(dp(8), dp(6), dp(8), dp(6));
-        b.setBackground(pillBg(fill, Color.parseColor("#4C3B6E"), 8));
+        b.setBackground(pillBg(fill, Color.parseColor("#333D54"), 10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         lp.topMargin = dp(5);
@@ -603,35 +603,37 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private void buildHudOverlay(FrameLayout root) {
         hudBar = new LinearLayout(this);
         hudBar.setOrientation(LinearLayout.VERTICAL);
-        hudBar.setBackground(pillBg(Color.parseColor("#EC140F21"), Color.parseColor("#5B3F8A"), 14));
+        hudBar.setBackground(pillBg(Color.parseColor("#EC101521"), Color.parseColor("#3A435C"), 16));
         hudBar.setPadding(dp(8), dp(10), dp(8), dp(12));
 
         hudBadge = new TextView(this);
         hudBadge.setText("Connecting...");
-        hudBadge.setTextColor(Color.parseColor("#6EE7B7"));
+        hudBadge.setTextColor(Color.parseColor("#69E0B6"));
         hudBadge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10);
         hudBadge.setTypeface(Typeface.DEFAULT_BOLD);
         hudBadge.setGravity(Gravity.CENTER);
         hudBadge.setPadding(dp(2), dp(2), dp(2), dp(4));
         hudBar.addView(hudBadge);
 
-        ld1BtnRef = hudBtn("LD1", Color.parseColor("#251D38"));
+        ld1BtnRef = hudBtn("LD1", Color.parseColor("#1D2536"));
         ld1BtnRef.setOnClickListener(v -> switchStream("emu:emulator-5554", currentQuality));
-        ld2BtnRef = hudBtn("LD2", Color.parseColor("#251D38"));
+        ld2BtnRef = hudBtn("LD2", Color.parseColor("#1D2536"));
         ld2BtnRef.setOnClickListener(v -> switchStream("emu:emulator-5556", currentQuality));
-        hudBar.addView(hudPairRow(ld1BtnRef, ld2BtnRef));
+        LinearLayout ldRow = hudPairRow(ld1BtnRef, ld2BtnRef);
+        if (gamingMode) ldRow.setVisibility(View.GONE);
+        hudBar.addView(ldRow);
 
-        pc1BtnRef = hudBtn("PC1", Color.parseColor("#251D38"));
+        pc1BtnRef = hudBtn("PC1", Color.parseColor("#1D2536"));
         pc1BtnRef.setOnClickListener(v -> switchStream("monitor:0", currentQuality));
-        pc2BtnRef = hudBtn("PC2", Color.parseColor("#251D38"));
+        pc2BtnRef = hudBtn("PC2", Color.parseColor("#1D2536"));
         pc2BtnRef.setOnClickListener(v -> switchStream("monitor:1", currentQuality));
         hudBar.addView(hudPairRow(pc1BtnRef, pc2BtnRef));
 
-        vmBtnRef = hudBtn("🖥 Gaming VM", Color.parseColor("#251D38"));
+        vmBtnRef = hudBtn("🖥 Gaming VM", Color.parseColor("#30294B"));
         vmBtnRef.setOnClickListener(v -> switchStream("vm:gaming", currentQuality));
         hudBar.addView(vmBtnRef);
 
-        Button bQual = hudBtn(qualityLabel(currentQuality), Color.parseColor("#2D2246"));
+        Button bQual = hudBtn(qualityLabel(currentQuality), Color.parseColor("#242D40"));
         bQual.setOnClickListener(v -> {
             userPickedQuality = true;
             String nextQ = "1080u".equals(currentQuality) ? "1080"
@@ -640,14 +642,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             bQual.setText(qualityLabel(nextQ));
             switchStream(currentTarget, nextQ);
         });
-        fpsBtnRef = hudBtn(currentFps + "Hz", Color.parseColor("#2D2246"));
+        fpsBtnRef = hudBtn(currentFps + "Hz", Color.parseColor("#242D40"));
         fpsBtnRef.setOnClickListener(v -> {
             currentFps = (currentFps >= 90) ? 60 : 90;
             fpsBtnRef.setText(currentFps + "Hz");
             switchStream(currentTarget, currentQuality);
         });
         hudBar.addView(hudPairRow(bQual, fpsBtnRef));
-        fitModeBtnRef = hudBtn("Near", Color.parseColor("#2D2246"));
+        fitModeBtnRef = hudBtn("Near", Color.parseColor("#242D40"));
         fitModeBtnRef.setOnClickListener(v -> {
             displayFitMode = (displayFitMode + 1) % 3;
             String lbl = displayFitMode == 0 ? "Fit" : (displayFitMode == 1 ? "Near" : "Full");
@@ -660,7 +662,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         });
         hudBar.addView(fitModeBtnRef);
 
-        touchModeBtnRef = hudBtn("Scroll", Color.parseColor("#0E7490"));
+        touchModeBtnRef = hudBtn("Scroll", Color.parseColor("#1D3B4D"));
+        if (gamingMode) touchModeBtnRef.setVisibility(View.GONE);
         touchModeBtnRef.setOnClickListener(v -> {
             cancelDirectTouch();
             if (hostTouchscreen && directTouchMode) {
@@ -720,25 +723,28 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         copyBtnRef.setOnClickListener(v -> triggerCopyFromPc());
         Button pastePcBtn = hudBtn("Paste→PC", Color.parseColor("#1E3A5F"));
         pastePcBtn.setOnClickListener(v -> triggerPastePhoneToPc());
-        hudBar.addView(hudPairRow(copyBtnRef, pastePcBtn));
+        LinearLayout clipboardRow = hudPairRow(copyBtnRef, pastePcBtn);
+        if (gamingMode) clipboardRow.setVisibility(View.GONE);
+        hudBar.addView(clipboardRow);
 
-        Button shortcutsToggle = hudBtn("Shortcuts ▾", Color.parseColor("#251D38"));
+        Button shortcutsToggle = hudBtn("Shortcuts ▾", Color.parseColor("#242D40"));
+        if (gamingMode) shortcutsToggle.setVisibility(View.GONE);
         quickShortcutsRow = new LinearLayout(this);
         quickShortcutsRow.setOrientation(LinearLayout.VERTICAL);
         quickShortcutsRow.setVisibility(View.GONE);
-        Button scAltTab = hudBtn("Alt+Tab", Color.parseColor("#1E293B"));
+        Button scAltTab = hudBtn("Alt+Tab", Color.parseColor("#171E2C"));
         scAltTab.setOnClickListener(v -> sendHotkey("alt", "tab"));
-        Button scWinD = hudBtn("Win+D", Color.parseColor("#1E293B"));
+        Button scWinD = hudBtn("Win+D", Color.parseColor("#171E2C"));
         scWinD.setOnClickListener(v -> sendHotkey("win", "d"));
         quickShortcutsRow.addView(hudPairRow(scAltTab, scWinD));
-        Button scTask = hudBtn("TaskMgr", Color.parseColor("#1E293B"));
+        Button scTask = hudBtn("TaskMgr", Color.parseColor("#171E2C"));
         scTask.setOnClickListener(v -> sendHotkey("ctrl", "shift", "esc"));
-        Button scSnip = hudBtn("Snip", Color.parseColor("#1E293B"));
+        Button scSnip = hudBtn("Snip", Color.parseColor("#171E2C"));
         scSnip.setOnClickListener(v -> sendHotkey("win", "shift", "s"));
         quickShortcutsRow.addView(hudPairRow(scTask, scSnip));
-        Button scVolDn = hudBtn("Vol -", Color.parseColor("#1E293B"));
+        Button scVolDn = hudBtn("Vol -", Color.parseColor("#171E2C"));
         scVolDn.setOnClickListener(v -> sendKey("volumedown"));
-        Button scVolUp = hudBtn("Vol +", Color.parseColor("#1E293B"));
+        Button scVolUp = hudBtn("Vol +", Color.parseColor("#171E2C"));
         scVolUp.setOnClickListener(v -> sendKey("volumeup"));
         quickShortcutsRow.addView(hudPairRow(scVolDn, scVolUp));
         shortcutsToggle.setOnClickListener(v -> {
@@ -749,7 +755,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         hudBar.addView(shortcutsToggle);
         hudBar.addView(quickShortcutsRow);
 
-        vaultBtnRef = hudBtn("Vault", Color.parseColor("#251D38"));
+        vaultBtnRef = hudBtn("Vault", Color.parseColor("#242D40"));
+        if (gamingMode) vaultBtnRef.setVisibility(View.GONE);
         vaultBtnRef.setOnClickListener(v -> openPhoneVault("vault"));
         hudBar.addView(vaultBtnRef);
 
@@ -789,67 +796,73 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         hudBar.addView(hudPairRow(statsBtn, moveM2BtnRef));
         updateMonitorButtonsUi();
 
-        endGameBtnRef = hudBtn("End Game", Color.parseColor("#991B1B"));
+        endGameBtnRef = hudBtn("End Game", Color.parseColor("#4A2130"));
+        endGameBtnRef.setTextColor(Color.parseColor("#FF8895"));
         endGameBtnRef.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
         endGameBtnRef.setOnClickListener(v -> showEndGameDialog());
         hudBar.addView(endGameBtnRef);
 
-        penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#251D38"));
+        penModeBtnRef = hudBtn("Pen:Auto", Color.parseColor("#242D40"));
         penModeBtnRef.setOnClickListener(v -> {
             cancelDirectTouch();
             penOnlyMode = !penOnlyMode;
             penModeBtnRef.setText(penOnlyMode ? "Pen:ONLY" : "Pen:Auto");
             penModeBtnRef.setBackground(pillBg(
-                Color.parseColor(penOnlyMode ? "#6D28D9" : "#251D38"),
-                Color.parseColor("#4C3B6E"), 8));
+                Color.parseColor(penOnlyMode ? "#6E56CF" : "#242D40"),
+                Color.parseColor("#333D54"), 10));
             Toast.makeText(this,
                 penOnlyMode ? "Palm Rejection: Pen Only" : "Touch + S Pen Auto Mode",
                 Toast.LENGTH_SHORT).show();
         });
-        psToggleBtnRef = hudBtn("PS", Color.parseColor("#251D38"));
+        psToggleBtnRef = hudBtn("PS", Color.parseColor("#242D40"));
         psToggleBtnRef.setOnClickListener(v -> {
             psStripVisible = !psStripVisible;
             if (psStrip != null) psStrip.setVisibility(psStripVisible ? View.VISIBLE : View.GONE);
             psToggleBtnRef.setBackground(pillBg(
-                Color.parseColor(psStripVisible ? "#0E7490" : "#251D38"),
-                Color.parseColor("#4C3B6E"), 8));
+                Color.parseColor(psStripVisible ? "#0E7490" : "#242D40"),
+                Color.parseColor("#333D54"), 10));
         });
-        hudBar.addView(hudPairRow(penModeBtnRef, psToggleBtnRef));
+        LinearLayout penPsRow = hudPairRow(penModeBtnRef, psToggleBtnRef);
+        if (gamingMode) penPsRow.setVisibility(View.GONE);
+        hudBar.addView(penPsRow);
 
         zoomResetBtn = hudBtn("1.0×", Color.parseColor("#0E7490"));
         zoomResetBtn.setVisibility(View.GONE);
         zoomResetBtn.setOnClickListener(v -> resetViewportZoom());
         hudBar.addView(zoomResetBtn);
 
-        vpadBtnRef = hudBtn("🎮 Pad", Color.parseColor("#251D38"));
+        vpadBtnRef = hudBtn("🎮 Pad", Color.parseColor("#242D40"));
         vpadBtnRef.setOnClickListener(v -> toggleVirtualGamepad());
         vpadBtnRef.setOnLongClickListener(v -> { togglePadEditMode(); return true; });
-        seatsBtnRef = hudBtn("Seats", Color.parseColor("#2D2246"));
+        seatsBtnRef = hudBtn("Seats", Color.parseColor("#30294B"));
         seatsBtnRef.setVisibility(gamingMode ? View.VISIBLE : View.GONE);
         seatsBtnRef.setOnClickListener(v -> showSeatHotSwapDialog());
         hudBar.addView(hudPairRow(vpadBtnRef, seatsBtnRef));
 
-        Button bEditPad = hudBtn("⚙ Layout", Color.parseColor("#251D38"));
+        Button bEditPad = hudBtn("⚙ Layout", Color.parseColor("#242D40"));
         bEditPad.setOnClickListener(v -> togglePadEditMode());
-        Button bMarkStutter = hudBtn("⚑ Stutter", Color.parseColor("#4C1D3D"));
+        Button bMarkStutter = hudBtn("⚑ Stutter", Color.parseColor("#36232D"));
         bMarkStutter.setOnClickListener(v -> triggerStutterBookmark());
         hudBar.addView(hudPairRow(bEditPad, bMarkStutter));
 
-        Button bBack = hudBtn("Back", Color.parseColor("#251D38"));
+        Button bBack = hudBtn("Back", Color.parseColor("#242D40"));
         bBack.setOnClickListener(v -> sendKey("back"));
-        Button bHome = hudBtn("Home", Color.parseColor("#251D38"));
+        Button bHome = hudBtn("Home", Color.parseColor("#242D40"));
         bHome.setOnClickListener(v -> sendKey(isPcOrVmTarget(currentTarget) ? "home_nav" : "home"));
-        hudBar.addView(hudPairRow(bBack, bHome));
+        LinearLayout navKeyRow = hudPairRow(bBack, bHome);
+        if (gamingMode) navKeyRow.setVisibility(View.GONE);
+        hudBar.addView(navKeyRow);
 
-        appsBtnRef = hudBtn("Apps", Color.parseColor("#251D38"));
+        appsBtnRef = hudBtn("Apps", Color.parseColor("#242D40"));
+        if (gamingMode) appsBtnRef.setVisibility(View.GONE);
         appsBtnRef.setOnClickListener(v -> sendKey("recents"));
-        hudPinBtnRef = hudBtn("Auto", Color.parseColor("#251D38"));
+        hudPinBtnRef = hudBtn("Auto", Color.parseColor("#242D40"));
         hudPinBtnRef.setOnClickListener(v -> {
             hudPinned = !hudPinned;
             hudPinBtnRef.setText(hudPinned ? "Pinned" : "Auto");
             hudPinBtnRef.setBackground(pillBg(
-                Color.parseColor(hudPinned ? "#0E7490" : "#251D38"),
-                Color.parseColor("#4C3B6E"), 8));
+                Color.parseColor(hudPinned ? "#30294B" : "#242D40"),
+                Color.parseColor("#333D54"), 10));
             if (hudPinned) {
                 cancelHudAutoHide();
                 showHudBar(false);
@@ -861,10 +874,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         });
         hudBar.addView(hudPairRow(appsBtnRef, hudPinBtnRef));
 
-        Button bClean = hudBtn("🧹 Clean", Color.parseColor("#2B1F47"));
+        Button bClean = hudBtn("🧹 Clean", Color.parseColor("#242D40"));
+        if (gamingMode) bClean.setVisibility(View.GONE);
         bClean.setOnClickListener(v -> triggerPcCleanup());
-        Button bExit = hudBtn("Exit", Color.parseColor("#7544D5"));
-        bExit.setOnClickListener(v -> finish());
+        Button bExit = hudBtn(gamingMode ? "Leave" : "Exit", Color.parseColor("#6E56CF"));
+        bExit.setOnClickListener(v -> {
+            if (gamingMode) {
+                showGamingLeaveDialog();
+            } else {
+                finish();
+            }
+        });
         hudBar.addView(hudPairRow(bClean, bExit));
 
         hudScrollWrap = new ScrollView(this);
@@ -1791,14 +1811,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     }
                 }
                 uiHandler.post(() -> {
-                    if (ld1BtnRef != null) ld1BtnRef.setVisibility(allowBotControl ? View.VISIBLE : View.GONE);
-                    if (ld2BtnRef != null) ld2BtnRef.setVisibility(allowBotControl ? View.VISIBLE : View.GONE);
-                    if (copyBtnRef != null) copyBtnRef.setVisibility(allowFiles ? View.VISIBLE : View.GONE);
-                    if (vaultBtnRef != null) vaultBtnRef.setVisibility(allowFiles ? View.VISIBLE : View.GONE);
+                    if (ld1BtnRef != null) ld1BtnRef.setVisibility(allowBotControl && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (ld2BtnRef != null) ld2BtnRef.setVisibility(allowBotControl && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (copyBtnRef != null) copyBtnRef.setVisibility(allowFiles && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (vaultBtnRef != null) vaultBtnRef.setVisibility(allowFiles && !gamingMode ? View.VISIBLE : View.GONE);
                     if (penModeBtnRef != null) penModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
                     if (psToggleBtnRef != null) psToggleBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
                     if (touchModeBtnRef != null) touchModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
-                    if (kbToggleBtnRef != null) kbToggleBtnRef.setVisibility((allowPcControl || allowBotControl) ? View.VISIBLE : View.GONE);
+                    if (kbToggleBtnRef != null) kbToggleBtnRef.setVisibility((allowPcControl || allowBotControl || gamingMode) ? View.VISIBLE : View.GONE);
                     if (seatsBtnRef != null) seatsBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
                     if (endGameBtnRef != null) endGameBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
                     if (!allowBotControl && currentTarget.startsWith("emu:")) {
@@ -4643,6 +4663,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             };
             im.registerInputDeviceListener(inputDeviceListener, uiHandler);
         } catch (Exception ignored) {}
+    }
+
+    private void showGamingLeaveDialog() {
+        android.app.AlertDialog.Builder b = new android.app.AlertDialog.Builder(this)
+            .setTitle("Leave Game?")
+            .setMessage("Leaving closes the phone stream while keeping your game running on PC. Choose End Game to close the game and release resources.")
+            .setPositiveButton("Leave Stream", (d, w) -> finish())
+            .setNegativeButton("Cancel", null);
+        if (isAdminUser) {
+            b.setNeutralButton("End Game", (d, w) -> showEndGameDialog());
+        }
+        b.show();
     }
 
     private void showEndGameDialog() {

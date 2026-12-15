@@ -4145,6 +4145,9 @@ async function loadPcOverview() {
     const ramVal = d.ram_total_gb != null ? `${d.ram_used_gb} / ${d.ram_total_gb} GB (${d.ram_percent}%)` : '—';
     const mons = d.monitors || [];
     const monVal = mons.length ? mons.map(m => `${m.width}×${m.height}`).join(' + ') : '1 Display';
+    if ($('v8TilePcSub')) {
+      $('v8TilePcSub').textContent = mons.length ? `${mons.length} monitor${mons.length > 1 ? 's' : ''}` : 'Monitors & touch';
+    }
     $('pcSpecMetrics').innerHTML = `
       <div class="metric"><small>Battery / Power</small><strong>${esc(battVal)}</strong></div>
       <div class="metric"><small>CPU Load</small><strong>${esc(cpuVal)}</strong></div>
@@ -4179,7 +4182,43 @@ if ($('pcOpenWindowsList')) {
   });
 }
 
-function switchPage(nextPage) {
+let v8LastNavGroup = 'home';
+const V8_PAGE_GROUP = {
+  pcoverview: 'home',
+  gamingroom: 'play',
+  desktop: 'pc',
+  previews: 'pc',
+  overview: 'farm',
+  accounts: 'farm',
+  strategy: 'farm',
+  analytics: 'farm',
+  pcfiles: 'more',
+  diagnostics: 'more',
+};
+
+function syncV8Navigation(activePage, groupHint) {
+  let grp = groupHint || V8_PAGE_GROUP[activePage];
+  if (!grp) grp = (v8LastNavGroup === 'more' ? 'more' : 'farm');
+  v8LastNavGroup = grp;
+  document.querySelectorAll('#nav [data-v8-group]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.v8Group === grp);
+  });
+  const subnav = $('v8Subnav');
+  if (subnav) {
+    const showSub = grp === 'pc' || grp === 'farm' || grp === 'more';
+    subnav.hidden = !showSub;
+    subnav.querySelectorAll('button[data-sub-group]').forEach((btn) => {
+      const matchGrp = btn.dataset.subGroup === grp;
+      btn.hidden = !matchGrp;
+      btn.classList.toggle('active', matchGrp && btn.dataset.page === activePage);
+    });
+  }
+  document.querySelectorAll('.v8-rail-foot [data-page]').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.page === activePage);
+  });
+}
+
+function switchPage(nextPage, groupHint) {
   if (page === 'desktop' && nextPage !== 'desktop' && desktopViewing) {
     stopDesktopStream();
   }
@@ -4188,8 +4227,15 @@ function switchPage(nextPage) {
   }
   page = nextPage;
   document.querySelectorAll('.page').forEach((p) => (p.hidden = p.id !== page));
-  document.querySelectorAll('[data-page]').forEach((btn) => btn.classList.toggle('active', btn.dataset.page === page));
-  if (page === 'pcoverview') loadPcOverview();
+  document.querySelectorAll('[data-page]').forEach((btn) => {
+    if (btn.closest('#nav') || btn.closest('#v8Subnav')) return;
+    btn.classList.toggle('active', btn.dataset.page === page);
+  });
+  syncV8Navigation(page, groupHint);
+  if (page === 'pcoverview') {
+    loadPcOverview();
+    updateV8HomeHub(true);
+  }
   if (page === 'gamingroom') loadGamingRoom();
   if (page === 'overview') {
     renderOverview();
@@ -4270,7 +4316,7 @@ document.addEventListener('click', async (e) => {
   }
 
   if (btn.dataset.page) {
-    switchPage(btn.dataset.page);
+    switchPage(btn.dataset.page, btn.dataset.subGroup || btn.dataset.v8Group || null);
     return;
   }
   if (btn.dataset.mode) {
@@ -4475,7 +4521,10 @@ async function refresh() {
     syncSelect('logSelect', [...labels, 'Host System Log (PC)'], [...serials, '__host__']);
     syncSelect('scope', data.periods);
 
-    if (page === 'pcoverview') loadPcOverview();
+    if (page === 'pcoverview') {
+      loadPcOverview();
+      updateV8HomeHub(false);
+    }
   if (page === 'gamingroom') loadGamingRoom();
   if (page === 'overview') {
       renderOverview();
@@ -4607,14 +4656,17 @@ let browserGpPrevMask = -1;
 function openGamingFullscreen() {
   const mon = (gamingRoomState && gamingRoomState.monitor) || 'monitor:1';
   const seat = (gamingRoomState && gamingRoomState.my_seat) || 0;
+  const preset = getV8StreamPreset();
+  const q = preset.quality || '1080';
+  const f = preset.fps || 60;
   if (window.FarmBotNative && typeof window.FarmBotNative.openGamingConsole === 'function') {
     stopAllPreviewStreams();
-    window.FarmBotNative.openGamingConsole(mon, '1080u', 60, seat);
+    window.FarmBotNative.openGamingConsole(mon, q, f, seat);
     return;
   }
   if (window.FarmBotNative && typeof window.FarmBotNative.openNativeConsole === 'function') {
     stopAllPreviewStreams();
-    window.FarmBotNative.openNativeConsole(mon, '1080u', 60);
+    window.FarmBotNative.openNativeConsole(mon, q, f);
     return;
   }
   openScreenInConsole(mon, true);
@@ -4962,6 +5014,9 @@ function renderGamingRoom(rm, isAdmin) {
       });
     }
   }
+  filterV8GameLibrary();
+  updateV8PlayHealthChecks(rm);
+  updateV8HomeHeroFromRoom(rm);
 }
 
 async function loadGamingQuickFolders() {
@@ -5349,5 +5404,362 @@ if ($('liveAccessPrompt')) {
     }
   });
 }
+
+// ==================== FARMBOT v8 DESIGN SYSTEM: THEMES, PRESETS, HOME HUB & QUICK SEARCH ====================
+const V8_THEMES = [
+  { id: 'midnight', label: 'Midnight' },
+  { id: 'oled', label: 'OLED' },
+  { id: 'light', label: 'Light' },
+  { id: 'system', label: 'System' },
+];
+const V8_PRESETS = {
+  fast: { id: 'fast', label: 'Fast', quality: '720', fps: 60, desc: '720p · 60 FPS — favors lowest latency on busy Wi-Fi or mobile data.' },
+  balanced: { id: 'balanced', label: 'Balanced', quality: '1080', fps: 60, desc: '1080p · 60 FPS — adapts cleanly between detail and smooth pacing.' },
+  sharp: { id: 'sharp', label: 'Sharp', quality: '1080u', fps: 60, desc: '1080p Ultra · 60 FPS — maximum clarity on strong local networks.' },
+};
+
+function applyV8Theme(themeId) {
+  const valid = V8_THEMES.find((t) => t.id === themeId) || V8_THEMES[0];
+  document.documentElement.dataset.theme = valid.id;
+  try { localStorage.setItem('fb_theme', valid.id); } catch (_) {}
+  if ($('v8ThemeLabel')) $('v8ThemeLabel').textContent = valid.label;
+  if ($('v8RailMeta')) $('v8RailMeta').textContent = `FarmBot v8 · ${valid.label}`;
+}
+
+function getV8StreamPreset() {
+  let id = 'balanced';
+  try { id = localStorage.getItem('fb_stream_preset') || 'balanced'; } catch (_) {}
+  return V8_PRESETS[id] || V8_PRESETS.balanced;
+}
+
+function applyV8StreamPreset(presetId) {
+  const p = V8_PRESETS[presetId] || V8_PRESETS.balanced;
+  try { localStorage.setItem('fb_stream_preset', p.id); } catch (_) {}
+  if ($('v8HeroPresetBtn')) $('v8HeroPresetBtn').textContent = `${p.label} ▾`;
+  if ($('grPresetBtn')) $('grPresetBtn').textContent = `${p.label} ▾`;
+  if ($('desktopQuality') && $('desktopQuality').querySelector(`option[value="${p.quality}"]`)) {
+    $('desktopQuality').value = p.quality;
+  }
+  if ($('desktopMode') && $('desktopMode').querySelector(`option[value="${p.fps}"]`)) {
+    $('desktopMode').value = String(p.fps);
+  }
+  updateV8HomeHeroFromRoom(gamingRoomState);
+}
+
+async function openV8PresetPicker() {
+  const cur = getV8StreamPreset().id;
+  const bodyHtml = `
+    <div class="stack" style="gap:10px;">
+      ${Object.values(V8_PRESETS).map((p) => `
+        <button type="button" class="${p.id === cur ? '' : 'secondary'}" data-v8-pick-preset="${p.id}" style="justify-content:space-between;text-align:left;padding:12px 14px;width:100%;">
+          <span><strong>${esc(p.label)}</strong><br><small style="color:${p.id === cur ? '#151126' : 'var(--muted)'};font-weight:400;">${esc(p.desc)}</small></span>
+          <span>${p.id === cur ? '✓' : '›'}</span>
+        </button>`).join('')}
+    </div>`;
+  const modalPromise = openModal({
+    title: 'Stream Quality Preset',
+    message: 'Choose how FarmBot balances sharpness and responsiveness.',
+    bodyHtml,
+    confirmText: 'Done',
+  });
+  $('modalBody')?.querySelectorAll('[data-v8-pick-preset]').forEach((b) => {
+    b.onclick = () => {
+      applyV8StreamPreset(b.dataset.v8PickPreset);
+      $('modalConfirm')?.click();
+      msg(`Stream preset set to ${V8_PRESETS[b.dataset.v8PickPreset].label}`);
+    };
+  });
+  await modalPromise;
+}
+
+function openV8QuickSearch() {
+  const items = [
+    { title: 'Home', sub: 'Continue playing, quick tiles & PC specs', run: () => switchPage('pcoverview', 'home') },
+    { title: 'Play · Game Library', sub: 'Launch PC games, controllers & Gaming VM', run: () => switchPage('gamingroom', 'play') },
+    { title: 'Remote Desktop Console', sub: 'Live 60 FPS hardware control for PC monitors', run: () => switchPage('desktop', 'pc') },
+    { title: 'All 4 Live Grid', sub: 'Simultaneous 2×2 preview of monitors & emulators', run: () => switchPage('previews', 'pc') },
+    { title: 'BotFarm', sub: 'Clash of Clans automation accounts & LDPlayer', run: () => switchPage('overview', 'farm') },
+    { title: 'Farm Accounts', sub: 'Per-account settings and bindings', run: () => switchPage('accounts', 'farm') },
+    { title: 'Attack Strategy', sub: 'Troop, hero order & spell deployment editor', run: () => switchPage('strategy', 'farm') },
+    { title: 'Farm Analytics', sub: 'Loot rates, charts & verified ledger totals', run: () => switchPage('analytics', 'farm') },
+    { title: 'PC Files & Vault', sub: 'Browse PC drives, preview media & Phone Vault', run: () => switchPage('pcfiles', 'more') },
+    { title: 'Diagnostics & Devices', sub: 'Session reports, pairing, audio & updates', run: () => switchPage('diagnostics', 'more') },
+    { title: 'Logs & Captures', sub: 'Worker logs, host log & error screenshots', run: () => switchPage('logs', 'farm') },
+    { title: 'Open Monitor 1 Fullscreen', sub: 'Jump straight to main display', run: () => openScreenInConsole('monitor:0', true) },
+    { title: 'Open Monitor 2 Fullscreen', sub: 'Jump straight to second display', run: () => openScreenInConsole('monitor:1', true) },
+    { title: 'Stream Quality Preset', sub: `Current: ${getV8StreamPreset().label}`, run: () => openV8PresetPicker() },
+    { title: 'Switch Theme', sub: 'Cycle Midnight Violet / OLED / Light / System', run: () => $('v8ThemeBtn')?.click() },
+  ];
+  const lib = (gamingRoomState && gamingRoomState.library) || [];
+  lib.forEach((g) => {
+    items.push({
+      title: `Game: ${g.name}`,
+      sub: 'Open Play & select game',
+      run: () => {
+        gamingDraftGame = { path: g.path, name: g.name };
+        switchPage('gamingroom', 'play');
+      },
+    });
+  });
+
+  const renderMatches = (query) => {
+    const q = (query || '').trim().toLowerCase();
+    const list = $('v8SearchResults');
+    if (!list) return [];
+    const hits = items.filter((it) => !q || it.title.toLowerCase().includes(q) || it.sub.toLowerCase().includes(q)).slice(0, 10);
+    list.innerHTML = hits.length
+      ? hits.map((it, idx) => `<button type="button" class="v8-search-item" data-v8-sidx="${idx}"><span><strong>${esc(it.title)}</strong><br><small style="color:var(--muted);font-weight:400;">${esc(it.sub)}</small></span><span style="color:var(--muted);">↵</span></button>`).join('')
+      : '<p class="hint-line">No matching actions or games.</p>';
+    list.querySelectorAll('[data-v8-sidx]').forEach((b) => {
+      b.onclick = () => {
+        const chosen = hits[Number(b.dataset.v8Sidx)];
+        $('modalCancel')?.click();
+        if (chosen) chosen.run();
+      };
+    });
+    return hits;
+  };
+
+  openModal({
+    title: 'Quick Search',
+    message: 'Jump to any screen, game, monitor, or setting.',
+    bodyHtml: '<input id="v8SearchInput" type="search" placeholder="Type to search (e.g. Elden Ring, Files, Analytics, Theme)..." autocomplete="off"><div id="v8SearchResults" class="v8-search-list" style="margin-top:10px;"></div>',
+    confirmText: 'Close',
+  });
+  let currentHits = renderMatches('');
+  const inp = $('v8SearchInput');
+  if (inp) {
+    setTimeout(() => inp.focus(), 20);
+    inp.addEventListener('input', () => { currentHits = renderMatches(inp.value); });
+    inp.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && currentHits.length) {
+        ev.preventDefault();
+        const chosen = currentHits[0];
+        $('modalCancel')?.click();
+        chosen.run();
+      }
+    });
+  }
+}
+
+function filterV8GameLibrary() {
+  const inp = $('grSearchInput');
+  const libEl = $('grLibraryList');
+  if (!inp || !libEl) return;
+  const q = (inp.value || '').trim().toLowerCase();
+  libEl.querySelectorAll('.gr-game-card').forEach((card) => {
+    const txt = (card.textContent || '').toLowerCase();
+    card.hidden = !!(q && !txt.includes(q));
+  });
+}
+
+function setV8CheckPill(elId, text, state) {
+  const el = $(elId);
+  if (!el) return;
+  el.textContent = text;
+  el.className = state === 'ok' ? 'v8-ok' : state === 'warn' ? 'v8-warn' : state === 'err' ? 'v8-err' : '';
+}
+
+function updateV8PlayHealthChecks(rm) {
+  const gp = detectBrowserGamepadInfo();
+  if (gp.type === 'physical') {
+    setV8CheckPill('grChkPad', 'Connected ✓', 'ok');
+  } else {
+    setV8CheckPill('grChkPad', 'Virtual Pad', '');
+  }
+  const vm = (rm && rm.vm) || {};
+  if (vm.available) {
+    if (vm.state === 'Running') {
+      setV8CheckPill('grChkVm', vm.farmbot_ready ? `Ready (${vm.ram_gb || '?'} GB) ✓` : 'Starting…', vm.farmbot_ready ? 'ok' : 'warn');
+    } else if (Number.isFinite(vm.host_available_gb) && vm.host_available_gb < 3) {
+      setV8CheckPill('grChkVm', `Low RAM (${vm.host_available_gb} GB)`, 'warn');
+    } else {
+      setV8CheckPill('grChkVm', 'Ready (Auto-Boot) ✓', 'ok');
+    }
+    setV8CheckPill('grChkSave', 'Protected ✓', 'ok');
+  } else {
+    setV8CheckPill('grChkVm', 'Direct PC', '');
+    setV8CheckPill('grChkSave', 'Native PC', 'ok');
+  }
+  const connOk = $('connection')?.classList.contains('ok');
+  setV8CheckPill('grChkNet', connOk ? 'Connected ✓' : 'Checking…', connOk ? 'ok' : 'warn');
+}
+
+function updateV8HomeHeroFromRoom(rm) {
+  const titleEl = $('v8HeroTitle');
+  if (!titleEl) return;
+  const preset = getV8StreamPreset();
+  if ($('v8HeroPresetBtn')) $('v8HeroPresetBtn').textContent = `${preset.label} ▾`;
+  if ($('grPresetBtn')) $('grPresetBtn').textContent = `${preset.label} ▾`;
+
+  const lib = (rm && rm.library) || [];
+  const activePlaying = !!(rm && rm.active && rm.state === 'playing');
+  const activeRoom = !!(rm && rm.active);
+  const topGame = (rm && rm.game_name) || (lib[0] && lib[0].name) || '';
+  const targetLbl = (rm && rm.monitor === 'vm:gaming') || (rm && rm.vm && rm.vm.available)
+    ? 'Gaming VM'
+    : 'Direct PC';
+
+  if ($('v8TilePlaySub')) {
+    $('v8TilePlaySub').textContent = activePlaying && topGame
+      ? `Playing ${topGame}`
+      : (lib.length ? `${lib.length} game${lib.length > 1 ? 's' : ''}` : 'Launch & co-op');
+  }
+
+  if (activePlaying) {
+    if ($('v8HeroTag')) $('v8HeroTag').textContent = 'Session active';
+    titleEl.textContent = topGame || 'Active Game Session';
+    if ($('v8HeroMeta')) $('v8HeroMeta').textContent = `${targetLbl} · ${preset.label} (${preset.quality.toUpperCase()} · ${preset.fps} FPS)`;
+    if ($('v8HeroPlayBtn')) $('v8HeroPlayBtn').textContent = 'Resume';
+  } else if (topGame) {
+    if ($('v8HeroTag')) $('v8HeroTag').textContent = activeRoom ? 'Lobby ready' : 'Continue playing';
+    titleEl.textContent = topGame;
+    if ($('v8HeroMeta')) $('v8HeroMeta').textContent = `${targetLbl} · ${preset.label} · Click to open or resume`;
+    if ($('v8HeroPlayBtn')) $('v8HeroPlayBtn').textContent = activeRoom ? 'Enter Stream' : 'Open Play';
+  } else {
+    if ($('v8HeroTag')) $('v8HeroTag').textContent = 'Game library';
+    titleEl.textContent = 'Ready to play';
+    if ($('v8HeroMeta')) $('v8HeroMeta').textContent = `${targetLbl} · Add PC games in Play for 1-tap launch`;
+    if ($('v8HeroPlayBtn')) $('v8HeroPlayBtn').textContent = 'Open Play';
+  }
+}
+
+let v8LastHealthFetchMs = 0;
+let v8LastHealthFile = '';
+let v8LastRoomFetchMs = 0;
+
+async function updateV8HomeHub(force) {
+  // 1. Live Farm Activity card & Quick Tile
+  const farmList = $('v8HomeFarmList');
+  if (farmList && data && Array.isArray(data.accounts)) {
+    const accs = data.accounts;
+    const runningCount = accs.filter((a) => a.running && !a.paused).length;
+    if ($('v8TileFarmSub')) {
+      $('v8TileFarmSub').textContent = runningCount
+        ? `${runningCount} running · ${accs.length} total`
+        : (accs.length ? `All paused · ${accs.length} account${accs.length > 1 ? 's' : ''}` : 'No accounts');
+    }
+    if (!accs.length) {
+      farmList.innerHTML = '<p class="hint-line">No Clash of Clans accounts configured yet.</p>';
+    } else {
+      farmList.innerHTML = accs.map((a) => {
+        const isRun = !!a.running;
+        const isPaused = !!a.paused;
+        const statusTxt = isRun ? (isPaused ? 'Paused' : 'Running') : 'Stopped';
+        const raids = (a.stats && Number.isFinite(Number(a.stats.attacks))) ? ` · ${a.stats.attacks} raids` : '';
+        const act = isRun ? (isPaused ? 'resume' : 'pause') : 'start';
+        const actLbl = isRun ? (isPaused ? 'Resume' : 'Pause') : 'Start';
+        const dotCls = isRun && !isPaused ? 'v8-ok' : 'muted';
+        return `<div class="v8-farm-row">
+          <div style="min-width:0;">
+            <strong>${esc(a.name || a.serial)}</strong><br>
+            <small class="${dotCls}">● ${esc(statusTxt + raids)}</small>
+          </div>
+          <button type="button" class="secondary small-btn" data-act="${act}" data-serial="${esc(a.serial)}">${actLbl}</button>
+        </div>`;
+      }).join('');
+    }
+  }
+
+  // 2. Gaming Room status for Hero (throttled to every 15s unless forced)
+  const now = Date.now();
+  if (force || !gamingRoomState || (now - v8LastRoomFetchMs > 15000)) {
+    v8LastRoomFetchMs = now;
+    try {
+      const rm = await api('/api/gaming/status');
+      if (rm) {
+        gamingRoomState = rm;
+        updateV8HomeHeroFromRoom(rm);
+      }
+    } catch (_) {
+      updateV8HomeHeroFromRoom(gamingRoomState);
+    }
+  } else {
+    updateV8HomeHeroFromRoom(gamingRoomState);
+  }
+
+  // 3. Last Session Health Sparkline from real saved session reports (throttled to 30s)
+  if (force || (now - v8LastHealthFetchMs > 30000)) {
+    v8LastHealthFetchMs = now;
+    try {
+      const res = await api('/api/session-reports?limit=1');
+      const items = (res && res.items) || [];
+      if (!items.length) {
+        if ($('v8HealthFps')) $('v8HealthFps').textContent = '— FPS';
+        if ($('v8HealthRtt')) $('v8HealthRtt').textContent = '— ms RTT';
+        if ($('v8HealthLink')) { $('v8HealthLink').textContent = 'No recent report'; $('v8HealthLink').className = 'tag'; }
+        if ($('v8HealthChart')) $('v8HealthChart').innerHTML = '';
+        if ($('v8HealthCaption')) $('v8HealthCaption').textContent = 'Complete a streaming session to see measured FPS & RTT.';
+        return;
+      }
+      const latest = items[0];
+      const summary = String(latest.summary || '');
+      const fpsMatch = summary.match(/(\d+(?:\.\d+)?)\s*FPS/i);
+      const rttMatch = summary.match(/RTT[^0-9]*(\d+(?:\.\d+)?)\s*ms/i) || summary.match(/(\d+(?:\.\d+)?)\s*ms\s*RTT/i);
+      const ok = summary.startsWith('OK:');
+      if ($('v8HealthFps')) $('v8HealthFps').textContent = fpsMatch ? `${fpsMatch[1]} FPS` : 'Report saved';
+      if ($('v8HealthRtt')) $('v8HealthRtt').textContent = rttMatch ? `${rttMatch[1]} ms RTT` : (latest.target || 'Measured');
+      if ($('v8HealthLink')) {
+        $('v8HealthLink').textContent = ok ? 'Healthy' : 'Check report';
+        $('v8HealthLink').className = 'tag ' + (ok ? 'ok' : 'err');
+      }
+      if ($('v8HealthCaption')) $('v8HealthCaption').textContent = `${latest.file} · ${summary.slice(0, 72)}`;
+
+      if (latest.file && latest.file !== v8LastHealthFile && $('v8HealthChart')) {
+        v8LastHealthFile = latest.file;
+        const rf = await api('/api/session-reports/file?name=' + encodeURIComponent(latest.file));
+        const txt = (rf && rf.text) || '';
+        const fpsVals = [];
+        const lines = txt.split(/\r?\n/);
+        for (const ln of lines) {
+          const m = ln.match(/^\+\d+(?:\.\d+)?s\s+\|\s*(\d+(?:\.\d+)?)\s*fps/i);
+          if (m) fpsVals.push(Number(m[1]));
+        }
+        const tail = fpsVals.slice(-24);
+        if (tail.length) {
+          const avg = tail.reduce((a, b) => a + b, 0) / tail.length;
+          if (!fpsMatch && $('v8HealthFps')) $('v8HealthFps').textContent = `${avg.toFixed(1)} FPS`;
+          $('v8HealthChart').innerHTML = tail.map((n) => {
+            const h = Math.max(12, Math.min(100, Math.round((n / 60) * 100)));
+            const cls = n < 40 ? 'err' : n < 54 ? 'warn' : '';
+            return `<i class="${cls}" style="height:${h}%" title="${n.toFixed(1)} FPS"></i>`;
+          }).join('');
+        } else {
+          $('v8HealthChart').innerHTML = '';
+        }
+      }
+    } catch (_) {}
+  }
+}
+
+// Wire v8 Theme, Search, Preset & Hero Controls
+applyV8Theme((() => { try { return localStorage.getItem('fb_theme') || 'midnight'; } catch (_) { return 'midnight'; } })());
+applyV8StreamPreset(getV8StreamPreset().id);
+syncV8Navigation(page, 'home');
+
+$('v8ThemeBtn')?.addEventListener('click', () => {
+  const cur = document.documentElement.dataset.theme || 'midnight';
+  const idx = V8_THEMES.findIndex((t) => t.id === cur);
+  const next = V8_THEMES[(idx + 1) % V8_THEMES.length];
+  applyV8Theme(next.id);
+  msg(`Theme: ${next.label}`);
+});
+$('v8SearchBtn')?.addEventListener('click', () => openV8QuickSearch());
+$('v8HeroPresetBtn')?.addEventListener('click', () => openV8PresetPicker());
+$('grPresetBtn')?.addEventListener('click', () => openV8PresetPicker());
+$('grSearchInput')?.addEventListener('input', () => filterV8GameLibrary());
+$('v8HeroPlayBtn')?.addEventListener('click', () => {
+  if (gamingRoomState && gamingRoomState.active) {
+    openGamingFullscreen();
+  } else {
+    switchPage('gamingroom', 'play');
+  }
+});
+document.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && String(e.key || '').toLowerCase() === 'k') {
+    e.preventDefault();
+    if ($('app') && !$('app').hidden) openV8QuickSearch();
+  }
+});
 
 bootstrap();
