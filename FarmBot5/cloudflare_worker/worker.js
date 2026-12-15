@@ -1,14 +1,23 @@
 /**
- * FarmBot 6 Permanent Multi-PC Directory & Auto-Sync Worker (100% Free Cloudflare Workers + KV).
+ * FarmBot 6/7 Permanent Multi-PC Directory, Auto-Sync & Cloudflare Realtime TURN Worker.
  *
  * Endpoints (Authorization: Bearer <SYNC_SECRET>):
  *   POST /update   -> Upserts a PC's active https://*.trycloudflare.com URL into the global PC registry + `latest`.
  *                     Body: { url, pc_id?, name?, owner? }
  *   GET  /pcs      -> Lists all available PCs in the system with online status & live tunnel URLs.
  *   GET  /resolve  -> Returns the latest single PC URL (backwards compatible).
+ *   GET  /turn     -> Generates short-lived Cloudflare Realtime TURN ICE server credentials (1 TB/mo free).
+ *   POST /turn     -> Same as GET /turn; optional JSON body { ttl?: number } (300..86400s).
+ *
+ * Optional Worker Secrets for /turn:
+ *   TURN_KEY_ID     -> Cloudflare Realtime TURN Token ID (from Cloudflare Dashboard -> Realtime -> TURN)
+ *   TURN_API_TOKEN  -> Cloudflare Realtime TURN API Token
  */
 const ONLINE_WINDOW_MS = 30 * 60 * 1000; // 30 min heartbeat window
 const PRUNE_WINDOW_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const DEFAULT_STUN_ICE = [
+  { urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] },
+];
 
 function jsonResp(obj, status = 200) {
   return new Response(status === 204 ? null : JSON.stringify(obj), {
@@ -184,6 +193,83 @@ export default {
       }
       const rec = JSON.parse(raw);
       return jsonResp({ ok: true, ...rec }, 200);
+    }
+
+    if ((request.method === 'GET' || request.method === 'POST') && url.pathname === '/turn') {
+      const turnKeyId = String(env.TURN_KEY_ID || '').trim();
+      const turnApiToken = String(env.TURN_API_TOKEN || '').trim();
+      let ttl = 43200; // 12 hours default
+      if (request.method === 'POST') {
+        try {
+          const body = await request.json();
+          if (body && Number.isFinite(Number(body.ttl))) {
+            ttl = Math.max(300, Math.min(86400, Math.floor(Number(body.ttl))));
+          }
+        } catch (_) {}
+      } else {
+        const qTtl = Number(url.searchParams.get('ttl'));
+        if (Number.isFinite(qTtl) && qTtl > 0) {
+          ttl = Math.max(300, Math.min(86400, Math.floor(qTtl)));
+        }
+      }
+      if (!turnKeyId || !turnApiToken) {
+        return jsonResp({
+          ok: true,
+          turn_enabled: false,
+          ttl,
+          iceServers: DEFAULT_STUN_ICE,
+          note: 'TURN_KEY_ID / TURN_API_TOKEN not configured on worker; returning STUN-only.',
+        }, 200);
+      }
+      try {
+        const cfUrl = `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(turnKeyId)}/credentials/generate-ice-servers`;
+        const cfResp = await fetch(cfUrl, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${turnApiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl }),
+        });
+        if (!cfResp.ok) {
+          const errText = await cfResp.text().catch(() => '');
+          return jsonResp({
+            ok: true,
+            turn_enabled: false,
+            ttl,
+            iceServers: DEFAULT_STUN_ICE,
+            error: `Cloudflare TURN API HTTP ${cfResp.status}: ${errText.slice(0, 160)}`,
+          }, 200);
+        }
+        const data = await cfResp.json();
+        let rawServers = data && data.iceServers;
+        if (rawServers && !Array.isArray(rawServers)) {
+          rawServers = [rawServers];
+        }
+        if (!Array.isArray(rawServers) || rawServers.length === 0) {
+          return jsonResp({
+            ok: true,
+            turn_enabled: false,
+            ttl,
+            iceServers: DEFAULT_STUN_ICE,
+            error: 'Empty iceServers returned by Cloudflare TURN API',
+          }, 200);
+        }
+        return jsonResp({
+          ok: true,
+          turn_enabled: true,
+          ttl,
+          iceServers: rawServers,
+        }, 200);
+      } catch (err) {
+        return jsonResp({
+          ok: true,
+          turn_enabled: false,
+          ttl,
+          iceServers: DEFAULT_STUN_ICE,
+          error: String(err && err.message ? err.message : err),
+        }, 200);
+      }
     }
 
     return jsonResp({ ok: true, service: 'farmbot6-sync' }, 200);

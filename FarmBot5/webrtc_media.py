@@ -104,12 +104,13 @@ def stream_key_for(target, quality='hd'):
 class WebRTCMediaManager:
     """Lifecycle & signaling manager for FarmBot5's go2rtc WebRTC server."""
 
-    def __init__(self, data_dir, worker_python, serials=('emulator-5554', 'emulator-5556'), logger=None, engine_root=None):
+    def __init__(self, data_dir, worker_python, serials=('emulator-5554', 'emulator-5556'), logger=None, engine_root=None, ice_provider=None):
         self.data_dir = Path(data_dir)
         self.worker_python = str(worker_python or sys.executable)
         self.serials = tuple(serials)
         self.engine_root = str(engine_root or HERE.parent / 'astra')
         self.log = logger
+        self.ice_provider = ice_provider
         self.bin_dir = HERE / 'bin'
         self.go2rtc_exe = self.bin_dir / 'go2rtc.exe'
         self.source_script = HERE / 'webrtc_source.py'
@@ -121,6 +122,8 @@ class WebRTCMediaManager:
         self._candidates = []
         self._encoder_mode = 'auto'
         self._last_error = ''
+        self._ice_signature = ''
+        self._turn_enabled = False
 
     def available(self):
         return self.go2rtc_exe.is_file() and self.source_script.is_file()
@@ -148,8 +151,50 @@ class WebRTCMediaManager:
         self._encoder_mode = 'x264'
         return self._encoder_mode
 
-    def _build_yaml(self):
+    def _resolve_ice_servers(self):
+        servers = []
+        if callable(self.ice_provider):
+            try:
+                raw = self.ice_provider()
+                if isinstance(raw, dict):
+                    raw = raw.get('iceServers') or []
+                if isinstance(raw, list):
+                    servers = raw
+            except Exception:
+                servers = []
+        if not servers:
+            servers = [{'urls': ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302']}]
+        norm = []
+        has_turn = False
+        for entry in servers:
+            if not isinstance(entry, dict):
+                continue
+            urls = entry.get('urls')
+            if isinstance(urls, str) and urls.strip():
+                urls = [urls.strip()]
+            elif isinstance(urls, list):
+                urls = [str(u).strip() for u in urls if str(u or '').strip()]
+            else:
+                continue
+            if not urls:
+                continue
+            item = {'urls': urls}
+            if entry.get('username'):
+                item['username'] = str(entry['username']).strip()
+            if entry.get('credential'):
+                item['credential'] = str(entry['credential']).strip()
+            if item.get('username') and item.get('credential') and any(u.lower().startswith(('turn:', 'turns:')) for u in urls):
+                has_turn = True
+            norm.append(item)
+        return norm, has_turn
+
+    def _build_yaml(self, ice_servers=None, has_turn=False):
         self._candidates = [f'{ip}:{self.webrtc_port}' for ip in _detect_local_ips()]
+        if f'stun:{self.webrtc_port}' not in self._candidates:
+            self._candidates.append(f'stun:{self.webrtc_port}')
+        if ice_servers is None:
+            ice_servers, has_turn = self._resolve_ice_servers()
+        self._turn_enabled = bool(has_turn)
         enc = self._detect_encoder_once()
         py = self.worker_python.replace('\\', '/')
         script = str(self.source_script).replace('\\', '/')
@@ -163,9 +208,20 @@ class WebRTCMediaManager:
             '  listen: "127.0.0.1:8554"',
             'webrtc:',
             f'  listen: ":{self.webrtc_port}"',
-            '  ice_servers: []',
-            '  candidates:',
         ]
+        if ice_servers:
+            lines.append('  ice_servers:')
+            for item in ice_servers:
+                lines.append('    - urls:')
+                for u in item['urls']:
+                    lines.append(f'        - {json.dumps(u)}')
+                if item.get('username'):
+                    lines.append(f"      username: {json.dumps(item['username'])}")
+                if item.get('credential'):
+                    lines.append(f"      credential: {json.dumps(item['credential'])}")
+        else:
+            lines.append('  ice_servers: []')
+        lines.append('  candidates:')
         for cand in self._candidates:
             lines.append(f'    - "{cand}"')
         lines.append('streams:')
@@ -190,15 +246,23 @@ class WebRTCMediaManager:
         if not self.available():
             self._last_error = 'go2rtc.exe or webrtc_source.py missing'
             return False
+        ice_servers, has_turn = self._resolve_ice_servers()
+        ice_sig = json.dumps(ice_servers, sort_keys=True)
         with self._lock:
-            if self._proc is not None and self._proc.poll() is None and self._api_ready(0.5):
+            if (
+                self._proc is not None
+                and self._proc.poll() is None
+                and self._api_ready(0.5)
+                and self._ice_signature == ice_sig
+            ):
                 return True
-            if self._api_ready(0.4):
+            if self._proc is None and self._api_ready(0.4):
                 self._last_error = 'Another go2rtc instance owns port 1984; close the previous host before starting this host.'
                 return False
             self.stop_unlocked()
             self.data_dir.mkdir(parents=True, exist_ok=True)
-            self.config_path.write_text(self._build_yaml(), encoding='utf-8')
+            self.config_path.write_text(self._build_yaml(ice_servers=ice_servers, has_turn=has_turn), encoding='utf-8')
+            self._ice_signature = ice_sig
             try:
                 self._proc = subprocess.Popen(
                     [str(self.go2rtc_exe), '-c', str(self.config_path)],
@@ -252,6 +316,7 @@ class WebRTCMediaManager:
             'running': running,
             'encoder': self._encoder_mode,
             'webrtc_port': self.webrtc_port,
+            'turn_enabled': bool(self._turn_enabled),
             'candidates': list(self._candidates),
             'streams': sorted(streams.keys()) if isinstance(streams, dict) else [],
             'error': self._last_error,

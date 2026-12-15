@@ -625,7 +625,23 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback, onDiag)
 
   (async () => {
     try {
-      pc = new RTCPeerConnection({ iceServers: [] });
+      const headers = { 'Content-Type': 'application/json' };
+      if (typeof token === 'string' && token) headers.Authorization = 'Bearer ' + token;
+      let iceServers = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
+      let turnEnabled = false;
+      try {
+        const iceResp = await fetch('/api/ice-servers', { credentials: 'same-origin', headers });
+        if (iceResp.ok) {
+          const iceJson = await iceResp.json().catch(() => null);
+          if (iceJson && Array.isArray(iceJson.iceServers) && iceJson.iceServers.length > 0) {
+            iceServers = iceJson.iceServers;
+            turnEnabled = !!iceJson.turn_enabled;
+          }
+        }
+      } catch (_) {}
+      if (closed) return;
+
+      pc = new RTCPeerConnection({ iceServers });
       pc.addTransceiver('video', { direction: 'recvonly' });
       pc.ontrack = (ev) => {
         if (closed) return;
@@ -678,18 +694,36 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback, onDiag)
       const offer = await pc.createOffer();
       await pc.setLocalDescription(offer);
 
-      // 2.8s fast first-frame watchdog (direct UDP WebRTC locks in <0.5s; if on Tailscale DERP relay, fall back fast!)
+      // Gather STUN/TURN relay candidates before sending SDP to go2rtc (short bounded wait so LAN stays snappy)
+      if (pc.iceGatheringState !== 'complete') {
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => {
+            if (done) return;
+            done = true;
+            try { pc.removeEventListener('icegatheringstatechange', onState); } catch (_) {}
+            resolve();
+          };
+          const onState = () => {
+            if (!pc || closed || pc.iceGatheringState === 'complete') finish();
+          };
+          pc.addEventListener('icegatheringstatechange', onState);
+          setTimeout(finish, turnEnabled ? 1200 : 350);
+        });
+      }
+      if (closed) return;
+
+      // Fast first-frame watchdog (longer allowance when punching cross-city WAN via Cloudflare TURN)
       connectTimer = setTimeout(() => {
         if (!firstFrameSeen) fail('WebRTC first-frame timed out');
-      }, 2800);
+      }, turnEnabled ? 6000 : 3200);
 
-      const headers = { 'Content-Type': 'application/json' };
-      if (typeof token === 'string' && token) headers.Authorization = 'Bearer ' + token;
+      const finalSdp = (pc.localDescription && pc.localDescription.sdp) || offer.sdp;
       const resp = await fetch('/api/webrtc/offer', {
         method: 'POST',
         credentials: 'same-origin',
         headers,
-        body: JSON.stringify({ target, quality, sdp: offer.sdp }),
+        body: JSON.stringify({ target, quality, sdp: finalSdp }),
       });
       const json = await resp.json().catch(() => ({}));
       if (closed) return;

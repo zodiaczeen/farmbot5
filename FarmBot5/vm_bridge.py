@@ -165,6 +165,8 @@ class VmGamingBridge:
             (base_dir / 'bin' / 'farmbot7_nvenc.exe', r'C:\FarmBot5\bin\farmbot7_nvenc.exe', False),
             (base_dir / 'host.py', r'C:\FarmBot5\host.py', True),
             (base_dir / 'udp_p2p.py', r'C:\FarmBot5\udp_p2p.py', True),
+            (base_dir / 'native_nvenc_encoder.py', r'C:\FarmBot5\native_nvenc_encoder.py', True),
+            (base_dir / 'cloudflare_turn.py', r'C:\FarmBot5\cloudflare_turn.py', True),
             (base_dir / 'stream_runtime.py', r'C:\FarmBot5\stream_runtime.py', True),
             (base_dir / 'resource_network_agent.py', r'C:\FarmBot5\resource_network_agent.py', True),
             (base_dir / 'vm_bridge.py', r'C:\FarmBot5\vm_bridge.py', True),
@@ -1852,7 +1854,7 @@ class VmGamingBridge:
             if route.get('kernel_nat_internal_ip'):
                 vm_cfg['bind_ip'] = str(route['kernel_nat_internal_ip'])
         body = json.dumps(vm_cfg).encode('utf-8')
-        code, raw, _ = self.proxy_http('POST', '/api/p2p/offer', body_bytes=body, content_type='application/json', timeout=4.0, auto_boot=False)
+        code, raw, _ = self.proxy_http('POST', '/api/p2p/offer', body_bytes=body, content_type='application/json', timeout=5.0, auto_boot=False)
         if code != 200 or not raw:
             return None
         try:
@@ -1892,11 +1894,11 @@ class VmGamingBridge:
             resp['direct_mode'] = 'kernel_winnat'
             _track_vm_sid(vm_sid)
             return resp
-        # WAN direct STUN hole-punch straight into VM's native C++ UDP socket!
+        # WAN direct STUN / Cloudflare TURN hole-punch straight into VM's native C++ UDP socket!
         if (not is_lan_req) and resp.get('host_public_ip') and int(resp.get('host_public_port') or 0) > 0:
             resp['host_lan_ips'] = []
             resp['direct_vm'] = True
-            resp['direct_mode'] = 'wan_stun_direct'
+            resp['direct_mode'] = 'wan_turn_direct' if resp.get('turn_relay') else 'wan_stun_direct'
             _track_vm_sid(vm_sid)
             return resp
         # Unconfigured Default Switch on LAN: zero-decode raw UDP datagram forwarder to VM's C++ UDP socket

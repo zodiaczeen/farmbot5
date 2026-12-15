@@ -823,8 +823,13 @@ class NativeCppUdpSession:
         self.local_port = 0
         self.public_ip = ''
         self.public_port = 0
+        self.relay_ip = ''
+        self.relay_port = 0
+        self.stun_public_ip = ''
+        self.stun_public_port = 0
 
         punch_targets = []
+        perm_ips = []
         for ip_k, port_k in (('client_public_ip', 'client_public_port'), ('client_local_ip', 'client_local_port')):
             cip = str(cfg.get(ip_k) or '').strip()
             try:
@@ -833,8 +838,14 @@ class NativeCppUdpSession:
                 cport = 0
             if cip and 1 <= cport <= 65535 and (cip, cport) not in punch_targets:
                 punch_targets.append((cip, cport))
+            if ip_k == 'client_public_ip' and cip and cip not in perm_ips:
+                perm_ips.append(cip)
+        http_ip = str(cfg.get('client_http_ip') or '').strip()
+        if http_ip and http_ip not in perm_ips:
+            perm_ips.append(http_ip)
+        turn_udp = cfg.get('turn_udp') if (not self.prefer_lan and isinstance(cfg.get('turn_udp'), dict)) else None
 
-        res = self.worker.start_native_udp(
+        start_kwargs = dict(
             token_hex=self.token_hex,
             punch_targets=punch_targets,
             port=self.bind_port,
@@ -842,15 +853,34 @@ class NativeCppUdpSession:
             stream_info=getattr(channel, 'info_json', '') or '',
             on_control=self._on_control,
             on_closed=self._on_udp_closed,
-            timeout=2.5,
+            timeout=3.5 if turn_udp else 2.5,
             bind_ip=self.bind_ip,
             owner_id=self.session_id,
         )
+        if turn_udp:
+            start_kwargs['turn_udp'] = turn_udp
+            start_kwargs['perm_ips'] = perm_ips
+        try:
+            res = self.worker.start_native_udp(**start_kwargs)
+        except TypeError:
+            start_kwargs.pop('turn_udp', None)
+            start_kwargs.pop('perm_ips', None)
+            res = self.worker.start_native_udp(**start_kwargs)
         if not res.get('ok'):
             raise RuntimeError(res.get('error') or 'native_udp_start_failed')
         self.local_port = int(res.get('port') or 0)
-        self.public_ip = str(res.get('public_ip') or '')
-        self.public_port = int(res.get('public_port') or 0)
+        self.stun_public_ip = str(res.get('public_ip') or '')
+        self.stun_public_port = int(res.get('public_port') or 0)
+        self.relay_ip = str(res.get('relay_ip') or '')
+        self.relay_port = int(res.get('relay_port') or 0)
+        # When Cloudflare TURN UDP relay is allocated on WAN, advertise the guaranteed-reachable TURN relay IP:port
+        # as host_public_ip/host_public_port so existing Android APK punches through Symmetric 5G CG-NAT automatically!
+        if self.relay_ip and self.relay_port > 0:
+            self.public_ip = self.relay_ip
+            self.public_port = self.relay_port
+        else:
+            self.public_ip = self.stun_public_ip
+            self.public_port = self.stun_public_port
         try:
             run_id = str(cfg.get('run_id') or cfg.get('session_id') or '').strip()
             if run_id and hasattr(channel, 'bind_udp_telemetry'):
@@ -1069,7 +1099,7 @@ class UdpP2pManager:
         if sess is None:
             sess = UdpP2pSession(self, sid, ctrl, dev_key, perms, cfg)
         self._register_session(sid, sess)
-        return {
+        out = {
             'ok': True,
             'session_id': sid,
             'token': sess.token_hex,
@@ -1079,6 +1109,11 @@ class UdpP2pManager:
             'host_port': sess.local_port,
             'transport_engine': engine,
         }
+        if getattr(sess, 'relay_ip', '') and int(getattr(sess, 'relay_port', 0) or 0) > 0:
+            out['turn_relay'] = True
+            out['stun_public_ip'] = getattr(sess, 'stun_public_ip', '')
+            out['stun_public_port'] = int(getattr(sess, 'stun_public_port', 0) or 0)
+        return out
 
     def close_session(self, session_id):
         with self._lock:

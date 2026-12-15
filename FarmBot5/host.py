@@ -555,8 +555,11 @@ class Controller:
         self.cloudflare_hostname = str(settings.get('cloudflare_hostname', '') or '').strip()
         self.cf_sync_url = str(settings.get('cf_sync_url', DEFAULT_SYSTEM_SYNC_URL) or '').strip().rstrip('/')
         self.cf_sync_secret = str(settings.get('cf_sync_secret', '') or '').strip()
+        self.cf_turn_key_id = str(settings.get('cf_turn_key_id', '') or '').strip()
+        self.cf_turn_api_token = str(settings.get('cf_turn_api_token', '') or '').strip()
         self._cf_sync_status = ''
         self._cf_tunnel = None
+        self._cf_turn = None
         self._port = 8765
         self._webhook_last_sent = {}
         self.alerts = collections.deque(maxlen=100)
@@ -596,10 +599,60 @@ class Controller:
             self._session_reports = SessionReportStore(self.root)
         return self._session_reports
 
+    def turn_manager(self):
+        if self._cf_turn is None:
+            if str(HERE) not in sys.path:
+                sys.path.insert(0, str(HERE))
+            import cloudflare_turn
+            self._cf_turn = cloudflare_turn.CloudflareTurnManager(
+                key_id=self.cf_turn_key_id,
+                api_token=self.cf_turn_api_token,
+                sync_url=self.cf_sync_url,
+                sync_secret=self.cf_sync_secret,
+            )
+        return self._cf_turn
+
+    def ice_servers(self, force=False):
+        try:
+            return self.turn_manager().get_ice_servers(force=force)
+        except Exception as exc:
+            return {
+                'ok': True,
+                'turn_enabled': False,
+                'source': 'stun_only',
+                'expires_in_sec': 0,
+                'iceServers': [{'urls': ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302']}],
+                'error': str(exc),
+            }
+
+    def configure_turn(self, key_id='', api_token=''):
+        kid = str(key_id or '').strip()
+        tok = str(api_token or '').strip()
+        with self.lock:
+            self.cf_turn_key_id = kid
+            if tok or not kid:
+                self.cf_turn_api_token = tok
+            self._save_host_settings()
+        mgr = self.turn_manager()
+        mgr.configure(
+            key_id=self.cf_turn_key_id,
+            api_token=self.cf_turn_api_token,
+            sync_url=self.cf_sync_url,
+            sync_secret=self.cf_sync_secret,
+        )
+        res = mgr.get_ice_servers(force=True)
+        return {'ok': True, 'turn': mgr.status(), 'turn_enabled': bool(res.get('turn_enabled'))}
+
     def webrtc_manager(self):
         if self._webrtc_mgr is None:
             import atexit
-            mgr = _wm().WebRTCMediaManager(HERE / 'data', self.python, serials=self.serials, engine_root=self.root)
+            mgr = _wm().WebRTCMediaManager(
+                HERE / 'data',
+                self.python,
+                serials=self.serials,
+                engine_root=self.root,
+                ice_provider=lambda: self.ice_servers().get('iceServers', []),
+            )
             atexit.register(mgr.stop)
             self._webrtc_mgr = mgr
         return self._webrtc_mgr
@@ -1293,6 +1346,8 @@ class Controller:
                 'cloudflare_hostname': self.cloudflare_hostname,
                 'cf_sync_url': self.cf_sync_url,
                 'cf_sync_secret': self.cf_sync_secret,
+                'cf_turn_key_id': self.cf_turn_key_id,
+                'cf_turn_api_token': self.cf_turn_api_token,
             },
         )
 
@@ -1337,6 +1392,10 @@ class Controller:
         st['sync_url'] = self.cf_sync_url
         st['sync_secret'] = self.cf_sync_secret
         st['sync_status'] = self._cf_sync_status
+        try:
+            st['turn'] = self.turn_manager().status()
+        except Exception:
+            st['turn'] = {'direct_configured': False, 'worker_configured': False, 'turn_enabled': False}
         return st
 
     def configure_tunnel_sync(self, sync_url, sync_secret=''):
@@ -1349,6 +1408,10 @@ class Controller:
             if sk:
                 self.cf_sync_secret = sk
             self._save_host_settings()
+        try:
+            self.turn_manager().configure(sync_url=self.cf_sync_url, sync_secret=self.cf_sync_secret)
+        except Exception:
+            pass
         st = self.tunnel_status()
         if su and st.get('running') and st.get('url'):
             self._on_cf_tunnel_url(st['url'])
@@ -4180,6 +4243,7 @@ class Handler(BaseHTTPRequestHandler):
                     '/api/session-reports/diagnostic', '/api/session-reports/bundle',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
                     '/api/gaming/room', '/api/gaming/icon', '/api/gaming/vdd-status', '/api/gaming/vm-status',
+                    '/api/ice-servers',
                 )
                 files_allowed = (
                     '/api/pc/drives', '/api/pc/files', '/api/pc/search',
@@ -4618,6 +4682,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/webrtc/status':
                 self.send(200, c.webrtc_status())
                 return
+            if path == '/api/ice-servers':
+                force_ice = bool(q.get('force', [''])[0] in ('1', 'true'))
+                self.send(200, c.ice_servers(force=force_ice))
+                return
             if path == '/api/export':
                 out = io.StringIO()
                 w = csv.writer(out)
@@ -4775,6 +4843,24 @@ class Handler(BaseHTTPRequestHandler):
                     b['client_is_lan'] = bool(b.get('client_is_lan'))
                 else:
                     b['client_is_lan'] = (not hdr_proxied_p2p) and is_priv_hop
+                # Pass client's observed public HTTP IP + Cloudflare Realtime TURN UDP credentials for WAN CG-NAT traversal
+                if not b['client_is_lan']:
+                    cf_ip = str(self.headers.get('CF-Connecting-IP') or '').strip()
+                    if not cf_ip:
+                        xff = str(self.headers.get('X-Forwarded-For') or '').strip()
+                        if xff:
+                            cf_ip = xff.split(',')[0].strip()
+                    if not cf_ip and client_ip_p2p and not is_priv_hop:
+                        cf_ip = client_ip_p2p
+                    if cf_ip and not b.get('client_http_ip'):
+                        b['client_http_ip'] = cf_ip
+                    if not b.get('turn_udp'):
+                        try:
+                            t_udp = c.turn_manager().get_turn_udp_creds()
+                            if t_udp:
+                                b['turn_udp'] = t_udp
+                        except Exception:
+                            pass
                 if str(b.get('target') or '') == 'vm:gaming':
                     direct_offer = None
                     try:
@@ -5237,6 +5323,12 @@ class Handler(BaseHTTPRequestHandler):
                     self.send(403, {'error': 'Auto-sync Worker can only be configured locally on the PC'})
                     return
                 self.send(200, c.configure_tunnel_sync(b.get('sync_url', ''), b.get('sync_secret', '')))
+                return
+            if path == '/api/turn/config':
+                if not self._is_local_direct():
+                    self.send(403, {'error': 'Cloudflare TURN can only be configured locally on the PC'})
+                    return
+                self.send(200, c.configure_turn(b.get('key_id', ''), b.get('api_token', '')))
                 return
             if path == '/api/pc-action':
                 self.send(200, c.pc_action(str(b.get('action', ''))))

@@ -76,6 +76,8 @@ class NativeNvencWorker:
         self.udp_port = 0
         self.udp_public_ip = ''
         self.udp_public_port = 0
+        self.udp_relay_ip = ''
+        self.udp_relay_port = 0
         self.udp_error = ''
         self.last_error = ''
         self.idr_req_to_out_ms = 0.0
@@ -154,6 +156,8 @@ class NativeNvencWorker:
                         self.udp_port = int(msg.get('port') or 0)
                         self.udp_public_ip = str(msg.get('public_ip') or '')
                         self.udp_public_port = int(msg.get('public_port') or 0)
+                        self.udp_relay_ip = str(msg.get('relay_ip') or '')
+                        self.udp_relay_port = int(msg.get('relay_port') or 0)
                         self.udp_error = ''
                     self._udp_ready_ev.set()
                 elif mtype == 'udp_error':
@@ -246,7 +250,7 @@ class NativeNvencWorker:
 
     def start_native_udp(self, token_hex, punch_targets=None, port=0, is_lan=True,
                          stream_info='', on_control=None, on_closed=None, timeout=2.5, bind_ip='',
-                         owner_id=None):
+                         owner_id=None, turn_udp=None, perm_ips=None):
         """Activate Complete Native C++ Winsock2 UDP + 64-bit XOR-FEC video delivery (0 Python video frames!)."""
         if self.closed or not self.native_udp:
             return {'ok': False, 'error': 'native_udp_unavailable'}
@@ -259,6 +263,8 @@ class NativeNvencWorker:
             self.udp_port = 0
             self.udp_public_ip = ''
             self.udp_public_port = 0
+            self.udp_relay_ip = ''
+            self.udp_relay_port = 0
             self.udp_error = ''
             self._on_udp_ctrl = on_control
             self._on_udp_closed = on_closed
@@ -274,6 +280,14 @@ class NativeNvencWorker:
         }
         if bind_ip:
             cmd_obj['bind_ip'] = str(bind_ip).strip()
+        if isinstance(turn_udp, dict) and turn_udp.get('host') and turn_udp.get('username') and turn_udp.get('credential'):
+            cmd_obj['turn_host'] = str(turn_udp['host']).strip()
+            cmd_obj['turn_port'] = int(turn_udp.get('port') or 3478)
+            cmd_obj['turn_user'] = str(turn_udp['username']).strip()
+            cmd_obj['turn_pass'] = str(turn_udp['credential']).strip()
+            timeout = max(float(timeout), 3.5)
+        if perm_ips:
+            cmd_obj['perm_ips'] = ','.join(str(ip).strip() for ip in perm_ips if str(ip or '').strip())
         ok_cmd = self._send_cmd(cmd_obj)
         if not ok_cmd or not self._udp_ready_ev.wait(timeout=float(timeout)):
             with self._lock:
@@ -294,6 +308,8 @@ class NativeNvencWorker:
                 'port': self.udp_port,
                 'public_ip': self.udp_public_ip,
                 'public_port': self.udp_public_port,
+                'relay_ip': self.udp_relay_ip,
+                'relay_port': self.udp_relay_port,
             }
 
     def stop_native_udp(self, owner_id=None):

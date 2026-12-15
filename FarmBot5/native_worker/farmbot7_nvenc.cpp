@@ -1056,6 +1056,209 @@ static void notify_pipeline_wake() {
     if (g_out_cv_ptr) g_out_cv_ptr->notify_all();
 }
 
+// -------------------- Self-Contained MD5 / SHA-1 / HMAC-SHA1 for RFC 5766 Cloudflare TURN --------------------
+
+static inline uint32_t rotl32(uint32_t x, int n) { return (x << n) | (x >> (32 - n)); }
+
+static void md5_digest(const uint8_t* data, size_t len, uint8_t out[16]) {
+    static const uint32_t kS[64] = {
+        7,12,17,22,7,12,17,22,7,12,17,22,7,12,17,22,
+        5,9,14,20,5,9,14,20,5,9,14,20,5,9,14,20,
+        4,11,16,23,4,11,16,23,4,11,16,23,4,11,16,23,
+        6,10,15,21,6,10,15,21,6,10,15,21,6,10,15,21
+    };
+    static const uint32_t kK[64] = {
+        0xd76aa478,0xe8c7b756,0x242070db,0xc1bdceee,0xf57c0faf,0x4787c62a,0xa8304613,0xfd469501,
+        0x698098d8,0x8b44f7af,0xffff5bb1,0x895cd7be,0x6b901122,0xfd987193,0xa679438e,0x49b40821,
+        0xf61e2562,0xc040b340,0x265e5a51,0xe9b6c7aa,0xd62f105d,0x02441453,0xd8a1e681,0xe7d3fbc8,
+        0x21e1cde6,0xc33707d6,0xf4d50d87,0x455a14ed,0xa9e3e905,0xfcefa3f8,0x676f02d9,0x8d2a4c8a,
+        0xfffa3942,0x8771f681,0x6d9d6122,0xfde5380c,0xa4beea44,0x4bdecfa9,0xf6bb4b60,0xbebfbc70,
+        0x289b7ec6,0xeaa127fa,0xd4ef3085,0x04881d05,0xd9d4d039,0xe6db99e5,0x1fa27cf8,0xc4ac5665,
+        0xf4292244,0x432aff97,0xab9423a7,0xfc93a039,0x655b59c3,0x8f0ccc92,0xffeff47d,0x85845dd1,
+        0x6fa87e4f,0xfe2ce6e0,0xa3014314,0x4e0811a1,0xf7537e82,0xbd3af235,0x2ad7d2bb,0xeb86d391
+    };
+    uint32_t a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+    size_t padLen = ((len + 8) / 64 + 1) * 64;
+    std::vector<uint8_t> msg(padLen, 0);
+    if (len > 0) std::memcpy(msg.data(), data, len);
+    msg[len] = 0x80;
+    uint64_t bitLen = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; ++i) msg[padLen - 8 + i] = (uint8_t)((bitLen >> (8 * i)) & 0xFF);
+    for (size_t off = 0; off < padLen; off += 64) {
+        uint32_t M[16];
+        for (int i = 0; i < 16; ++i) {
+            M[i] = (uint32_t)msg[off + i * 4]
+                 | ((uint32_t)msg[off + i * 4 + 1] << 8)
+                 | ((uint32_t)msg[off + i * 4 + 2] << 16)
+                 | ((uint32_t)msg[off + i * 4 + 3] << 24);
+        }
+        uint32_t A = a0, B = b0, C = c0, D = d0;
+        for (uint32_t i = 0; i < 64; ++i) {
+            uint32_t F, g;
+            if (i < 16)      { F = (B & C) | ((~B) & D); g = i; }
+            else if (i < 32) { F = (D & B) | ((~D) & C); g = (5 * i + 1) & 15; }
+            else if (i < 48) { F = B ^ C ^ D;            g = (3 * i + 5) & 15; }
+            else             { F = C ^ (B | (~D));       g = (7 * i) & 15; }
+            F = F + A + kK[i] + M[g];
+            A = D; D = C; C = B; B = B + rotl32(F, (int)kS[i]);
+        }
+        a0 += A; b0 += B; c0 += C; d0 += D;
+    }
+    uint32_t st[4] = {a0, b0, c0, d0};
+    for (int i = 0; i < 4; ++i) {
+        out[i * 4 + 0] = (uint8_t)(st[i] & 0xFF);
+        out[i * 4 + 1] = (uint8_t)((st[i] >> 8) & 0xFF);
+        out[i * 4 + 2] = (uint8_t)((st[i] >> 16) & 0xFF);
+        out[i * 4 + 3] = (uint8_t)((st[i] >> 24) & 0xFF);
+    }
+}
+
+static void sha1_digest(const uint8_t* data, size_t len, uint8_t out[20]) {
+    uint32_t h0 = 0x67452301, h1 = 0xEFCDAB89, h2 = 0x98BADCFE, h3 = 0x10325476, h4 = 0xC3D2E1F0;
+    size_t padLen = ((len + 8) / 64 + 1) * 64;
+    std::vector<uint8_t> msg(padLen, 0);
+    if (len > 0) std::memcpy(msg.data(), data, len);
+    msg[len] = 0x80;
+    uint64_t bitLen = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; ++i) msg[padLen - 1 - i] = (uint8_t)((bitLen >> (8 * i)) & 0xFF);
+    for (size_t off = 0; off < padLen; off += 64) {
+        uint32_t w[80];
+        for (int i = 0; i < 16; ++i) {
+            w[i] = ((uint32_t)msg[off + i * 4] << 24)
+                 | ((uint32_t)msg[off + i * 4 + 1] << 16)
+                 | ((uint32_t)msg[off + i * 4 + 2] << 8)
+                 | ((uint32_t)msg[off + i * 4 + 3]);
+        }
+        for (int i = 16; i < 80; ++i) w[i] = rotl32(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
+        for (int i = 0; i < 80; ++i) {
+            uint32_t f, k;
+            if (i < 20)      { f = (b & c) | ((~b) & d); k = 0x5A827999; }
+            else if (i < 40) { f = b ^ c ^ d;            k = 0x6ED9EBA1; }
+            else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+            else             { f = b ^ c ^ d;            k = 0xCA62C1D6; }
+            uint32_t tmp = rotl32(a, 5) + f + e + k + w[i];
+            e = d; d = c; c = rotl32(b, 30); b = a; a = tmp;
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d; h4 += e;
+    }
+    uint32_t h[5] = {h0, h1, h2, h3, h4};
+    for (int i = 0; i < 5; ++i) {
+        out[i * 4 + 0] = (uint8_t)((h[i] >> 24) & 0xFF);
+        out[i * 4 + 1] = (uint8_t)((h[i] >> 16) & 0xFF);
+        out[i * 4 + 2] = (uint8_t)((h[i] >> 8) & 0xFF);
+        out[i * 4 + 3] = (uint8_t)(h[i] & 0xFF);
+    }
+}
+
+static void hmac_sha1(const uint8_t* key, size_t keyLen, const uint8_t* msg, size_t msgLen, uint8_t out[20]) {
+    uint8_t kBlock[64]{};
+    if (keyLen > 64) {
+        sha1_digest(key, keyLen, kBlock);
+    } else if (keyLen > 0) {
+        std::memcpy(kBlock, key, keyLen);
+    }
+    std::vector<uint8_t> inner(64 + msgLen);
+    for (int i = 0; i < 64; ++i) inner[i] = kBlock[i] ^ 0x36;
+    if (msgLen > 0) std::memcpy(inner.data() + 64, msg, msgLen);
+    uint8_t innerHash[20];
+    sha1_digest(inner.data(), inner.size(), innerHash);
+    uint8_t outer[64 + 20];
+    for (int i = 0; i < 64; ++i) outer[i] = kBlock[i] ^ 0x5C;
+    std::memcpy(outer + 64, innerHash, 20);
+    sha1_digest(outer, sizeof(outer), out);
+}
+
+static bool is_public_ipv4(const in_addr& a) {
+    uint32_t ip = ntohl(a.s_addr);
+    uint8_t b0 = (uint8_t)((ip >> 24) & 0xFF);
+    uint8_t b1 = (uint8_t)((ip >> 16) & 0xFF);
+    if (b0 == 0 || b0 == 10 || b0 == 127) return false;
+    if (b0 == 172 && b1 >= 16 && b1 <= 31) return false;
+    if (b0 == 192 && b1 == 168) return false;
+    if (b0 == 169 && b1 == 254) return false;
+    return true;
+}
+
+static void stun_init_header(std::vector<uint8_t>& buf, uint16_t msgType, uint32_t seqTag) {
+    buf.resize(20, 0);
+    buf[0] = (uint8_t)((msgType >> 8) & 0xFF);
+    buf[1] = (uint8_t)(msgType & 0xFF);
+    buf[4] = 0x21; buf[5] = 0x12; buf[6] = 0xA4; buf[7] = 0x42;
+    int64_t t = now_us();
+    std::memcpy(buf.data() + 8, &t, 8);
+    buf[16] = (uint8_t)((seqTag >> 24) & 0xFF);
+    buf[17] = (uint8_t)((seqTag >> 16) & 0xFF);
+    buf[18] = (uint8_t)((seqTag >> 8) & 0xFF);
+    buf[19] = (uint8_t)(seqTag & 0xFF);
+}
+
+static void stun_append_attr(std::vector<uint8_t>& buf, uint16_t attrType, const void* val, size_t len) {
+    size_t oldSz = buf.size();
+    size_t padded = (len + 3) & ~size_t(3);
+    buf.resize(oldSz + 4 + padded, 0);
+    buf[oldSz + 0] = (uint8_t)((attrType >> 8) & 0xFF);
+    buf[oldSz + 1] = (uint8_t)(attrType & 0xFF);
+    buf[oldSz + 2] = (uint8_t)((len >> 8) & 0xFF);
+    buf[oldSz + 3] = (uint8_t)(len & 0xFF);
+    if (len > 0 && val) std::memcpy(buf.data() + oldSz + 4, val, len);
+}
+
+static void stun_append_xor_addr(std::vector<uint8_t>& buf, uint16_t attrType, const sockaddr_in& addr) {
+    uint8_t v[8]{};
+    v[0] = 0;
+    v[1] = 0x01; // IPv4
+    uint16_t xp = (uint16_t)(ntohs(addr.sin_port) ^ 0x2112);
+    v[2] = (uint8_t)((xp >> 8) & 0xFF);
+    v[3] = (uint8_t)(xp & 0xFF);
+    const uint8_t* ipb = reinterpret_cast<const uint8_t*>(&addr.sin_addr);
+    v[4] = ipb[0] ^ 0x21;
+    v[5] = ipb[1] ^ 0x12;
+    v[6] = ipb[2] ^ 0xA4;
+    v[7] = ipb[3] ^ 0x42;
+    stun_append_attr(buf, attrType, v, sizeof(v));
+}
+
+static void stun_finalize_unsigned(std::vector<uint8_t>& buf) {
+    uint16_t mlen = (uint16_t)(buf.size() - 20);
+    buf[2] = (uint8_t)((mlen >> 8) & 0xFF);
+    buf[3] = (uint8_t)(mlen & 0xFF);
+}
+
+static void stun_sign_long_term(std::vector<uint8_t>& buf, const std::string& user,
+                                const std::string& realm, const std::string& nonce, const uint8_t key16[16]) {
+    stun_append_attr(buf, 0x0006, user.data(), user.size());
+    stun_append_attr(buf, 0x0014, realm.data(), realm.size());
+    stun_append_attr(buf, 0x0015, nonce.data(), nonce.size());
+    // RFC 5389 §15.4: Message Length includes MESSAGE-INTEGRITY (24 bytes) before computing HMAC-SHA1
+    uint16_t lenWithMi = (uint16_t)((buf.size() - 20) + 24);
+    buf[2] = (uint8_t)((lenWithMi >> 8) & 0xFF);
+    buf[3] = (uint8_t)(lenWithMi & 0xFF);
+    uint8_t mac[20];
+    hmac_sha1(key16, 16, buf.data(), buf.size(), mac);
+    stun_append_attr(buf, 0x0008, mac, sizeof(mac));
+}
+
+static bool stun_parse_xor_addr(const uint8_t* val, int alen, sockaddr_in& outAddr, std::string* outIp = nullptr, int* outPort = nullptr) {
+    if (alen < 8 || val[1] != 0x01) return false;
+    uint16_t xp = (uint16_t)(((val[2] << 8) | val[3]) ^ 0x2112);
+    uint8_t ipb[4] = {
+        (uint8_t)(val[4] ^ 0x21), (uint8_t)(val[5] ^ 0x12),
+        (uint8_t)(val[6] ^ 0xA4), (uint8_t)(val[7] ^ 0x42)
+    };
+    outAddr = {};
+    outAddr.sin_family = AF_INET;
+    outAddr.sin_port = htons(xp);
+    std::memcpy(&outAddr.sin_addr, ipb, 4);
+    if (outIp) {
+        char s[32];
+        std::snprintf(s, sizeof(s), "%u.%u.%u.%u", ipb[0], ipb[1], ipb[2], ipb[3]);
+        *outIp = s;
+    }
+    if (outPort) *outPort = xp;
+    return true;
+}
+
 struct NativeUdpTransport {
     static constexpr uint8_t PKT_HELLO = 1;
     static constexpr uint8_t PKT_HELLO_ACK = 2;
@@ -1068,6 +1271,7 @@ struct NativeUdpTransport {
     static constexpr size_t kHeaderLen = 13;
     static constexpr size_t kMaxChunkData = 1152;
     static constexpr size_t kFecGroupSize = 4;
+    static constexpr uint16_t kTurnChannel = 0x4000;
 
     std::mutex mtx;
     std::mutex sendMtx;
@@ -1085,6 +1289,19 @@ struct NativeUdpTransport {
     uint32_t ctrlSeq = 0;
     std::thread rxThread;
     std::thread punchThread;
+
+    // RFC 5766 Cloudflare Realtime TURN UDP Relay state (dual-path: LAN/Direct stays 0-overhead!)
+    bool turnActive = false;
+    sockaddr_in turnServerAddr{};
+    sockaddr_in turnPeerAddr{};
+    bool turnHasPeer = false;
+    std::string turnUser;
+    std::string turnRealm;
+    std::string turnNonce;
+    uint8_t turnKey16[16]{};
+    std::atomic<bool> peerViaTurn{false};
+    std::atomic<bool> turnChannelBound{false};
+    std::atomic<uint32_t> turnTxSeq{1};
 
     static void stun_discover(SOCKET s, std::string& outIp, int& outPort) {
         outIp.clear();
@@ -1153,6 +1370,206 @@ struct NativeUdpTransport {
                reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
     }
 
+    void send_peer_packet(const uint8_t* data, size_t len, const sockaddr_in& directDst) {
+        if (!peerViaTurn.load()) {
+            send_raw_to(data, len, directDst);
+            return;
+        }
+        if (turnChannelBound.load()) {
+            uint8_t cd[4 + 2048];
+            if (len <= 2048) {
+                cd[0] = (uint8_t)((kTurnChannel >> 8) & 0xFF);
+                cd[1] = (uint8_t)(kTurnChannel & 0xFF);
+                cd[2] = (uint8_t)((len >> 8) & 0xFF);
+                cd[3] = (uint8_t)(len & 0xFF);
+                std::memcpy(cd + 4, data, len);
+                send_raw_to(cd, 4 + len, turnServerAddr);
+                return;
+            }
+        }
+        sockaddr_in tPeer{};
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            tPeer = turnPeerAddr;
+        }
+        std::vector<uint8_t> ind;
+        stun_init_header(ind, 0x0016, ++turnTxSeq); // TURN Send Indication
+        stun_append_xor_addr(ind, 0x0012, tPeer);
+        stun_append_attr(ind, 0x0013, data, len);
+        stun_finalize_unsigned(ind);
+        send_raw_to(ind.data(), ind.size(), turnServerAddr);
+    }
+
+    void send_turn_channel_bind(const sockaddr_in& pAddr) {
+        std::string u, r, n;
+        uint8_t k[16];
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!turnActive) return;
+            u = turnUser; r = turnRealm; n = turnNonce;
+            std::memcpy(k, turnKey16, 16);
+        }
+        std::vector<uint8_t> req;
+        stun_init_header(req, 0x0009, ++turnTxSeq); // ChannelBind Request
+        uint8_t ch[4] = {(uint8_t)((kTurnChannel >> 8) & 0xFF), (uint8_t)(kTurnChannel & 0xFF), 0, 0};
+        stun_append_attr(req, 0x000C, ch, 4); // CHANNEL-NUMBER
+        stun_append_xor_addr(req, 0x0012, pAddr);
+        stun_sign_long_term(req, u, r, n, k);
+        send_raw_to(req.data(), req.size(), turnServerAddr);
+    }
+
+    void send_turn_refresh(uint32_t lifetimeSec) {
+        std::string u, r, n;
+        uint8_t k[16];
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            if (!turnActive) return;
+            u = turnUser; r = turnRealm; n = turnNonce;
+            std::memcpy(k, turnKey16, 16);
+        }
+        std::vector<uint8_t> req;
+        stun_init_header(req, 0x0004, ++turnTxSeq); // Refresh Request
+        uint8_t lt[4] = {
+            (uint8_t)((lifetimeSec >> 24) & 0xFF), (uint8_t)((lifetimeSec >> 16) & 0xFF),
+            (uint8_t)((lifetimeSec >> 8) & 0xFF), (uint8_t)(lifetimeSec & 0xFF)
+        };
+        stun_append_attr(req, 0x000D, lt, 4);
+        stun_sign_long_term(req, u, r, n, k);
+        send_raw_to(req.data(), req.size(), turnServerAddr);
+    }
+
+    bool turn_allocate_and_permit(SOCKET s, const std::string& tHost, int tPort,
+                                  const std::string& tUser, const std::string& tPass,
+                                  const std::vector<in_addr>& permAddrs,
+                                  std::string& outRelayIp, int& outRelayPort,
+                                  std::string& outStunIp, int& outStunPort) {
+        outRelayIp.clear();
+        outRelayPort = 0;
+        if (tHost.empty() || tPort <= 0 || tUser.empty() || tPass.empty()) return false;
+        addrinfo hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_DGRAM;
+        addrinfo* res = nullptr;
+        char portStr[16];
+        std::snprintf(portStr, sizeof(portStr), "%d", tPort);
+        if (getaddrinfo(tHost.c_str(), portStr, &hints, &res) != 0 || !res) return false;
+        sockaddr_in srv{};
+        std::memcpy(&srv, res->ai_addr, sizeof(srv));
+        freeaddrinfo(res);
+
+        DWORD tv = 650;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
+
+        // 1. Unauthenticated Allocate Request -> capture 401 REALM + NONCE
+        std::vector<uint8_t> req1;
+        stun_init_header(req1, 0x0003, ++turnTxSeq);
+        uint8_t protoUdp[4] = {17, 0, 0, 0};
+        stun_append_attr(req1, 0x0019, protoUdp, 4); // REQUESTED-TRANSPORT = UDP
+        stun_finalize_unsigned(req1);
+        sendto(s, reinterpret_cast<const char*>(req1.data()), (int)req1.size(), 0,
+               reinterpret_cast<const sockaddr*>(&srv), sizeof(srv));
+
+        std::string realm, nonce;
+        uint8_t buf[1024];
+        for (int tries = 0; tries < 3 && realm.empty(); ++tries) {
+            sockaddr_in from{};
+            int flen = sizeof(from);
+            int n = recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+            if (n < 20) break;
+            if (buf[4] != 0x21 || buf[5] != 0x12 || buf[6] != 0xA4 || buf[7] != 0x42) continue;
+            uint16_t mtype = (uint16_t)((buf[0] << 8) | buf[1]);
+            int mlen = (buf[2] << 8) | buf[3];
+            int end = std::min(n, 20 + mlen);
+            if (mtype != 0x0113) continue; // Allocate Error Response (401)
+            int pos = 20;
+            while (pos + 4 <= end) {
+                uint16_t atype = (uint16_t)((buf[pos] << 8) | buf[pos + 1]);
+                int alen = (buf[pos + 2] << 8) | buf[pos + 3];
+                pos += 4;
+                if (pos + alen > end) break;
+                if (atype == 0x0014) realm.assign(reinterpret_cast<const char*>(buf + pos), (size_t)alen);
+                else if (atype == 0x0015) nonce.assign(reinterpret_cast<const char*>(buf + pos), (size_t)alen);
+                pos += (alen + 3) & ~3;
+            }
+        }
+        if (realm.empty() || nonce.empty()) return false;
+
+        // 2. Compute RFC 5389 long-term key = MD5(user:realm:pass) and send authenticated Allocate
+        std::string ha1In = tUser + ":" + realm + ":" + tPass;
+        uint8_t key16[16];
+        md5_digest(reinterpret_cast<const uint8_t*>(ha1In.data()), ha1In.size(), key16);
+
+        std::vector<uint8_t> req2;
+        stun_init_header(req2, 0x0003, ++turnTxSeq);
+        stun_append_attr(req2, 0x0019, protoUdp, 4);
+        uint8_t lt600[4] = {0, 0, 0x02, 0x58}; // 600s
+        stun_append_attr(req2, 0x000D, lt600, 4);
+        stun_sign_long_term(req2, tUser, realm, nonce, key16);
+        sendto(s, reinterpret_cast<const char*>(req2.data()), (int)req2.size(), 0,
+               reinterpret_cast<const sockaddr*>(&srv), sizeof(srv));
+
+        bool allocOk = false;
+        for (int tries = 0; tries < 3 && !allocOk; ++tries) {
+            sockaddr_in from{};
+            int flen = sizeof(from);
+            int n = recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+            if (n < 20) break;
+            if (buf[4] != 0x21 || buf[5] != 0x12 || buf[6] != 0xA4 || buf[7] != 0x42) continue;
+            uint16_t mtype = (uint16_t)((buf[0] << 8) | buf[1]);
+            int mlen = (buf[2] << 8) | buf[3];
+            int end = std::min(n, 20 + mlen);
+            if (mtype != 0x0103) continue; // Allocate Success Response
+            int pos = 20;
+            while (pos + 4 <= end) {
+                uint16_t atype = (uint16_t)((buf[pos] << 8) | buf[pos + 1]);
+                int alen = (buf[pos + 2] << 8) | buf[pos + 3];
+                pos += 4;
+                if (pos + alen > end) break;
+                sockaddr_in parsed{};
+                if (atype == 0x0016) {
+                    if (stun_parse_xor_addr(buf + pos, alen, parsed, &outRelayIp, &outRelayPort)) allocOk = true;
+                } else if (atype == 0x0020 && outStunIp.empty()) {
+                    stun_parse_xor_addr(buf + pos, alen, parsed, &outStunIp, &outStunPort);
+                }
+                pos += (alen + 3) & ~3;
+            }
+        }
+        if (!allocOk || outRelayIp.empty() || outRelayPort <= 0) return false;
+
+        turnActive = true;
+        turnServerAddr = srv;
+        turnUser = tUser;
+        turnRealm = realm;
+        turnNonce = nonce;
+        std::memcpy(turnKey16, key16, 16);
+        turnHasPeer = false;
+        peerViaTurn.store(false);
+        turnChannelBound.store(false);
+
+        // 3. CreatePermission for all known public client IPs (port is ignored per RFC 5766 §9.1 -> works on Symmetric CG-NAT!)
+        if (!permAddrs.empty()) {
+            std::vector<uint8_t> perm;
+            stun_init_header(perm, 0x0008, ++turnTxSeq); // CreatePermission Request
+            for (const auto& ip : permAddrs) {
+                sockaddr_in pa{};
+                pa.sin_family = AF_INET;
+                pa.sin_addr = ip;
+                pa.sin_port = 0;
+                stun_append_xor_addr(perm, 0x0012, pa);
+            }
+            stun_sign_long_term(perm, tUser, realm, nonce, key16);
+            sendto(s, reinterpret_cast<const char*>(perm.data()), (int)perm.size(), 0,
+                   reinterpret_cast<const sockaddr*>(&srv), sizeof(srv));
+            // Wait briefly for 0x0108 CreatePermission Success
+            DWORD ptv = 450;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&ptv), sizeof(ptv));
+            sockaddr_in from{};
+            int flen = sizeof(from);
+            recvfrom(s, reinterpret_cast<char*>(buf), sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &flen);
+        }
+        return true;
+    }
+
     void send_control_reply_json(const std::string& jsonTxt) {
         if (!peerConnected.load()) return;
         sockaddr_in dst{};
@@ -1171,7 +1588,7 @@ struct NativeUdpTransport {
         pkt[15] = (uint8_t)((seq >> 8) & 0xFF);
         pkt[16] = (uint8_t)(seq & 0xFF);
         std::memcpy(pkt.data() + 17, jsonTxt.data(), jsonTxt.size());
-        send_raw_to(pkt.data(), pkt.size(), dst);
+        send_peer_packet(pkt.data(), pkt.size(), dst);
     }
 
     void stop() {
@@ -1186,8 +1603,15 @@ struct NativeUdpTransport {
                 std::lock_guard<std::mutex> lk(mtx);
                 dst = peerAddr;
             }
-            send_raw_to(bye, sizeof(bye), dst);
+            send_peer_packet(bye, sizeof(bye), dst);
         }
+        if (turnActive && sock != INVALID_SOCKET) {
+            send_turn_refresh(0);
+        }
+        turnActive = false;
+        turnHasPeer = false;
+        peerViaTurn.store(false);
+        turnChannelBound.store(false);
         {
             std::lock_guard<std::mutex> lk(sendMtx);
             if (sock != INVALID_SOCKET) {
@@ -1201,7 +1625,10 @@ struct NativeUdpTransport {
 
     bool start(const std::string& tokenHex, int bindPort, bool preferLan,
                const std::string& peersCsv, const std::string& infoJson,
-               const std::string& bindIp = "") {
+               const std::string& bindIp = "",
+               const std::string& tHost = "", int tPort = 0,
+               const std::string& tUser = "", const std::string& tPass = "",
+               const std::string& permIpsCsv = "") {
         stop();
         if (!hex_to_bytes16(tokenHex, token)) {
             emit_json("{\"type\":\"udp_error\",\"error\":\"invalid_token\"}");
@@ -1210,6 +1637,14 @@ struct NativeUdpTransport {
         isLan = preferLan;
         streamInfoJson = infoJson;
         punchTargets.clear();
+        std::vector<in_addr> permAddrs;
+        auto add_perm_ip = [&](const in_addr& ip) {
+            if (!is_public_ipv4(ip)) return;
+            for (const auto& ex : permAddrs) {
+                if (ex.s_addr == ip.s_addr) return;
+            }
+            permAddrs.push_back(ip);
+        };
         if (!peersCsv.empty()) {
             size_t startPos = 0;
             while (startPos < peersCsv.size()) {
@@ -1226,8 +1661,21 @@ struct NativeUdpTransport {
                         a.sin_port = htons((uint16_t)p);
                         if (inet_pton(AF_INET, ipStr.c_str(), &a.sin_addr) == 1) {
                             punchTargets.push_back(a);
+                            add_perm_ip(a.sin_addr);
                         }
                     }
+                }
+            }
+        }
+        if (!permIpsCsv.empty()) {
+            size_t startPos = 0;
+            while (startPos < permIpsCsv.size()) {
+                size_t comma = permIpsCsv.find(',', startPos);
+                std::string ipStr = (comma == std::string::npos) ? permIpsCsv.substr(startPos) : permIpsCsv.substr(startPos, comma - startPos);
+                startPos = (comma == std::string::npos) ? permIpsCsv.size() : comma + 1;
+                in_addr a{};
+                if (!ipStr.empty() && inet_pton(AF_INET, ipStr.c_str(), &a) == 1) {
+                    add_perm_ip(a);
                 }
             }
         }
@@ -1271,8 +1719,15 @@ struct NativeUdpTransport {
 
         std::string pubIp;
         int pubPort = 0;
+        std::string relayIp;
+        int relayPort = 0;
         if (!preferLan) {
-            stun_discover(s, pubIp, pubPort);
+            if (!tHost.empty() && tPort > 0 && !tUser.empty() && !tPass.empty()) {
+                turn_allocate_and_permit(s, tHost, tPort, tUser, tPass, permAddrs, relayIp, relayPort, pubIp, pubPort);
+            }
+            if (pubIp.empty()) {
+                stun_discover(s, pubIp, pubPort);
+            }
         }
         DWORD tv = 250;
         setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&tv), sizeof(tv));
@@ -1286,7 +1741,9 @@ struct NativeUdpTransport {
         emit_json(
             std::string("{\"type\":\"udp_ready\",\"port\":") + std::to_string(localPort) +
             ",\"public_ip\":\"" + json_escape(pubIp) +
-            "\",\"public_port\":" + std::to_string(pubPort) + "}"
+            "\",\"public_port\":" + std::to_string(pubPort) +
+            ",\"relay_ip\":\"" + json_escape(relayIp) +
+            "\",\"relay_port\":" + std::to_string(relayPort) + "}"
         );
 
         punchThread = std::thread([this]() {
@@ -1305,32 +1762,127 @@ struct NativeUdpTransport {
         });
 
         rxThread = std::thread([this]() {
-            uint8_t buf[4096];
+            uint8_t rawBuf[4096];
             int64_t lastRxUs = now_us();
+            int64_t lastTurnRefreshUs = lastRxUs;
             while (running.load() && !g_stop.load()) {
-                if (now_us() - lastRxUs > 12000000LL) {
+                int64_t nowU = now_us();
+                if (nowU - lastRxUs > 12000000LL) {
                     if (peerConnected.exchange(false)) {
                         emit_json("{\"type\":\"udp_closed\",\"reason\":\"timeout\"}");
                     }
                     break;
                 }
+                if (turnActive && (nowU - lastTurnRefreshUs) > 240000000LL) {
+                    lastTurnRefreshUs = nowU;
+                    send_turn_refresh(600);
+                    sockaddr_in tp{};
+                    bool hasTp = false;
+                    {
+                        std::lock_guard<std::mutex> lk(mtx);
+                        hasTp = turnHasPeer;
+                        tp = turnPeerAddr;
+                    }
+                    if (hasTp) send_turn_channel_bind(tp);
+                }
                 sockaddr_in from{};
                 int flen = sizeof(from);
-                int n = recvfrom(sock, reinterpret_cast<char*>(buf), sizeof(buf), 0,
+                int n = recvfrom(sock, reinterpret_cast<char*>(rawBuf), sizeof(rawBuf), 0,
                                  reinterpret_cast<sockaddr*>(&from), &flen);
                 if (n <= 0) continue;
+
+                const uint8_t* buf = rawBuf;
+                bool fromTurn = false;
+                sockaddr_in turnFromPeer{};
+                bool hasTurnFromPeer = false;
+
+                // RFC 5766 §11.4 Demultiplexing: ChannelData (0x40..0x7F) or STUN/TURN (cookie 0x2112A442)
+                if (turnActive && n >= 4 && (rawBuf[0] & 0xC0) == 0x40) {
+                    uint16_t ch = (uint16_t)((rawBuf[0] << 8) | rawBuf[1]);
+                    int dlen = (rawBuf[2] << 8) | rawBuf[3];
+                    if (ch != kTurnChannel || 4 + dlen > n) continue;
+                    buf = rawBuf + 4;
+                    n = dlen;
+                    fromTurn = true;
+                } else if (turnActive && n >= 20 && (rawBuf[0] & 0xC0) == 0x00 &&
+                           rawBuf[4] == 0x21 && rawBuf[5] == 0x12 && rawBuf[6] == 0xA4 && rawBuf[7] == 0x42) {
+                    uint16_t mtype = (uint16_t)((rawBuf[0] << 8) | rawBuf[1]);
+                    int mlen = (rawBuf[2] << 8) | rawBuf[3];
+                    int end = std::min(n, 20 + mlen);
+                    if (mtype == 0x0109) {
+                        turnChannelBound.store(true);
+                        continue;
+                    }
+                    if (mtype == 0x0114 || mtype == 0x0118 || mtype == 0x0119) {
+                        // 438 Stale Nonce -> capture fresh NONCE for next refresh/bind
+                        int pos = 20;
+                        while (pos + 4 <= end) {
+                            uint16_t atype = (uint16_t)((rawBuf[pos] << 8) | rawBuf[pos + 1]);
+                            int alen = (rawBuf[pos + 2] << 8) | rawBuf[pos + 3];
+                            pos += 4;
+                            if (pos + alen > end) break;
+                            if (atype == 0x0015) {
+                                std::lock_guard<std::mutex> lk(mtx);
+                                turnNonce.assign(reinterpret_cast<const char*>(rawBuf + pos), (size_t)alen);
+                            }
+                            pos += (alen + 3) & ~3;
+                        }
+                        continue;
+                    }
+                    if (mtype != 0x0017) continue; // Only unwrap Data Indication (0x0017)
+                    const uint8_t* innerPtr = nullptr;
+                    int innerLen = 0;
+                    int pos = 20;
+                    while (pos + 4 <= end) {
+                        uint16_t atype = (uint16_t)((rawBuf[pos] << 8) | rawBuf[pos + 1]);
+                        int alen = (rawBuf[pos + 2] << 8) | rawBuf[pos + 3];
+                        pos += 4;
+                        if (pos + alen > end) break;
+                        if (atype == 0x0012) {
+                            if (stun_parse_xor_addr(rawBuf + pos, alen, turnFromPeer)) hasTurnFromPeer = true;
+                        } else if (atype == 0x0013) {
+                            innerPtr = rawBuf + pos;
+                            innerLen = alen;
+                        }
+                        pos += (alen + 3) & ~3;
+                    }
+                    if (!innerPtr || innerLen < (int)kHeaderLen) continue;
+                    buf = innerPtr;
+                    n = innerLen;
+                    fromTurn = true;
+                }
+
                 if (n < (int)kHeaderLen) continue;
                 if (buf[0] != 'F' || buf[1] != 'B' || buf[2] != '6' || buf[3] != 'U') continue;
                 if (!ct_eq(buf + 5, token, 8)) continue;
-                lastRxUs = now_us();
+                lastRxUs = nowU;
                 uint8_t ptype = buf[4];
+
+                if (fromTurn) {
+                    peerViaTurn.store(true);
+                    if (hasTurnFromPeer) {
+                        bool needBind = false;
+                        {
+                            std::lock_guard<std::mutex> lk(mtx);
+                            if (!turnHasPeer || turnPeerAddr.sin_addr.s_addr != turnFromPeer.sin_addr.s_addr ||
+                                turnPeerAddr.sin_port != turnFromPeer.sin_port || !turnChannelBound.load()) {
+                                turnPeerAddr = turnFromPeer;
+                                turnHasPeer = true;
+                                needBind = true;
+                            }
+                        }
+                        if (needBind) send_turn_channel_bind(turnFromPeer);
+                    }
+                } else {
+                    peerViaTurn.store(false);
+                }
 
                 if (ptype == PKT_HELLO) {
                     if (n >= (int)(kHeaderLen + 16) && ct_eq(buf + kHeaderLen, token, 16)) {
                         bool firstConnect = false;
                         {
                             std::lock_guard<std::mutex> lk(mtx);
-                            peerAddr = from;
+                            if (!fromTurn) peerAddr = from;
                             if (!peerConnected.exchange(true)) firstConnect = true;
                         }
                         std::vector<uint8_t> ack(kHeaderLen + 16 + streamInfoJson.size());
@@ -1341,15 +1893,17 @@ struct NativeUdpTransport {
                         if (!streamInfoJson.empty()) {
                             std::memcpy(ack.data() + kHeaderLen + 16, streamInfoJson.data(), streamInfoJson.size());
                         }
-                        send_raw_to(ack.data(), ack.size(), from);
+                        send_peer_packet(ack.data(), ack.size(), from);
                         if (firstConnect) {
                             g_idr_req_us.store(now_us());
                             g_force_idr.store(true);
                             notify_pipeline_wake();
+                            const sockaddr_in& dispAddr = (fromTurn && hasTurnFromPeer) ? turnFromPeer : from;
                             char ipb[32]{};
-                            inet_ntop(AF_INET, &from.sin_addr, ipb, sizeof(ipb));
+                            inet_ntop(AF_INET, &dispAddr.sin_addr, ipb, sizeof(ipb));
                             emit_json(std::string("{\"type\":\"udp_peer\",\"ip\":\"") + ipb +
-                                      "\",\"port\":" + std::to_string(ntohs(from.sin_port)) + "}");
+                                      "\",\"port\":" + std::to_string(ntohs(dispAddr.sin_port)) +
+                                      ",\"via_turn\":" + (fromTurn ? "true" : "false") + "}");
                         }
                     }
                 } else if (ptype == PKT_BYE) {
@@ -1363,7 +1917,7 @@ struct NativeUdpTransport {
                     g_force_idr.store(true);
                     notify_pipeline_wake();
                 } else if (ptype == PKT_CONTROL && n >= (int)(kHeaderLen + 5)) {
-                    {
+                    if (!fromTurn) {
                         std::lock_guard<std::mutex> lk(mtx);
                         peerAddr = from;
                     }
@@ -1465,7 +2019,7 @@ struct NativeUdpTransport {
             dgram[23] = (uint8_t)(ptsMs & 0xFF);
             std::memcpy(dgram + 24, au + off, partLen);
             size_t pktLen = 24 + partLen;
-            send_raw_to(dgram, pktLen, dst);
+            send_peer_packet(dgram, pktLen, dst);
             ++udpPacketsSent;
             pace_wait(pktLen);
         }
@@ -1518,7 +2072,7 @@ struct NativeUdpTransport {
                 dgram[26] = (uint8_t)chunkCnt;
                 std::memcpy(dgram + 27, parity, maxLen);
                 size_t fecLen = 27 + maxLen;
-                send_raw_to(dgram, fecLen, dst);
+                send_peer_packet(dgram, fecLen, dst);
                 ++udpPacketsSent;
                 pace_wait(fecLen);
             }
@@ -1549,7 +2103,13 @@ static void stdin_control_thread() {
             std::string peers = json_get_str(line, "peers");
             std::string infoB64 = json_get_str(line, "info_b64");
             std::string bindIp = json_get_str(line, "bind_ip");
-            g_udp.start(tok, port, lan != 0, peers, base64_decode(infoB64), bindIp);
+            std::string turnHost = json_get_str(line, "turn_host");
+            int turnPort = json_get_int(line, "turn_port", 0);
+            std::string turnUser = json_get_str(line, "turn_user");
+            std::string turnPass = json_get_str(line, "turn_pass");
+            std::string permIps = json_get_str(line, "perm_ips");
+            g_udp.start(tok, port, lan != 0, peers, base64_decode(infoB64), bindIp,
+                        turnHost, turnPort, turnUser, turnPass, permIps);
         } else if (line.find("\"udp_stop\"") != std::string::npos) {
             g_udp.stop();
         } else if (line.find("\"udp_reply\"") != std::string::npos) {

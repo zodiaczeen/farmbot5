@@ -701,5 +701,156 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
         self.assertTrue(recovered)
 
 
+class CloudflareTurnTests(unittest.TestCase):
+    """Verify Cloudflare Realtime TURN integration across Worker, Host, WebRTC go2rtc, Browser, and C++ UDP."""
+
+    SAMPLE_CF_ICE = [
+        {'urls': ['stun:stun.cloudflare.com:3478', 'stun:stun.cloudflare.com:53']},
+        {
+            'urls': [
+                'turn:turn.cloudflare.com:3478?transport=udp',
+                'turn:turn.cloudflare.com:53?transport=udp',
+                'turn:turn.cloudflare.com:3478?transport=tcp',
+                'turns:turn.cloudflare.com:5349?transport=tcp',
+            ],
+            'username': 'cf_test_user_123',
+            'credential': 'cf_test_cred_xyz',
+        },
+    ]
+
+    def test_extract_turn_udp_creds_and_manager_caching(self):
+        import cloudflare_turn as cft
+
+        creds = cft.extract_turn_udp_creds(self.SAMPLE_CF_ICE)
+        self.assertIsNotNone(creds)
+        self.assertEqual(creds['host'], 'turn.cloudflare.com')
+        self.assertEqual(creds['port'], 3478)
+        self.assertEqual(creds['username'], 'cf_test_user_123')
+        self.assertEqual(creds['credential'], 'cf_test_cred_xyz')
+
+        # STUN-only fallback when unconfigured
+        mgr0 = cft.CloudflareTurnManager()
+        r0 = mgr0.get_ice_servers(force=True)
+        self.assertTrue(r0['ok'])
+        self.assertFalse(r0['turn_enabled'])
+        self.assertEqual(r0['source'], 'stun_only')
+        self.assertIsNone(mgr0.get_turn_udp_creds())
+
+        # Direct API mock + caching + safe status (never leaks secret)
+        calls = {'n': 0}
+        def fake_http(method, url, headers=None, payload=None, timeout=6.0):
+            calls['n'] += 1
+            self.assertIn('rtc.live.cloudflare.com', url)
+            return 200, {'iceServers': self.SAMPLE_CF_ICE}
+
+        mgr = cft.CloudflareTurnManager(key_id='kid1', api_token='tok_secret_value', ttl_sec=43200)
+        with mock.patch.object(cft, '_http_json', side_effect=fake_http):
+            r1 = mgr.get_ice_servers()
+            r2 = mgr.get_ice_servers()
+            udp_c = mgr.get_turn_udp_creds()
+        self.assertEqual(calls['n'], 1, 'TURN credentials must be cached across calls')
+        self.assertTrue(r1['turn_enabled'])
+        self.assertEqual(r1['source'], 'direct')
+        self.assertEqual(r2['iceServers'][1]['username'], 'cf_test_user_123')
+        self.assertEqual(udp_c['port'], 3478)
+        st = mgr.status()
+        self.assertTrue(st['direct_configured'])
+        self.assertTrue(st['turn_enabled'])
+        self.assertNotIn('tok_secret_value', json.dumps(st))
+        self.assertNotIn('cf_test_cred_xyz', json.dumps(st))
+
+        # Worker /turn proxy mock
+        def fake_worker(method, url, headers=None, payload=None, timeout=6.0):
+            self.assertIn('/turn?', url)
+            self.assertEqual(headers.get('Authorization'), 'Bearer my_sync_secret')
+            return 200, {'ok': True, 'turn_enabled': True, 'iceServers': self.SAMPLE_CF_ICE}
+
+        mgr_w = cft.CloudflareTurnManager(sync_url='https://example.workers.dev', sync_secret='my_sync_secret')
+        with mock.patch.object(cft, '_http_json', side_effect=fake_worker):
+            rw = mgr_w.get_ice_servers(force=True)
+        self.assertTrue(rw['turn_enabled'])
+        self.assertEqual(rw['source'], 'worker')
+
+    def test_webrtc_yaml_includes_cloudflare_turn_ice_servers(self):
+        import webrtc_media as wm
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            mgr = wm.WebRTCMediaManager(
+                td, sys.executable, serials=(),
+                ice_provider=lambda: self.SAMPLE_CF_ICE,
+            )
+            mgr._encoder_mode = 'x264'
+            yml = mgr._build_yaml()
+        self.assertIn('ice_servers:', yml)
+        self.assertIn('turn:turn.cloudflare.com:3478?transport=udp', yml)
+        self.assertIn('username: "cf_test_user_123"', yml)
+        self.assertIn('credential: "cf_test_cred_xyz"', yml)
+        self.assertIn('"stun:8555"', yml)
+        self.assertTrue(mgr._turn_enabled)
+
+    def test_native_cpp_udp_session_forwards_turn_and_advertises_relay(self):
+        import udp_p2p as u2p
+
+        captured = {}
+        class FakeWorker:
+            def start_native_udp(self, **kw):
+                captured.update(kw)
+                return {
+                    'ok': True,
+                    'port': 47998,
+                    'public_ip': '198.51.100.10',
+                    'public_port': 47998,
+                    'relay_ip': '162.159.193.20',
+                    'relay_port': 51234,
+                }
+            def stop_native_udp(self, **_kw):
+                return True
+
+        class FakeCtrl:
+            def gaming(self):
+                class G:
+                    def register_rumble_sink(self, *_a, **_kw): pass
+                    def unregister_rumble_sink(self, *_a, **_kw): pass
+                return G()
+            def release_stream_input(self, *_a, **_kw): pass
+
+        mgr = u2p.UdpP2pManager()
+        turn_udp = {'host': 'turn.cloudflare.com', 'port': 3478, 'username': 'u1', 'credential': 'p1'}
+        cfg = {
+            'target': 'monitor:0',
+            'client_is_lan': False,
+            'prefer_lan': False,
+            'client_public_ip': '203.0.113.55',
+            'client_public_port': 41000,
+            'client_http_ip': '203.0.113.56',
+            'turn_udp': turn_udp,
+        }
+        sess = u2p.NativeCppUdpSession(mgr, 's_turn', FakeCtrl(), 'dev1', {'admin': True}, cfg, FakeWorker(), object())
+        try:
+            self.assertEqual(captured.get('turn_udp'), turn_udp)
+            self.assertIn('203.0.113.55', captured.get('perm_ips', []))
+            self.assertIn('203.0.113.56', captured.get('perm_ips', []))
+            self.assertEqual(sess.public_ip, '162.159.193.20')
+            self.assertEqual(sess.public_port, 51234)
+            self.assertEqual(sess.stun_public_ip, '198.51.100.10')
+        finally:
+            sess.close()
+
+    def test_worker_js_app_js_and_cpp_turn_symbols(self):
+        worker_js = (HERE / 'cloudflare_worker' / 'worker.js').read_text(encoding='utf-8')
+        self.assertIn("url.pathname === '/turn'", worker_js)
+        self.assertIn('rtc.live.cloudflare.com/v1/turn/keys/', worker_js)
+        self.assertIn('TURN_KEY_ID', worker_js)
+
+        app_js = (HERE / 'web' / 'app.js').read_text(encoding='utf-8')
+        self.assertIn("fetch('/api/ice-servers'", app_js)
+        self.assertIn('new RTCPeerConnection({ iceServers })', app_js)
+
+        cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
+        for sym in ('md5_digest', 'hmac_sha1', 'turn_allocate_and_permit', 'send_turn_channel_bind', 'send_peer_packet'):
+            self.assertIn(sym, cpp)
+
+
 if __name__ == '__main__':
     unittest.main()
