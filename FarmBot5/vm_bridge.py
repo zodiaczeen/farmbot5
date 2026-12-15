@@ -77,6 +77,9 @@ class VmGamingBridge:
         self._governor_proc = None
         self._vswitch_ip_cache = ''
         self._vswitch_ip_ts = 0.0
+        self._games_share_mounted_ip = ''
+        self._games_share_user = os.environ.get('FARMBOT_SHARE_USER', 'vmshare')
+        self._games_share_pass = os.environ.get('FARMBOT_SHARE_PASS', 'FarmBotVM123!')
         try:
             import vm_governor as _vmg
             self._orchestrator = _vmg.DualOsResourceOrchestrator(vm_name=self.vm_name)
@@ -429,6 +432,7 @@ class VmGamingBridge:
                 cur = self.status(force=True)
                 if cur.get('state') == 'Running' and cur.get('farmbot_ready'):
                     self._booting = False
+                    self.ensure_guest_games_share()
                     try:
                         import resource_network_agent as _rna
                         _rna.get_orchestrator(auto_start=True).ram.optimize_guest_vm_memory(self, boot_gen=self._boot_gen)
@@ -1264,10 +1268,41 @@ class VmGamingBridge:
             return vm_drive.rstrip('\\') + p[2:]
         return p
 
+    def ensure_guest_games_share(self, force=False):
+        """Auto-register vmshare credentials & mount Z:\\ inside FarmBotGamingVM for the current Default Switch IP.
+        Hyper-V Default Switch rotates its 172.x.x.1 IP on every host reboot; without re-adding cmdkey/net use,
+        games on D:\\ fail to launch inside the VM after a PC restart."""
+        if os.name != 'nt':
+            return False
+        gw = self._host_vswitch_ip()
+        if not gw:
+            return False
+        with self._lock:
+            if not force and self._games_share_mounted_ip == gw:
+                return True
+        user = str(self._games_share_user or 'vmshare').replace("'", "''")
+        pwd = str(self._games_share_pass or 'FarmBotVM123!').replace("'", "''")
+        ps = (
+            f"$gw = '{gw}'; $u = '{user}'; $p = '{pwd}'; "
+            "if (-not (Test-Path \"\\\\$gw\\FarmBotGames\")) { "
+            "  cmdkey /add:$gw /user:$u /pass:$p | Out-Null; "
+            "  net use Z: /delete /y 2>$null | Out-Null; "
+            "  net use Z: \"\\\\$gw\\FarmBotGames\" $p /user:$u /persistent:yes 2>$null | Out-Null; "
+            "}; "
+            "if (Test-Path \"\\\\$gw\\FarmBotGames\") { Write-Output 'MOUNT_OK' }"
+        )
+        ok, out = self._run_in_vm(ps, timeout=12)
+        if ok and 'MOUNT_OK' in (out or ''):
+            with self._lock:
+                self._games_share_mounted_ip = gw
+            return True
+        return False
+
     def translate_for_live_vm(self, host_path):
         """Prefer session-independent UNC \\\\<host-default-switch-ip>\\FarmBotGames\\... so Session 1 never hits Z: Unavailable."""
         gw = self._host_vswitch_ip()
         if gw:
+            self.ensure_guest_games_share()
             return self.translate_game_path(host_path, unc_root=f'\\\\{gw}\\FarmBotGames')
         return self.translate_game_path(host_path)
 

@@ -623,6 +623,10 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
         self.assertIn('g_udp_pacing_kbps', cpp)
         self.assertIn('"pace_kbps"', cpp)
         self.assertIn('pace_wait(pktLen)', cpp)
+        # 4. vm_bridge auto-remounts FarmBotGames SMB credentials on Default Switch IP rotation after PC reboot
+        vmb = (HERE / 'vm_bridge.py').read_text(encoding='utf-8')
+        self.assertIn('def ensure_guest_games_share(self, force=False):', vmb)
+        self.assertIn('self.ensure_guest_games_share()', vmb)
 
 
 if __name__ == '__main__':
