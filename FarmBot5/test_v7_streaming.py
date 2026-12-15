@@ -669,12 +669,29 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
         self.assertEqual(offer.get('host_public_ip'), '1.2.3.4')
         self.assertEqual(offer.get('direct_mode'), 'kernel_winnat')
 
-        # 3. C++ capture loop enforces <= targetFps ceiling and GPU-pressure duplicate repeat throttling
+        # 3. C++ capture loop enforces <= targetFps ceiling, P1 preset, and <50ms remaining-budget keepalive
         cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
         self.assertIn('gEncEwmaX10', cpp)
-        self.assertIn('bool copyOnRepeat = true', cpp)
-        self.assertIn('repeatGapUs', cpp)
+        self.assertIn('NV_ENC_PRESET_P1_GUID', cpp)
+        self.assertIn('copy_last_to_rtx', cpp)
+        self.assertIn('remToRepeatUs', cpp)
         self.assertIn('minNextCapUs', cpp)
+
+        # 4. ABR recovers bitrate at 34 FPS (smart repeat skip) and ignores single 29ms GPU-P peak when avg is healthy
+        import stream_runtime as sr
+        abr = sr.AdaptiveBitrateController(12000, fps=60, is_lan=True, quality='1080u', base_quality='1080u')
+        abr.scale = 0.70
+        abr.cur_kbps = abr.target_kbps()
+        # Single 29ms peak with healthy 9ms avg must NOT trigger encoder_pressure
+        _, r0 = abr.evaluate(eff_send_ms=2.0, enc_fps=34.0, enc_ms_max=29.0, enc_ms_avg=9.0, raw_dropped=0, out_dropped=0)
+        self.assertEqual(r0, 'stable')
+        # Sustained clean 34 FPS (0 duplicate frames) recovers bitrate cleanly
+        recovered = False
+        for _ in range(6):
+            nk, rr = abr.evaluate(eff_send_ms=2.0, enc_fps=34.0, enc_ms_max=18.0, enc_ms_avg=9.5, raw_dropped=0, out_dropped=0)
+            if rr == 'stability_recovery' and nk and nk > 8400:
+                recovered = True
+        self.assertTrue(recovered)
 
 
 if __name__ == '__main__':

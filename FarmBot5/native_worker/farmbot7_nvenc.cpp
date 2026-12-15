@@ -290,7 +290,7 @@ struct NvencSession {
         }
 
         codecGuid = isHevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
-        presetGuid = NV_ENC_PRESET_P2_GUID; // Crisp foliage + <6ms encode on RTX 3050!
+        presetGuid = NV_ENC_PRESET_P1_GUID; // Fastest hardware preset: lowest vGPU/NVENC contention under 100% 3D game load!
 
         // Query true hardware asynchronous NVENC capability (overlaps submit & bitstream lock via Win32 Events!)
         if (fn.nvEncGetEncodeCaps && fn.nvEncRegisterAsyncEvent && fn.nvEncUnregisterAsyncEvent) {
@@ -667,6 +667,24 @@ struct CapturePipeline {
             if (FAILED(rtxDev->CreateTexture2D(&up, nullptr, &rtxUploadTex))) return false;
         }
         return true;
+    }
+
+    void copy_last_to_rtx(ID3D11Device* rtxDev, ID3D11DeviceContext* rtxCtx, GpuScaler& scaler,
+                          ID3D11Texture2D* nvencDst, int dstW, int dstH) {
+        if (!hasValidFrame) return;
+        if (sameAdapter) {
+            if (srcW == dstW && srcH == dstH) {
+                rtxCtx->CopyResource(nvencDst, lastCapTex.Get());
+            } else {
+                scaler.blit(rtxDev, rtxCtx, lastCapTex.Get(), nvencDst, dstW, dstH);
+            }
+        } else {
+            if (srcW == dstW && srcH == dstH) {
+                rtxCtx->CopyResource(nvencDst, rtxUploadTex.Get());
+            } else {
+                scaler.blit(rtxDev, rtxCtx, rtxUploadTex.Get(), nvencDst, dstW, dstH);
+            }
+        }
     }
 
     // Grab latest desktop texture onto rtxDev target slot (returns: 1=fresh, 0=repeat/skipped, -1=need_reattach)
@@ -1952,7 +1970,6 @@ int main(int argc, char** argv) {
             Sleep((DWORD)(us / 1000));
         };
         int64_t lastEmitUs = 0;
-        int64_t lastFreshUs = 0;
         uint32_t lastPtsMs = 0;
         int lastCapSlot = 0;
         int reattachFails = 0;
@@ -1987,25 +2004,25 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // 2. Smart duplicate-frame keepalive gating:
-            //    - Active game (fresh frame < 300ms ago): only repeat if >= 44ms elapsed (0 repeats at 25-60 FPS!)
-            //    - GPU/NVENC under pressure (enc_ms >= 18ms): stretch keepalive to 90ms so vGPU stays free for game!
-            //    - Static desktop/menu: 40ms (~25 FPS) keepalive keeps pkt_max < 50ms with 60% less idle load.
+            // 2. Smart duplicate-frame keepalive gating (never exceeds 50ms freeze threshold!):
+            //    - Normal gameplay / static screen: 32ms (~31 FPS floor) -> 0 duplicates when game >= 31 FPS, <36ms on static!
+            //    - GPU/NVENC under pressure (enc_ms >= 18ms): stretch keepalive to 46ms (~22 FPS floor, stays < 50ms!).
             int64_t sinceEmitUs = (lastEmitUs > 0) ? (nowBefore - lastEmitUs) : (periodUs * 4);
-            int64_t sinceFreshUs = (lastFreshUs > 0) ? (nowBefore - lastFreshUs) : 0;
             double encEwmaMs = gEncEwmaX10.load(std::memory_order_relaxed) / 10.0;
-            int64_t repeatGapUs = (encEwmaMs >= 18.0) ? 90000LL
-                                : (sinceFreshUs < 300000LL ? 44000LL : 40000LL);
-            bool allowRepeat = firstCap || (lastEmitUs == 0) || (sinceEmitUs >= repeatGapUs) || g_force_idr.load();
+            int64_t repeatGapUs = (encEwmaMs >= 18.0) ? 46000LL : 32000LL;
+            int64_t remToRepeatUs = (lastEmitUs > 0) ? (repeatGapUs - sinceEmitUs) : 0LL;
 
-            // Let DXGI AcquireNextFrame block up to 14ms so it wakes the microsecond the game calls Present()!
-            UINT dxgiTimeoutMs = firstCap ? 100U : (allowRepeat ? 12U : 14U);
+            // Only wait the REMAINING budget until repeatGapUs (2..14ms) so AcquireNextFrame timeout
+            // NEVER stacks on top of repeatGapUs to exceed 50ms!
+            UINT dxgiTimeoutMs = firstCap
+                ? 100U
+                : (UINT)std::max<int64_t>(2, std::min<int64_t>(14, remToRepeatUs / 1000LL));
             int64_t presentUs = 0;
 
             int64_t tc0 = now_us();
             int grabRes = useWgcWin
                 ? wgcCap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height)
-                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, dxgiTimeoutMs, &presentUs, allowRepeat);
+                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, dxgiTimeoutMs, &presentUs, /*copyOnRepeat=*/false);
             int64_t tc1 = now_us();
 
             if (grabRes < 0) {
@@ -2029,18 +2046,22 @@ int main(int argc, char** argv) {
                 Sleep(2);
                 continue;
             }
+            bool wasFirstCap = firstCap;
             firstCap = false;
 
             bool isFresh = (grabRes == 1);
-            // Skip identical repeat tick completely (zero D3D11 Flush, zero NVENC submit, zero Wi-Fi waste!)
-            if (!isFresh && !allowRepeat) {
+            bool emitRepeat = wasFirstCap || (lastEmitUs == 0) || ((tc1 - lastEmitUs) >= repeatGapUs) || g_force_idr.load();
+            // Skip identical repeat tick completely (zero D3D11 CopyResource, zero Flush, zero NVENC submit!)
+            if (!isFresh && !emitRepeat) {
                 continue;
+            }
+            if (!isFresh && !useWgcWin) {
+                cap.copy_last_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height);
             }
 
             rtxCtx->Flush();
             lastCapSlot = writeSlot;
             lastEmitUs = tc1;
-            if (isFresh) lastFreshUs = tc1;
 
             bool presentSynced = (isFresh && presentUs > 0 && std::abs(tc1 - presentUs) < periodUs * 2);
             double capMs = (double)(tc1 - tc0) / 1000.0;

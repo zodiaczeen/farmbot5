@@ -417,13 +417,14 @@ class AdaptiveBitrateController:
         floor_kbps = 1200 if self.is_lan and self.quality != '360' else 400
         return max(floor_kbps, int(round(self.base_kbps * max(self.min_scale, min(1.0, self.scale)))))
 
-    def evaluate(self, eff_send_ms, enc_fps, enc_ms_max=0.0, raw_dropped=0, out_dropped=0, queue_overflows=0):
+    def evaluate(self, eff_send_ms, enc_fps, enc_ms_max=0.0, raw_dropped=0, out_dropped=0, queue_overflows=0, enc_ms_avg=0.0):
         """Evaluate one 1-second telemetry window. Returns (new_kbps_or_None, reason)."""
         if self.quality == '360':
             return None, 'fixed_360'
         eff_send_ms = float(eff_send_ms or 0.0)
         enc_fps = float(enc_fps or 0.0)
         enc_ms_max = float(enc_ms_max or 0.0)
+        enc_ms_avg = float(enc_ms_avg or 0.0)
         raw_dropped = int(raw_dropped or 0)
         out_dropped = int(out_dropped or 0)
         queue_overflows = int(queue_overflows or 0)
@@ -460,7 +461,14 @@ class AdaptiveBitrateController:
         net_hi_thresh = 35.0 if self.is_lan else 65.0
         net_ok_thresh = 16.0 if self.is_lan else 25.0
         net_bad = (eff_send_ms >= net_hi_thresh) or (out_dropped >= 2) or (queue_overflows >= 1) or rx_bad
-        enc_bad = (not net_bad) and (enc_ms_max >= 28.0 or raw_dropped >= 6)
+        # Gate encoder pressure on sustained avg encode time (or severe >=65ms peak) so a single 29ms GPU-P frame
+        # never triggers nvEncReconfigureEncoder pipeline-drain feedback loops!
+        enc_bad = (not net_bad) and (
+            enc_ms_avg >= 18.0
+            or (enc_ms_avg <= 0.0 and enc_ms_max >= 28.0)
+            or enc_ms_max >= 65.0
+            or raw_dropped >= 6
+        )
 
         self.network_congested = net_bad
         self.receiver_congested = rx_bad
@@ -515,7 +523,10 @@ class AdaptiveBitrateController:
         self.net_high_ticks = 0
         self.enc_high_ticks = 0
         rx_ok = (rx is None) or (rx_loss < 0.5 and rx_jit < (8.0 if self.is_lan else 15.0) and rx_late <= 1)
-        if rx_ok and eff_send_ms < net_ok_thresh and out_dropped == 0 and queue_overflows == 0 and enc_fps >= self.fps * 0.75:
+        # With smart duplicate-frame suppression, a 35 FPS game encodes 35 FPS cleanly (not overloaded!);
+        # gate recovery on healthy encode latency when available instead of requiring 45+ FPS.
+        enc_healthy = (enc_ms_avg < 15.0 and raw_dropped == 0) if enc_ms_avg > 0.0 else (enc_fps >= self.fps * 0.45 and raw_dropped == 0)
+        if rx_ok and eff_send_ms < net_ok_thresh and out_dropped == 0 and queue_overflows == 0 and enc_healthy:
             if self.scale < 0.999:
                 self.clean_ticks += 1
                 need_clean = 5 if self.is_lan else 6
@@ -561,7 +572,9 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
         return False
     gen = state['gen']
     quality = state['quality']
-    gop = max(15, int(fps)) if is_lan else max(20, int(fps))
+    # Long GOP (5s LAN / 3s WAN) avoids periodic 1 Hz 150-packet IDR Wi-Fi bursts;
+    # joins and UDP packet loss trigger instant <15ms hardware IDR via PKT_NACK_KF / g_force_idr!
+    gop = max(15, int(fps)) * (5 if is_lan else 3)
     wk = None
     try:
         wk = _nne.NativeNvencWorker(
@@ -624,13 +637,14 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
     res_sampler = _SystemResourceSampler()
     res_sampler.sample()  # prime baseline CPU tick counters
     cur_kbps = kbps
+    last_reconf_ts = 0.0
     cap_mode = 'd3d11_zero_copy' if wk.zero_copy else 'd3d11_cross_adapter'
     ran_ok = False
     st_lock = threading.Lock()
     last_stats_seq = 0
 
     def _emit_status_tick():
-        nonlocal last_st, pkts_out, max_send_ms, cur_kbps, last_stats_seq, last_fec_group
+        nonlocal last_st, pkts_out, max_send_ms, cur_kbps, last_stats_seq, last_fec_group, last_reconf_ts
         with st_lock:
             now = time.monotonic()
             if now - last_st < 0.95:
@@ -663,6 +677,7 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                 eff_send_ms=eff_ms,
                 enc_fps=enc_fps_val,
                 enc_ms_max=enc_max_val,
+                enc_ms_avg=enc_avg_val,
                 raw_dropped=raw_drop_val,
                 out_dropped=out_drop_val,
             )
@@ -691,9 +706,16 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                         abr_reason = str(net_dec.get('reason') or abr_reason)
                 except Exception:
                     net_dec = None
+            # Debounce nvEncReconfigureEncoder (which drains async NVENC): require >=12% delta & >=4s cooldown
+            # (or immediate >=20% drop on real congestion) and keep abr.cur_kbps synced so ABR & NetAgent never ping-pong!
             if new_kbps is not None and new_kbps != cur_kbps:
-                if wk.reconfigure_bitrate(new_kbps):
-                    cur_kbps = new_kbps
+                rel_delta = abs(new_kbps - cur_kbps) / float(max(cur_kbps, 1))
+                severe_drop = (new_kbps < cur_kbps) and (rel_delta >= 0.20)
+                if severe_drop or (rel_delta >= 0.12 and (now - last_reconf_ts) >= 4.0):
+                    if wk.reconfigure_bitrate(new_kbps):
+                        cur_kbps = new_kbps
+                        abr.cur_kbps = new_kbps
+                        last_reconf_ts = now
             want_fec = abr.recommended_fec_group()
             if net_dec is not None:
                 nf = int(net_dec.get('fec_group') or 0)
