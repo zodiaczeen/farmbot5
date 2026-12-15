@@ -151,10 +151,18 @@ class ProfileBot(engine.Bot):
                 return
             time.sleep(min(0.2, remaining))
 
-    def _pc_is_online(self, timeout=2.0):
-        """Fast TCP probe to public DNS endpoints to verify PC internet connectivity."""
+    def _pc_is_online(self, timeout=1.5):
+        """Fast TCP probe to reliable HTTP/HTTPS and DNS endpoints (works on mobile hotspots & campus Wi-Fi)."""
         import socket
-        for host, port in (('1.1.1.1', 443), ('8.8.8.8', 53), ('208.67.222.222', 53)):
+        probes = (
+            ('connectivitycheck.gstatic.com', 80),
+            ('www.google.com', 443),
+            ('cloudflare.com', 443),
+            ('1.1.1.1', 80),
+            ('1.1.1.1', 443),
+            ('8.8.8.8', 53),
+        )
+        for host, port in probes:
             sock = None
             try:
                 sock = socket.create_connection((host, port), timeout=timeout)
