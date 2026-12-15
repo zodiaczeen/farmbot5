@@ -54,16 +54,32 @@ def _is_private_ipv4(ip):
     return False
 
 
+def _is_virtual_vswitch_ip(ip_str):
+    """Filter out internal Hyper-V / virtual-switch gateway IPs unreachable from phones."""
+    s = str(ip_str or '').strip()
+    if s.startswith('10.77.0.') or s.startswith('169.254.'):
+        return True
+    if s.startswith('172.') and s.endswith('.1'):
+        try:
+            b = int(s.split('.')[1])
+            if 16 <= b <= 31:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def get_lan_urls(port=8765):
     """Return ordered list of direct LAN URLs http://<lan_ip>:<port> for <3ms home Wi-Fi streaming."""
     urls = []
     seen = set()
+    primary = ''
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(('8.8.8.8', 80))
         primary = s.getsockname()[0]
         s.close()
-        if _is_private_ipv4(primary):
+        if _is_private_ipv4(primary) and not _is_virtual_vswitch_ip(primary):
             seen.add(primary)
             urls.append(f'http://{primary}:{int(port)}')
     except Exception:
@@ -71,7 +87,7 @@ def get_lan_urls(port=8765):
     try:
         for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
             ip = info[4][0]
-            if _is_private_ipv4(ip) and ip not in seen:
+            if _is_private_ipv4(ip) and not _is_virtual_vswitch_ip(ip) and ip not in seen:
                 seen.add(ip)
                 urls.append(f'http://{ip}:{int(port)}')
     except Exception:
