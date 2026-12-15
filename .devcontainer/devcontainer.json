@@ -1,9 +1,18 @@
 {
-  "name": "FarmBot 7 Cloud Dev (Offload Laptop RAM)",
+  "name": "FarmBot 7 Cloud Dev (2-Core / 8 GB)",
   "image": "mcr.microsoft.com/devcontainers/python:3.11",
+  "hostRequirements": {
+    "cpus": 2,
+    "memory": "8gb",
+    "storage": "32gb"
+  },
   "features": {
     "ghcr.io/devcontainers/features/node:1": {
       "version": "20"
+    },
+    "ghcr.io/devcontainers/features/java:1": {
+      "version": "21",
+      "jdkDistro": "tem"
     }
   },
   "customizations": {
@@ -11,8 +20,18 @@
       "extensions": [
         "ms-python.python",
         "dbaeumer.vscode-eslint"
-      ]
+      ],
+      "settings": {
+        "python.defaultInterpreterPath": "/usr/local/bin/python",
+        "python.analysis.indexing": false,
+        "files.watcherExclude": {
+          "**/astra/captures/**": true,
+          "**/astra/session_reports/**": true,
+          "**/FarmBot5/dist/**": true,
+          "**/FarmBot5/build/**": true
+        }
+      }
     }
   },
-  "postCreateCommand": "python -m pip install --upgrade pip && pip install numpy pillow"
+  "postCreateCommand": "python -m pip install --upgrade pip && pip install numpy pillow opencv-python-headless"
 }
