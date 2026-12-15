@@ -1205,8 +1205,22 @@ class _SharedVideoChannel:
         self.enc_gen = 0
         self.fallback_requested = False
         self.last_error = ''
+        self._udp_run_id = ''
+        self._udp_started_at = 0.0
+        self._udp_timeline = []
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
+
+    def bind_udp_telemetry(self, run_id):
+        """Attach a session/run ID so 1 Hz host_timeline keeps recording even when native C++ UDP bypasses WS."""
+        rid = str(run_id or '').strip()
+        if not rid:
+            return
+        with self.lock:
+            if self._udp_run_id != rid:
+                self._udp_run_id = rid
+                self._udp_started_at = time.monotonic()
+                self._udp_timeline = []
 
     def effective_player_send_ms(self):
         """S2: Aggregate real per-viewer network send latency for active players only (slow spectators isolated!)."""
@@ -1329,6 +1343,40 @@ class _SharedVideoChannel:
                     elif mtype == 'stream_status':
                         with self.lock:
                             self.last_status = msg
+                            udp_rid = self._udp_run_id
+                            udp_t0 = self._udp_started_at
+                        if udp_rid and hasattr(self.ctrl, 'session_reports'):
+                            try:
+                                entry = {
+                                    't': round(max(0.0, time.monotonic() - udp_t0), 1),
+                                    'cap': str(msg.get('cap_mode') or ''),
+                                    'gdi_pct': round(float(msg.get('gdi_pct') or 0.0), 1),
+                                    'fresh': round(float(msg.get('fresh_cap_fps') or 0.0), 1),
+                                    'rep': round(float(msg.get('repeat_fps') or 0.0), 1),
+                                    'enc_in': round(float(msg.get('enc_in_fps') or 0.0), 1),
+                                    'enc': round(float(msg.get('enc_fps') or 0.0), 1),
+                                    'cap_ms': round(float(msg.get('cap_ms_avg') or 0.0), 2),
+                                    'cap_max': round(float(msg.get('cap_ms_max') or 0.0), 2),
+                                    'enc_ms': round(float(msg.get('enc_ms_avg') or 0.0), 2),
+                                    'enc_max': round(float(msg.get('enc_ms_max') or 0.0), 2),
+                                    'cpu_pct': round(float(msg.get('cpu_pct') or 0.0), 1),
+                                    'ram_pct': round(float(msg.get('ram_pct') or 0.0), 1),
+                                    'ram_avail_mb': int(msg.get('ram_avail_mb') or 0),
+                                    'kbps': int(msg.get('bitrate_kbps') or 0),
+                                }
+                                with self.lock:
+                                    if len(self._udp_timeline) >= 1800:
+                                        self._udp_timeline.pop(0)
+                                    self._udp_timeline.append(entry)
+                                    tl_snap = list(self._udp_timeline)
+                                self.ctrl.session_reports().record_host_metrics(
+                                    str(msg.get('target') or target),
+                                    dict(msg),
+                                    session_id=udp_rid,
+                                    timeline=tl_snap,
+                                )
+                            except Exception:
+                                pass
                     elif mtype == 'error':
                         with self.lock:
                             self.last_error = str(msg.get('error') or '')

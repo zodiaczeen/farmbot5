@@ -558,6 +558,14 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
         self.assertFalse(vm_bridge.VmGamingBridge._is_save_file_included('GameUserSettings.ini', 1024))
         self.assertTrue(vm_bridge.VmGamingBridge._is_save_file_included('ER0000.sl2', 28967888))
         self.assertTrue(vm_bridge.VmGamingBridge._is_save_file_included('ER0000.sl2.bak', 28967888))
+        # 5. Native C++ UDP room_ping must parse double via strtod (handles Java scientific notation)
+        cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
+        self.assertIn('std::strtod(body.c_str() + tc + 1, nullptr)', cpp)
+        self.assertIn('"{\\"type\\":\\"room_pong\\",\\"t\\":%.3f', cpp)
+        # 6. Shared video channel must retain 1 Hz host_timeline during native C++ UDP sessions
+        sr_src = (HERE / 'stream_runtime.py').read_text(encoding='utf-8')
+        self.assertIn('def bind_udp_telemetry(self, run_id):', sr_src)
+        self.assertIn('if len(self._udp_timeline) >= 1800:', sr_src)
 
 
 if __name__ == '__main__':

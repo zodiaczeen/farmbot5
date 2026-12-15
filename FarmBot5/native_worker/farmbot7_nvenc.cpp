@@ -1348,17 +1348,18 @@ struct NativeUdpTransport {
                     std::string body(reinterpret_cast<const char*>(buf + 17), (size_t)(n - 17));
                     if (body.find("\"room_ping\"") != std::string::npos) {
                         // Ultra-low-latency <0.1ms native C++ clock-sync pong!
-                        int64_t tClient = 0;
+                        // Parse as double via strtod so Java JSONObject scientific notation (e.g. 1.9768E7) never truncates to 1.
+                        double tClient = 0.0;
                         auto tp = body.find("\"t\"");
                         if (tp != std::string::npos) {
                             auto tc = body.find(':', tp);
-                            if (tc != std::string::npos) tClient = std::strtoll(body.c_str() + tc + 1, nullptr, 10);
+                            if (tc != std::string::npos) tClient = std::strtod(body.c_str() + tc + 1, nullptr);
                         }
                         uint64_t monoMs = (uint64_t)GetTickCount64();
-                        char pong[160];
+                        char pong[192];
                         std::snprintf(pong, sizeof(pong),
-                            "{\"type\":\"room_pong\",\"t\":%lld,\"t1\":%llu,\"t2\":%llu}",
-                            (long long)tClient, (unsigned long long)monoMs, (unsigned long long)monoMs);
+                            "{\"type\":\"room_pong\",\"t\":%.3f,\"t1\":%llu,\"t2\":%llu}",
+                            tClient, (unsigned long long)monoMs, (unsigned long long)monoMs);
                         send_control_reply_json(pong);
                     } else {
                         emit_json(std::string("{\"type\":\"udp_ctrl\",\"seq\":") + std::to_string(cseq) +

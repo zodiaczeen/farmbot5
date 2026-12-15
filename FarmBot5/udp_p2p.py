@@ -837,6 +837,12 @@ class NativeCppUdpSession:
         self.public_ip = str(res.get('public_ip') or '')
         self.public_port = int(res.get('public_port') or 0)
         try:
+            run_id = str(cfg.get('run_id') or cfg.get('session_id') or '').strip()
+            if run_id and hasattr(channel, 'bind_udp_telemetry'):
+                channel.bind_udp_telemetry(run_id)
+        except Exception:
+            pass
+        try:
             self.ctrl.gaming().register_rumble_sink(self.dev_key, self._on_rumble)
         except Exception:
             pass
