@@ -424,10 +424,11 @@ class CloudflareTunnelManager:
                 need_publish = True
             if need_publish:
                 self._trigger_publish_async(url)
-        # 2. Quick tunnel edge route check (every ~20s when healthy, 5s fast re-check after 1st failure,
-        #    and immediately on laptop wake) so stale 530/DNS tunnels rotate fast!
-        probe_interval = 5.0 if self._health_fail_streak >= 1 else 20.0
-        if mode == 'quick' and url and (woke_from_sleep or (now_w - started_at) >= 20.0) and (now_m - self._last_probe_at) >= probe_interval:
+        # 2. Quick tunnel edge route check (every ~30s when healthy, 10s re-check after failure,
+        #    with a 60s DNS propagation grace period after fresh tunnel start so mobile/ISP DNS lag
+        #    never triggers a premature kill-and-rotate loop!).
+        probe_interval = 10.0 if self._health_fail_streak >= 1 else 30.0
+        if mode == 'quick' and url and (woke_from_sleep or (now_w - started_at) >= 60.0) and (now_m - self._last_probe_at) >= probe_interval:
             self._last_probe_at = now_m
             if self._probe_url_health(url, timeout=8.0):
                 self._health_fail_streak = 0
@@ -436,7 +437,7 @@ class CloudflareTunnelManager:
             if not self._probe_url_health(f'http://127.0.0.1:{self.port}', timeout=3.0):
                 return False
             self._health_fail_streak += 1
-            if self._health_fail_streak >= 2:
+            if self._health_fail_streak >= 3:
                 with self._lock:
                     if self._stop_ev.is_set():
                         return False
