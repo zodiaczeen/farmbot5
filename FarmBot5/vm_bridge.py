@@ -153,6 +153,72 @@ class VmGamingBridge:
         )
         return self._run_ps(host_cmd, timeout=timeout)
 
+    def sync_guest_streaming_runtime(self):
+        """Sync updated native_worker/farmbot7_nvenc.exe & streaming Python modules into C:\\FarmBot5 once per VM boot."""
+        with self._lock:
+            synced_gen = getattr(self, '_runtime_synced_gen', -1)
+            if synced_gen == self._boot_gen and self._boot_gen > 0:
+                return {'ok': True, 'skipped': True}
+            gen = self._boot_gen
+        base_dir = Path(__file__).resolve().parent
+        pairs = [
+            (base_dir / 'native_worker' / 'farmbot7_nvenc.exe', r'C:\FarmBot5\native_worker\farmbot7_nvenc.exe', False),
+            (base_dir / 'host.py', r'C:\FarmBot5\host.py', True),
+            (base_dir / 'udp_p2p.py', r'C:\FarmBot5\udp_p2p.py', True),
+            (base_dir / 'stream_runtime.py', r'C:\FarmBot5\stream_runtime.py', True),
+            (base_dir / 'resource_network_agent.py', r'C:\FarmBot5\resource_network_agent.py', True),
+            (base_dir / 'vm_bridge.py', r'C:\FarmBot5\vm_bridge.py', True),
+            (base_dir / 'gaming_room.py', r'C:\FarmBot5\gaming_room.py', True),
+        ]
+        items_ps = []
+        for src, dst, is_py in pairs:
+            if src.exists():
+                s_esc = str(src).replace("'", "''")
+                d_esc = dst.replace("'", "''")
+                items_ps.append(f"@{{ src='{s_esc}'; dst='{d_esc}'; py={'$true' if is_py else '$false'} }}")
+        if not items_ps:
+            return {'ok': True, 'updated': 0}
+        u_esc = str(self.vm_user or 'gamibg').replace("'", "''")
+        p_esc = str(self.vm_pass or '123456').replace("'", "''")
+        vmn_esc = str(self.vm_name or DEFAULT_VM_NAME).replace("'", "''")
+        arr_ps = ', '.join(items_ps)
+        ps = (
+            f"$sec = ConvertTo-SecureString '{p_esc}' -AsPlainText -Force; "
+            f"$cred = New-Object System.Management.Automation.PSCredential('{u_esc}', $sec); "
+            f"$s = New-PSSession -VMName '{vmn_esc}' -Credential $cred -ErrorAction Stop; "
+            "try { "
+            f"$items = @({arr_ps}); $updated = 0; $pyChanged = $false; "
+            "foreach ($it in $items) { "
+            "  $lh = (Get-FileHash -Path $it.src -Algorithm SHA256).Hash; "
+            "  $rh = Invoke-Command -Session $s -ArgumentList $it.dst -ScriptBlock { param($p) if (Test-Path $p) { (Get-FileHash -Path $p -Algorithm SHA256).Hash } else { '' } }; "
+            "  if ($lh -ne $rh) { "
+            "    if ($it.dst -like '*farmbot7_nvenc.exe') { "
+            "      Invoke-Command -Session $s -ScriptBlock { Get-Process farmbot7_nvenc -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue } "
+            "    }; "
+            "    Copy-Item -Path $it.src -Destination $it.dst -ToSession $s -Force -ErrorAction Stop; "
+            "    $updated++; if ($it.py) { $pyChanged = $true } "
+            "  } "
+            "}; "
+            "if ($pyChanged) { "
+            "  Invoke-Command -Session $s -ScriptBlock { "
+            "    Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | Where-Object { $_.CommandLine -like '*host.py*' -and $_.CommandLine -notlike '*host_service.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } "
+            "  } "
+            "}; "
+            "Write-Output \"updated=$updated pyChanged=$pyChanged\" "
+            "} finally { Remove-PSSession $s -ErrorAction SilentlyContinue }"
+        )
+        ok, out = self._run_ps(ps, timeout=30)
+        if ok:
+            with self._lock:
+                self._runtime_synced_gen = gen
+            if 'pyChanged=True' in (out or ''):
+                deadline = time.monotonic() + 6.0
+                while time.monotonic() < deadline:
+                    time.sleep(0.6)
+                    if self.status(force=True).get('farmbot_ready'):
+                        break
+        return {'ok': ok, 'detail': (out or '').strip()}
+
     def _probe_vm_health(self, ip, timeout=1.5):
         if not ip:
             return False, None
@@ -451,6 +517,10 @@ class VmGamingBridge:
                 if cur.get('state') == 'Running' and cur.get('farmbot_ready'):
                     self._booting = False
                     self.ensure_guest_games_share()
+                    try:
+                        self.sync_guest_streaming_runtime()
+                    except Exception:
+                        pass
                     try:
                         import resource_network_agent as _rna
                         _rna.get_orchestrator(auto_start=True).ram.optimize_guest_vm_memory(self, boot_gen=self._boot_gen)
@@ -1766,7 +1836,10 @@ class VmGamingBridge:
         is_lan_req = bool(vm_cfg.get('prefer_lan') or vm_cfg.get('client_is_lan', False))
         vm_cfg['client_is_lan'] = is_lan_req
         vm_cfg['prefer_lan'] = is_lan_req
-        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0 and is_lan_req:
+        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0:
+            # Always bind the WinNAT static UDP port (47998) even when HTTP signalling arrived over Cloudflare WAN:
+            # if the phone is actually on the same Wi-Fi/hotspot, Android races LAN first (350ms head start)
+            # and upgrades straight to 2ms direct LAN UDP; if truly on WAN, STUN public IP punches cleanly!
             vm_cfg['bind_port'] = int(route['kernel_nat_port'])
             if route.get('kernel_nat_internal_ip'):
                 vm_cfg['bind_ip'] = str(route['kernel_nat_internal_ip'])
@@ -1797,13 +1870,13 @@ class VmGamingBridge:
                         smap.pop(next(iter(smap)), None)
                     smap[ext_sid] = vm_sid
 
-        if route['mode'] == 'external_vswitch' and route['vm_direct_lan_ips'] and is_lan_req:
+        if route['mode'] == 'external_vswitch' and route['vm_direct_lan_ips']:
             resp['host_lan_ips'] = route['vm_direct_lan_ips']
             resp['direct_vm'] = True
             resp['direct_mode'] = 'external_vswitch'
             _track_vm_sid(vm_sid)
             return resp
-        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0 and vm_port == route['kernel_nat_port'] and is_lan_req:
+        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0 and vm_port == route['kernel_nat_port']:
             import udp_p2p as _u2p
             resp['host_lan_ips'] = _u2p._get_local_ipv4s()
             resp['host_port'] = route['kernel_nat_port']

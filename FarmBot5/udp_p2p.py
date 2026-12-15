@@ -178,22 +178,37 @@ def decode_xor_fec_recovery(chunks_map, group_start, group_len, len_xor, parity_
     return missing_idx, rec_int.to_bytes(max_len, 'little')[:rec_len]
 
 
+def _is_virtual_vswitch_ip(ip_str):
+    s = str(ip_str or '').strip()
+    if s.startswith('10.77.0.') or s.startswith('169.254.'):
+        return True
+    if s.startswith('172.') and s.endswith('.1'):
+        try:
+            b = int(s.split('.')[1])
+            if 16 <= b <= 31:
+                return True
+        except Exception:
+            pass
+    return False
+
+
 def _get_local_ipv4s():
     ips = []
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            ip = info[4][0]
-            if ip and not ip.startswith('127.') and ip not in ips:
-                ips.append(ip)
-    except OSError:
-        pass
+    primary = ''
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(('8.8.8.8', 80))
-        ip = s.getsockname()[0]
+        primary = s.getsockname()[0]
         s.close()
-        if ip and not ip.startswith('127.') and ip not in ips:
-            ips.insert(0, ip)
+        if primary and not primary.startswith('127.') and not _is_virtual_vswitch_ip(primary):
+            ips.append(primary)
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = info[4][0]
+            if ip and not ip.startswith('127.') and not _is_virtual_vswitch_ip(ip) and ip not in ips:
+                ips.append(ip)
     except OSError:
         pass
     return ips

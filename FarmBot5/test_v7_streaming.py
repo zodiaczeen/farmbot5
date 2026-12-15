@@ -627,6 +627,54 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
         vmb = (HERE / 'vm_bridge.py').read_text(encoding='utf-8')
         self.assertIn('def ensure_guest_games_share(self, force=False):', vmb)
         self.assertIn('self.ensure_guest_games_share()', vmb)
+        self.assertIn('def sync_guest_streaming_runtime(self):', vmb)
+
+    def test_v8_pacing_repeat_gate_and_lan_udp_escape(self):
+        import host as hmod
+        import udp_p2p as u2p
+        import vm_bridge as vmb_mod
+
+        # 1. Internal Hyper-V vSwitch IPs must never pollute LAN discovery or UDP LAN candidates
+        self.assertTrue(hmod._is_virtual_vswitch_ip('10.77.0.1'))
+        self.assertTrue(hmod._is_virtual_vswitch_ip('172.19.64.1'))
+        self.assertTrue(hmod._is_virtual_vswitch_ip('169.254.10.2'))
+        self.assertFalse(hmod._is_virtual_vswitch_ip('10.113.127.177'))
+        self.assertFalse(hmod._is_virtual_vswitch_ip('192.168.1.42'))
+        self.assertTrue(u2p._is_virtual_vswitch_ip('10.77.0.1'))
+        self.assertTrue(u2p._is_virtual_vswitch_ip('172.25.32.1'))
+        self.assertFalse(u2p._is_virtual_vswitch_ip('10.113.127.177'))
+
+        # 2. create_direct_p2p_offer must still bind WinNAT 47998 and expose physical host_lan_ips even when HTTP came via WAN
+        vb = vmb_mod.VmGamingBridge()
+        vb.status = mock.MagicMock(return_value={'farmbot_ready': True, 'ip': '172.19.66.133'})
+        vb.detect_direct_udp_route = mock.MagicMock(return_value={
+            'mode': 'kernel_winnat',
+            'kernel_nat_port': 47998,
+            'kernel_nat_internal_ip': '10.77.0.2',
+            'vm_direct_lan_ips': [],
+        })
+        captured = {}
+        def fake_proxy(method, path, body_bytes=b'', **kw):
+            captured['body'] = json.loads(body_bytes.decode('utf-8'))
+            return 200, json.dumps({
+                'ok': True, 'session_id': 's1', 'token': 'a' * 32,
+                'host_port': 47998, 'host_public_ip': '1.2.3.4', 'host_public_port': 47998,
+            }).encode('utf-8'), {}
+        vb.proxy_http = fake_proxy
+        with mock.patch.object(u2p, '_get_local_ipv4s', return_value=['10.113.127.177']):
+            offer = vb.create_direct_p2p_offer({'target': 'vm:gaming', 'client_is_lan': False, 'prefer_lan': False})
+        self.assertIsNotNone(offer)
+        self.assertEqual(captured['body'].get('bind_port'), 47998)
+        self.assertEqual(offer.get('host_lan_ips'), ['10.113.127.177'])
+        self.assertEqual(offer.get('host_public_ip'), '1.2.3.4')
+        self.assertEqual(offer.get('direct_mode'), 'kernel_winnat')
+
+        # 3. C++ capture loop enforces <= targetFps ceiling and GPU-pressure duplicate repeat throttling
+        cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
+        self.assertIn('gEncEwmaX10', cpp)
+        self.assertIn('bool copyOnRepeat = true', cpp)
+        self.assertIn('repeatGapUs', cpp)
+        self.assertIn('minNextCapUs', cpp)
 
 
 if __name__ == '__main__':

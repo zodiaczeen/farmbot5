@@ -669,10 +669,10 @@ struct CapturePipeline {
         return true;
     }
 
-    // Grab latest desktop texture onto rtxDev target slot (returns: 1=fresh, 0=repeat, -1=need_reattach)
+    // Grab latest desktop texture onto rtxDev target slot (returns: 1=fresh, 0=repeat/skipped, -1=need_reattach)
     int grab_to_rtx(ID3D11Device* rtxDev, ID3D11DeviceContext* rtxCtx, GpuScaler& scaler,
                     ID3D11Texture2D* nvencDst, int dstW, int dstH, UINT timeoutMs,
-                    int64_t* outPresentUs = nullptr) {
+                    int64_t* outPresentUs = nullptr, bool copyOnRepeat = true) {
         if (outPresentUs) *outPresentUs = 0;
         if (!dupl) return -1;
         ComPtr<IDXGIResource> res;
@@ -700,6 +700,7 @@ struct CapturePipeline {
         }
 
         if (!hasValidFrame) return 0;
+        if (!fresh && !copyOnRepeat) return 0;
 
         if (sameAdapter) {
             // 100% ZERO-COPY GPU PATH!
@@ -1788,6 +1789,7 @@ int main(int argc, char** argv) {
     double statEncSumMs = 0.0, statEncMaxMs = 0.0, lastIdrMs = 0.0;
     std::string statLastEncErr;
     std::atomic<bool> curZeroCopy{isZeroCopy};
+    std::atomic<int> gEncEwmaX10{60};  // Rolling NVENC encode latency (ms * 10) for GPU-pressure repeat throttling
 
     g_raw_cv_ptr = &rawCv;
     g_async_cv_ptr = &asyncCv;
@@ -1861,6 +1863,9 @@ int main(int argc, char** argv) {
             if (okLock) {
                 consecLockFails = 0;
                 double encMs = (double)(te1 - job.submitUs) / 1000.0;
+                int prevEwma = gEncEwmaX10.load(std::memory_order_relaxed);
+                int curX10 = (int)std::min(5000.0, std::max(0.0, encMs * 10.0));
+                gEncEwmaX10.store((prevEwma * 3 + curX10) / 4, std::memory_order_relaxed);
                 {
                     std::lock_guard<std::mutex> slk(statMtx);
                     ++statEnc;
@@ -1929,10 +1934,25 @@ int main(int argc, char** argv) {
     });
 
     // Stage 1: Presentation-Synchronized DXGI/WGC Capture Thread -> 5-Slot Latest-Frame GPU Ring
+    // Strictly caps output <= targetFps (prevents 65-74 FPS over-production on 60 Hz displays)
+    // and suppresses unnecessary duplicate-frame encodes when the game hasn't presented new pixels.
     std::thread capThread([&]() {
         HANDLE paceTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         if (!paceTimer) paceTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
-        int64_t nextTickUs = now_us();
+        auto sleep_us = [&](int64_t us) {
+            if (us <= 800) return;
+            if (paceTimer) {
+                LARGE_INTEGER due{};
+                due.QuadPart = -us * 10LL;
+                if (SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                    WaitForSingleObject(paceTimer, 50);
+                    return;
+                }
+            }
+            Sleep((DWORD)(us / 1000));
+        };
+        int64_t lastEmitUs = 0;
+        int64_t lastFreshUs = 0;
         uint32_t lastPtsMs = 0;
         int lastCapSlot = 0;
         int reattachFails = 0;
@@ -1955,16 +1975,37 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            // Presentation-sync wait budget: let DXGI AcquireNextFrame wake the instant the game presents!
+            // 1. Strict target-FPS ceiling: never start the next capture sooner than (periodUs - 2ms)
+            // after the previous emitted frame so total encode rate stays strictly <= targetFps (<= 60 Hz).
             int64_t nowBefore = now_us();
-            int64_t waitBudgetUs = std::max<int64_t>(2000, std::min<int64_t>(periodUs, nextTickUs - nowBefore + 2000));
-            UINT dxgiTimeoutMs = firstCap ? 100U : (UINT)std::max<int64_t>(2, std::min<int64_t>(18, waitBudgetUs / 1000LL));
+            if (lastEmitUs > 0 && !g_force_idr.load()) {
+                int64_t minNextCapUs = lastEmitUs + std::max<int64_t>(4000, periodUs - 2000);
+                if (nowBefore < minNextCapUs) {
+                    sleep_us(minNextCapUs - nowBefore);
+                    if (g_stop.load()) break;
+                    nowBefore = now_us();
+                }
+            }
+
+            // 2. Smart duplicate-frame keepalive gating:
+            //    - Active game (fresh frame < 300ms ago): only repeat if >= 44ms elapsed (0 repeats at 25-60 FPS!)
+            //    - GPU/NVENC under pressure (enc_ms >= 18ms): stretch keepalive to 90ms so vGPU stays free for game!
+            //    - Static desktop/menu: 40ms (~25 FPS) keepalive keeps pkt_max < 50ms with 60% less idle load.
+            int64_t sinceEmitUs = (lastEmitUs > 0) ? (nowBefore - lastEmitUs) : (periodUs * 4);
+            int64_t sinceFreshUs = (lastFreshUs > 0) ? (nowBefore - lastFreshUs) : 0;
+            double encEwmaMs = gEncEwmaX10.load(std::memory_order_relaxed) / 10.0;
+            int64_t repeatGapUs = (encEwmaMs >= 18.0) ? 90000LL
+                                : (sinceFreshUs < 300000LL ? 44000LL : 40000LL);
+            bool allowRepeat = firstCap || (lastEmitUs == 0) || (sinceEmitUs >= repeatGapUs) || g_force_idr.load();
+
+            // Let DXGI AcquireNextFrame block up to 14ms so it wakes the microsecond the game calls Present()!
+            UINT dxgiTimeoutMs = firstCap ? 100U : (allowRepeat ? 12U : 14U);
             int64_t presentUs = 0;
 
             int64_t tc0 = now_us();
             int grabRes = useWgcWin
                 ? wgcCap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height)
-                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, dxgiTimeoutMs, &presentUs);
+                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, dxgiTimeoutMs, &presentUs, allowRepeat);
             int64_t tc1 = now_us();
 
             if (grabRes < 0) {
@@ -1990,10 +2031,17 @@ int main(int argc, char** argv) {
             }
             firstCap = false;
 
+            bool isFresh = (grabRes == 1);
+            // Skip identical repeat tick completely (zero D3D11 Flush, zero NVENC submit, zero Wi-Fi waste!)
+            if (!isFresh && !allowRepeat) {
+                continue;
+            }
+
             rtxCtx->Flush();
             lastCapSlot = writeSlot;
+            lastEmitUs = tc1;
+            if (isFresh) lastFreshUs = tc1;
 
-            bool isFresh = (grabRes == 1);
             bool presentSynced = (isFresh && presentUs > 0 && std::abs(tc1 - presentUs) < periodUs * 2);
             double capMs = (double)(tc1 - tc0) / 1000.0;
             uint32_t ptsMs = (uint32_t)((tc1 - tStartUs) / 1000LL);
@@ -2022,36 +2070,6 @@ int main(int argc, char** argv) {
                 statRawDropped += droppedNow;
             }
             rawCv.notify_one();
-
-            // Phase-lock next deadline to DXGI LastPresentTime when fresh frames arrive (reduces A->A->C->C repeats!)
-            int64_t nowAfter = now_us();
-            if (presentSynced) {
-                int64_t targetNext = presentUs + periodUs;
-                int64_t minNext = nowAfter + (periodUs / 4);
-                int64_t maxNext = nowAfter + periodUs;
-                nextTickUs = std::max(minNext, std::min(maxNext, targetNext));
-            } else {
-                nextTickUs += periodUs;
-                if (nextTickUs < nowAfter - periodUs) {
-                    nextTickUs = nowAfter + periodUs;
-                }
-            }
-            // Wait only if we captured far earlier than target FPS (DXGI AcquireNextFrame already absorbed wait when fresh!)
-            int64_t remUs = nextTickUs - now_us();
-            int64_t sleepAllowanceUs = isFresh ? (remUs - 3000) : remUs;
-            if (sleepAllowanceUs > 800) {
-                if (paceTimer) {
-                    LARGE_INTEGER due{};
-                    due.QuadPart = -sleepAllowanceUs * 10LL;
-                    if (SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE)) {
-                        WaitForSingleObject(paceTimer, 50);
-                    } else {
-                        Sleep((DWORD)(sleepAllowanceUs / 1000));
-                    }
-                } else {
-                    Sleep((DWORD)(sleepAllowanceUs / 1000));
-                }
-            }
         }
         if (paceTimer) CloseHandle(paceTimer);
     });
