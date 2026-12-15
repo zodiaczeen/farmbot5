@@ -1336,8 +1336,6 @@ class VmGamingBridge:
                 new_qs.append((k, v))
         if ws_run_id:
             self.set_active_run_id(ws_run_id)
-        if is_video_ws:
-            self._adjust_gaming_stream_refs(+1)
         conn_stats_key = ws_run_id or f'conn_{uuid.uuid4().hex[:10]}'
         with self._lock:
             bkt = self._get_or_create_proxy_bucket_unlocked(conn_stats_key)
@@ -1355,6 +1353,8 @@ class VmGamingBridge:
             effective_is_lan = bool(client_is_lan) and (not hdr_proxied)
 
         vm_sock = socket.create_connection((ip, self.vm_port), timeout=6.0)
+        if is_video_ws:
+            self._adjust_gaming_stream_refs(+1)
         try:
             vm_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -1566,7 +1566,7 @@ class VmGamingBridge:
                 r = subprocess.run(
                     ['powershell', '-NoProfile', '-Command', ps],
                     capture_output=True, text=True, timeout=3.0,
-                    creationflags=CREATE_NO_WINDOW,
+                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
                 )
                 txt = (r.stdout or '').strip()
                 if r.returncode == 0 and txt.startswith('{'):

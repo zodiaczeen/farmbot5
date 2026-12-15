@@ -5735,7 +5735,8 @@ class Handler(BaseHTTPRequestHandler):
                             state['p2p_video_paused'] = bool(msg.get('active', False))
                         elif mtype == 'rx_feedback':
                             try:
-                                stream_runtime.record_rx_feedback_for_target(state['target'], msg)
+                                from stream_runtime import record_rx_feedback_for_target
+                                record_rx_feedback_for_target(state['target'], msg)
                             except Exception:
                                 pass
                         elif mtype == 'req_kf':

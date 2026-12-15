@@ -306,6 +306,20 @@ class TestPhase2AsyncNativeEngine(unittest.TestCase):
                 restored = abr_restarted.recommended_quality()
         self.assertEqual(restored, '1080u')
 
+        # 4. Hotfix regressions: no bare CREATE_NO_WINDOW NameError in detect_direct_udp_route & valid import in host.py
+        host_src = (HERE / 'host.py').read_text(encoding='utf-8')
+        self.assertNotIn('stream_runtime.record_rx_feedback_for_target', host_src)
+        self.assertIn('from stream_runtime import record_rx_feedback_for_target', host_src)
+        self.assertNotIn('creationflags=CREATE_NO_WINDOW', vb_src)
+        fake_cp = mock.MagicMock(returncode=0, stdout='{"ExternalPort":47998,"InternalPort":47998,"InternalIPAddress":"10.77.0.2"}')
+        br2 = vm_bridge.VmGamingBridge()
+        with mock.patch.object(br2, 'status', return_value={'farmbot_ready': True, 'ip': '172.25.37.86'}), \
+             mock.patch('vm_bridge.subprocess.run', return_value=fake_cp):
+            rt = br2.detect_direct_udp_route()
+            self.assertEqual(rt['mode'], 'kernel_winnat')
+            self.assertEqual(rt['kernel_nat_port'], 47998)
+            self.assertEqual(rt['kernel_nat_internal_ip'], '10.77.0.2')
+
 
 class TestPhase3AbrAndVmUdpP2p(unittest.TestCase):
     def test_abr_steps_down_on_lan_network_congestion_and_recovers(self):
