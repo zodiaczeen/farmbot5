@@ -160,6 +160,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile double diagInputRttSumMs = 0.0;
     private volatile int diagInputRttCount = 0;
     private volatile double diagInputRttMaxMs = 0.0;
+    private volatile double diagLastInputRttMs = 0.0;
     private volatile int diagInputRttDiscarded = 0;
     private volatile double diagInputRttDiscardedMaxMs = 0.0;
     private volatile int diagInputPingsSent = 0;
@@ -216,8 +217,18 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private static final class QueuedAu {
         final byte[] data;
         final long arrivalNs;
-        QueuedAu(byte[] d, long ns) { this.data = d; this.arrivalNs = ns; }
+        final int transportGen;
+        QueuedAu(byte[] d, long ns, int tGen) { this.data = d; this.arrivalNs = ns; this.transportGen = tGen; }
     }
+    private final Object transportHandoverLock = new Object();
+    private volatile int activeTransportGen = 0;
+    private volatile boolean activeTransportIsUdp = false;
+    private volatile int diagLateFrames = 0;
+    private volatile int secLateFrames = 0;
+    private volatile double secJitterSumMs = 0.0;
+    private volatile int secJitterCount = 0;
+    private volatile double secQueueAgeSumMs = 0.0;
+    private volatile int secQueueAgeCount = 0;
     private volatile String diagRunId = "";
     private volatile String diagAttemptId = "";
     private volatile int diagChunkSeq = 0;
@@ -326,6 +337,42 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             secRenderMaxGapMs = 0.0;
             secSkipped = 0;
             secFreezes = 0;
+            int lateWin = secLateFrames;
+            secLateFrames = 0;
+            double jitWin = secJitterCount > 0 ? (secJitterSumMs / secJitterCount) : 0.0;
+            secJitterSumMs = 0.0;
+            secJitterCount = 0;
+            double qAgeWin = secQueueAgeCount > 0 ? (secQueueAgeSumMs / secQueueAgeCount) : 0.0;
+            secQueueAgeSumMs = 0.0;
+            secQueueAgeCount = 0;
+            // v7 Receiver-Driven Congestion Control: send compact 1 Hz feedback to Host/VM ABR + Adaptive FEC!
+            try {
+                UdpP2pClient p2pRef = p2pClient;
+                int rxFrames = fCnt;
+                int lostFrames = 0;
+                int fecRec = 0;
+                if (p2pRef != null && p2pRef.isActive()) {
+                    int[] fbStats = p2pRef.drainFeedbackCounters();
+                    rxFrames = fbStats[0];
+                    lostFrames = fbStats[1];
+                    fecRec = fbStats[2];
+                }
+                int denom = rxFrames + lostFrames;
+                double lossPct = denom > 0 ? (100.0 * lostFrames / denom) : 0.0;
+                // Use live recent RTT sample (not diluted session cumulative average!) so ABR detects sudden spikes immediately
+                double rttCur = diagLastInputRttMs > 0.0 ? diagLastInputRttMs
+                    : (diagInputRttCount > 0 ? (diagInputRttSumMs / diagInputRttCount) : 0.0);
+                JSONObject rxFb = new JSONObject();
+                rxFb.put("type", "rx_feedback");
+                rxFb.put("loss_pct", Math.round(lossPct * 100.0) / 100.0);
+                rxFb.put("fec_rec", fecRec);
+                rxFb.put("jitter_ms", Math.round(jitWin * 100.0) / 100.0);
+                rxFb.put("q_age_ms", Math.round(qAgeWin * 100.0) / 100.0);
+                rxFb.put("ren_fps", fCnt);
+                rxFb.put("late", lateWin);
+                rxFb.put("rtt_ms", Math.round(rttCur * 10.0) / 10.0);
+                sendJson(rxFb);
+            } catch (Exception ignored) {}
             updateDiagOverlayUi();
             // Flush compact telemetry chunks continuously every 15s (survives >10min runs & disconnects)
             if (diagChunkPending.size() >= 15 && (now - diagLastChunkFlushMs) >= 14000L) {
@@ -2017,6 +2064,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagInputRttSumMs = 0.0;
         diagInputRttCount = 0;
         diagInputRttMaxMs = 0.0;
+        diagLastInputRttMs = 0.0;
         diagInputRttDiscarded = 0;
         diagInputRttDiscardedMaxMs = 0.0;
         diagInputPingsSent = 0;
@@ -2035,6 +2083,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagRenderIntervalSumMs = 0.0;
         diagRenderIntervalMaxMs = 0.0;
         diagRenderStallsGe500 = 0;
+        diagLateFrames = 0;
+        secLateFrames = 0;
+        secJitterSumMs = 0.0;
+        secJitterCount = 0;
+        secQueueAgeSumMs = 0.0;
+        secQueueAgeCount = 0;
+        activeTransportIsUdp = false;
+        activeTransportGen++;
         diagHasFrameRenderedCb = false;
         diagLastHwRenderNs = 0L;
         diagQueueAgeMaxMs = 0.0;
@@ -2191,6 +2247,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             actual.put("render_interval_avg_ms", Math.round(renderAvg * 100.0) / 100.0);
             actual.put("render_interval_max_ms", Math.round(diagRenderIntervalMaxMs * 10.0) / 10.0);
             actual.put("render_stalls_ge_500ms", diagRenderStallsGe500);
+            actual.put("late_frames", diagLateFrames);
             actual.put("timing_source", diagHasFrameRenderedCb ? "mediacodec_on_frame_rendered" : "legacy_release_vsync_proxy");
             actual.put("display_refresh_hz", Math.round(diagDisplayRefreshHz * 10.0) / 10.0);
             double qAgeAvg = diagQueueAgeCount > 0 ? (diagQueueAgeSumMs / diagQueueAgeCount) : 0.0;
@@ -2451,9 +2508,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
+    private void resetTransportToWebSocket() {
+        synchronized (transportHandoverLock) {
+            activeTransportGen++;
+            activeTransportIsUdp = false;
+            p2pActive = false;
+            p2pPeerDesc = "";
+        }
+    }
+
     private void stopP2pClient() {
-        p2pActive = false;
-        p2pPeerDesc = "";
+        resetTransportToWebSocket();
         UdpP2pClient c = p2pClient;
         p2pClient = null;
         if (c != null) {
@@ -2579,6 +2644,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 double rtt = Math.max(0.0, t3Ms - sentMs);
                 diagInputPongsRecv++;
                 if (rtt < 5000.0) {
+                    diagLastInputRttMs = rtt;
                     diagInputRttSumMs += rtt;
                     diagInputRttCount += 1;
                     if (rtt > diagInputRttMaxMs) diagInputRttMaxMs = rtt;
@@ -2943,6 +3009,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         }
 
         while (running && myGen == sessionGen && activeSurface != null) {
+            resetTransportToWebSocket();
             Socket sock = null;
             MediaCodec codec = null;
             Thread feederThread = null;
@@ -3230,12 +3297,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 try {
                                     QueuedAu qau = packetQueue.poll(40, java.util.concurrent.TimeUnit.MILLISECONDS);
                                     if (qau == null || qau.data == null || qau.data.length <= 6) continue;
+                                    // Atomic transport generation check: discard stale packets from previous transport!
+                                    if (qau.transportGen != activeTransportGen) continue;
                                     byte[] pkt = qau.data;
                                     boolean pKey = (pkt[0] == 1);
                                     // R3: Measure real compressed queue age and discard stale LAN bursts (>65ms) cleanly!
                                     double ageMs = Math.max(0.0, (System.nanoTime() - qau.arrivalNs) / 1_000_000.0);
                                     diagQueueAgeSumMs += ageMs;
                                     diagQueueAgeCount++;
+                                    secQueueAgeSumMs += ageMs;
+                                    secQueueAgeCount++;
                                     diagQueueAgeHist.observe(ageMs);
                                     if (ageMs > diagQueueAgeMaxMs) diagQueueAgeMaxMs = ageMs;
                                     if (isLanFeed && !pKey && ageMs > 65.0 && packetQueue.size() >= 3) {
@@ -3302,8 +3373,15 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 @Override
                                 public void onP2pConnected(String peerDesc, String infoJson) {
                                     if (!running || myGen != sessionGen) return;
-                                    p2pActive = true;
-                                    p2pPeerDesc = peerDesc;
+                                    // Atomic keyframe-gated handover from WebSocket -> UDP P2P (zero packet interleaving!)
+                                    synchronized (transportHandoverLock) {
+                                        activeTransportGen++;
+                                        activeTransportIsUdp = true;
+                                        p2pActive = true;
+                                        p2pPeerDesc = peerDesc;
+                                        packetQueue.clear();
+                                        feederSeenKey.set(false);
+                                    }
                                     recordDiagAnomaly("Transport switch -> UDP P2P (" + peerDesc + ")");
                                     try {
                                         byte[] b = "{\"type\":\"p2p_active\",\"active\":true}".getBytes(StandardCharsets.UTF_8);
@@ -3314,6 +3392,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 @Override
                                 public void onVideoPacket(byte[] framedAu) {
                                     if (!decoderAlive.get() || framedAu == null || framedAu.length <= 6) return;
+                                    int tGen;
+                                    synchronized (transportHandoverLock) {
+                                        if (!activeTransportIsUdp) return;
+                                        tGen = activeTransportGen;
+                                    }
                                     // S3: Mirror WebSocket packet gap + overflow telemetry on UDP path!
                                     long pktNowNs = System.nanoTime();
                                     long prevPktNs = diagLastPktArrivalNs;
@@ -3322,7 +3405,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         double pktDtMs = (pktNowNs - prevPktNs) / 1_000_000.0;
                                         if (pktDtMs > secPktMaxGapMs) secPktMaxGapMs = pktDtMs;
                                     }
-                                    if (!packetQueue.offer(new QueuedAu(framedAu, pktNowNs))) {
+                                    if (!packetQueue.offer(new QueuedAu(framedAu, pktNowNs, tGen))) {
                                         diagQueueOverflows++;
                                         if (diagRecoveryStartMs == 0L) {
                                             diagRecoveryStartMs = SystemClock.elapsedRealtime();
@@ -3330,7 +3413,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                         packetQueue.clear();
                                         feederSeenKey.set(false);
                                         requestHostKeyframe();
-                                        if (framedAu[0] == 1) packetQueue.offer(new QueuedAu(framedAu, pktNowNs));
+                                        if (framedAu[0] == 1) packetQueue.offer(new QueuedAu(framedAu, pktNowNs, tGen));
                                     }
                                 }
                                 @Override
@@ -3339,12 +3422,16 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                 }
                                 @Override
                                 public void onFallbackToWs(String reason) {
-                                    // N3 + R9: Reset decoder keyframe gate & log transition event so WS resumes cleanly on IDR!
-                                    p2pActive = false;
-                                    p2pPeerDesc = "";
+                                    // Atomic keyframe-gated handover from UDP P2P -> WebSocket (zero packet interleaving!)
+                                    synchronized (transportHandoverLock) {
+                                        activeTransportGen++;
+                                        activeTransportIsUdp = false;
+                                        p2pActive = false;
+                                        p2pPeerDesc = "";
+                                        packetQueue.clear();
+                                        feederSeenKey.set(false);
+                                    }
                                     recordDiagAnomaly("Transport fallback -> WebSocket (" + (reason != null ? reason : "udp") + ")");
-                                    packetQueue.clear();
-                                    feederSeenKey.set(false);
                                     if (diagRecoveryStartMs == 0L) {
                                         diagRecoveryStartMs = SystemClock.elapsedRealtime();
                                     }
@@ -3377,11 +3464,17 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                     if (outIdx >= 0) {
                                         long nowNs = System.nanoTime();
                                         int backlog = packetQueue.size();
+                                        // Frame Deadline Scheduler: detect late frames vs explicit per-frame presentation deadline!
+                                        long deadlineNs = (lastPresentedNs > 0L) ? (lastPresentedNs + framePeriodNs) : nowNs;
+                                        boolean isFrameLate = (lastPresentedNs > 0L && nowNs > (deadlineNs + 4_000_000L));
+                                        if (isFrameLate) {
+                                            diagLateFrames++;
+                                            secLateFrames++;
+                                        }
                                         if (isLanLink) {
-                                            // FarmBot v7 Adaptive Frame Pacing on LAN:
-                                            // - If multiple decoded frames are already ready or queue backlog >= 2, flush immediately to newest for minimum latency.
-                                            // - When smooth (backlog <= 1 & Choreographer VSync active), align releaseOutputBuffer(latest, renderTsNs)
-                                            //   to the next OLED VSync edge (capped <= 1.0 frame ahead) to eliminate Wi-Fi AMPDU microstutter!
+                                            // FarmBot v7 Frame Deadline + Adaptive VSync Scheduler on LAN:
+                                            // - If late, multiple decoded frames waiting, or backlog >= 2 -> flush immediately to newest!
+                                            // - When on-time & smooth -> align releaseOutputBuffer(latest, renderTsNs) to exact VSync deadline!
                                             int latest = outIdx;
                                             int droppedDec = 0;
                                             while (true) {
@@ -3396,7 +3489,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                     break;
                                                 }
                                             }
-                                            boolean useVsyncPacing = (droppedDec == 0 && backlog <= 1 && lastVsyncNs > 0L
+                                            boolean useVsyncPacing = (!isFrameLate && droppedDec == 0 && backlog <= 1 && lastVsyncNs > 0L
                                                 && lastPresentedNs > 0L && (nowNs - lastPresentedNs) <= framePeriodNs * 2L);
                                             if (useVsyncPacing) {
                                                 long desiredNs = lastPresentedNs + ((framePeriodNs * 94L) / 100L);
@@ -3479,7 +3572,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                 if (dtMs > diagIntervalMaxMs) diagIntervalMaxMs = dtMs;
                                                 if (dtMs > secDecMaxGapMs) secDecMaxGapMs = dtMs;
                                                 double expectedMs = 1000.0 / Math.max(15, currentFps);
-                                                diagJitterSumMs += Math.abs(dtMs - expectedMs);
+                                                double jDev = Math.abs(dtMs - expectedMs);
+                                                diagJitterSumMs += jDev;
+                                                secJitterSumMs += jDev;
+                                                secJitterCount++;
                                                 if (dtMs >= 50.0) {
                                                     diagFreezes++;
                                                     secFreezes++;
@@ -3529,9 +3625,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         }, "FarmBot6-MediaCodecOut");
                         drainThread.start();
                     }
-                    // Hand off to feeder queue without blocking network reads (short 40ms cap; recover immediately on overflow!)
+                    // Seamless transport isolation: reject in-flight WebSocket video frames once UDP P2P is active!
+                    int wsTGen;
+                    synchronized (transportHandoverLock) {
+                        if (activeTransportIsUdp) continue;
+                        wsTGen = activeTransportGen;
+                    }
                     long wsArrNs = System.nanoTime();
-                    if (!packetQueue.offer(new QueuedAu(frame.data, wsArrNs), 40, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                    if (!packetQueue.offer(new QueuedAu(frame.data, wsArrNs, wsTGen), 40, java.util.concurrent.TimeUnit.MILLISECONDS)) {
                         diagQueueOverflows++;
                         if (diagRecoveryStartMs == 0L) {
                             diagRecoveryStartMs = SystemClock.elapsedRealtime();
@@ -3539,7 +3640,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         packetQueue.clear();
                         feederSeenKey.set(false);
                         requestHostKeyframe();
-                        if (isKey) packetQueue.offer(new QueuedAu(frame.data, wsArrNs));
+                        if (isKey) packetQueue.offer(new QueuedAu(frame.data, wsArrNs, wsTGen));
                     }
                 }
                 decoderAlive.set(false);

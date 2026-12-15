@@ -53,6 +53,7 @@ MODE_PROFILES = {
     'HOST_CODING': {'count': 6, 'max_pct': 60, 'weight': 40},
     'BALANCED': {'count': 6, 'max_pct': 75, 'weight': 70},
     'GUEST_BURST': {'count': 6, 'max_pct': 85, 'weight': 100},
+    'GAMING_ACTIVE': {'count': 6, 'max_pct': 100, 'weight': 100},
 }
 
 PROCESS_SET_INFORMATION = 0x0200
@@ -255,10 +256,22 @@ def compute_cpu_pct(prev_times, cur_times):
     return round(min(100.0, 100.0 * busy / total), 1)
 
 
-def select_orchestrator_mode(host_idle_sec, host_cpu_pct, foreground_app, prev_mode='HOST_CODING'):
+def select_orchestrator_mode(host_idle_sec, host_cpu_pct, foreground_app, prev_mode='HOST_CODING', gaming_active=False):
     """Pure policy function with hysteresis so VM CPU priority never flaps."""
     fg = (foreground_app or '').lower()
     is_ide = fg in IDE_PROCESSES
+    if gaming_active:
+        # Dedicated GAMING_ACTIVE mode: allow up to 100% assigned vCPU when host has headroom,
+        # avoiding unnecessary profile switching during active gameplay.
+        if is_ide and host_idle_sec < 6.0 and host_cpu_pct >= 65.0:
+            return 'BALANCED'
+        if host_cpu_pct >= 88.0:
+            return 'GUEST_BURST'
+        if prev_mode == 'GAMING_ACTIVE' and host_cpu_pct < 88.0:
+            return 'GAMING_ACTIVE'
+        if host_cpu_pct < 80.0:
+            return 'GAMING_ACTIVE'
+        return 'GUEST_BURST'
     # Immediate host preemption when user actively interacts or host CPU is busy
     if host_idle_sec < 6.0 or host_cpu_pct >= 55.0 or (is_ide and host_idle_sec < 12.0):
         return 'HOST_CODING'
@@ -349,6 +362,7 @@ class DualOsResourceOrchestrator:
         self._stop = threading.Event()
         self._thread = None
         self._active = False
+        self._gaming_active = False
         self._mode = 'IDLE'
         self._applied_mode = ''
         self._last_apply_ts = 0.0
@@ -392,11 +406,17 @@ class DualOsResourceOrchestrator:
             self._thread = threading.Thread(target=self._loop, name='DualOsOrchestrator', daemon=True)
             self._thread.start()
 
+    def set_gaming_active(self, active):
+        """Enable or disable dedicated 100%-vCPU GAMING_ACTIVE lock during active VM gameplay."""
+        with self._lock:
+            self._gaming_active = bool(active)
+
     def stop(self):
         self._stop.set()
         with self._lock:
             t = self._thread
             self._active = False
+            self._gaming_active = False
             self._mode = 'IDLE'
             self._applied_mode = ''
         if t is not None and t.is_alive():
@@ -422,7 +442,8 @@ class DualOsResourceOrchestrator:
             cpu_pct = compute_cpu_pct(self._prev_times, cur_times)
             self._prev_times = cur_times
             prev_mode = self._mode if self._mode in MODE_PROFILES else 'HOST_CODING'
-            next_mode = select_orchestrator_mode(idle_s, cpu_pct, fg, prev_mode=prev_mode)
+            gaming_on = bool(self._gaming_active)
+            next_mode = select_orchestrator_mode(idle_s, cpu_pct, fg, prev_mode=prev_mode, gaming_active=gaming_on)
             self._mode = next_mode
             self._telemetry = {
                 'host_idle_sec': idle_s,
@@ -432,7 +453,8 @@ class DualOsResourceOrchestrator:
                 'foreground_app': fg,
             }
             now = time.monotonic()
-            need_apply = (next_mode != self._applied_mode) and ((now - self._last_apply_ts) >= 5.0 or not self._applied_mode)
+            min_cd = 12.0 if (gaming_on and self._applied_mode == 'GAMING_ACTIVE') else 5.0
+            need_apply = (next_mode != self._applied_mode) and ((now - self._last_apply_ts) >= min_cd or not self._applied_mode)
             if need_apply:
                 self._last_apply_ts = now
 
@@ -489,6 +511,7 @@ class DualOsResourceOrchestrator:
             prof = MODE_PROFILES.get(self._mode, {'count': 6, 'max_pct': 70, 'weight': 50})
             return {
                 'active': bool(self._active),
+                'gaming_active': bool(self._gaming_active),
                 'mode': self._mode,
                 'vm_cpu_max': prof['max_pct'] if self._active else 0,
                 'vm_cpu_weight': prof['weight'] if self._active else 0,

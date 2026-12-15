@@ -72,6 +72,17 @@ public class UdpP2pClient {
     private int reorderedRepaired = 0;
     private int latePacketsDropped = 0;
     private int ctrlSeq = 0;
+    private final java.util.concurrent.atomic.AtomicInteger fbFramesRx = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicInteger fbFramesLost = new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicInteger fbFecRecovered = new java.util.concurrent.atomic.AtomicInteger(0);
+
+    public int[] drainFeedbackCounters() {
+        return new int[]{
+            fbFramesRx.getAndSet(0),
+            fbFramesLost.getAndSet(0),
+            fbFecRecovered.getAndSet(0),
+        };
+    }
 
     private static final class FecGroup {
         final int groupStart;
@@ -513,6 +524,7 @@ public class UdpP2pClient {
                     if (recLen >= 0 && recLen <= rec.length) {
                         slot.chunks[missingIdx] = Arrays.copyOf(rec, recLen);
                         slot.received++;
+                        fbFecRecovered.incrementAndGet();
                     }
                 }
             }
@@ -569,6 +581,7 @@ public class UdpP2pClient {
                     }
                 }
             } else if (frameGap) {
+                fbFramesLost.incrementAndGet();
                 reorderPending.clear();
                 // N4: Sliding 10s loss-episode counter (never cleared by a single keyframe!)
                 if (!awaitingKeyframe) {
@@ -603,6 +616,7 @@ public class UdpP2pClient {
                 return;
             }
             lastVideoProgressMs = now;
+            fbFramesRx.incrementAndGet();
             if (listener != null) listener.onVideoPacket(framed);
             // Flush any buffered next frame that arrived slightly out-of-order (N5)!
             while (!reorderPending.isEmpty() && reorderPending.firstKey() == lastEmittedFrameId + 1L) {
@@ -610,6 +624,7 @@ public class UdpP2pClient {
                 byte[] nextFramed = reorderPending.remove(nextFid);
                 lastEmittedFrameId = nextFid;
                 reorderedRepaired++;
+                fbFramesRx.incrementAndGet();
                 if (listener != null && nextFramed != null) listener.onVideoPacket(nextFramed);
             }
         }

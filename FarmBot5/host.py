@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 701
-APK_VERSION_NAME = '7.0.0-alpha2'
+APK_VERSION_CODE = 702
+APK_VERSION_NAME = '7.0.0-alpha3'
 _WOL_CACHE = None
 
 
@@ -4743,12 +4743,17 @@ class Handler(BaseHTTPRequestHandler):
                     b['gaming'] = True
                 client_ip_p2p = (self.client_address[0] or '') if self.client_address else ''
                 hdr_proxied_p2p = bool(self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For'))
-                b['client_is_lan'] = (not hdr_proxied_p2p) and (
+                is_priv_hop = (
                     client_ip_p2p in ('127.0.0.1', '::1', 'localhost')
                     or client_ip_p2p.startswith(('192.168.', '10.', '172.16.', '172.17.', '172.18.', '172.19.',
                                                  '172.20.', '172.21.', '172.22.', '172.23.', '172.24.', '172.25.',
                                                  '172.26.', '172.27.', '172.28.', '172.29.', '172.30.', '172.31.'))
                 )
+                # Preserve forwarded client_is_lan when Host proxies /api/p2p/offer to VM over 172.25.x.1 (so WAN STUN runs!)
+                if is_priv_hop and ('client_is_lan' in b) and (not hdr_proxied_p2p):
+                    b['client_is_lan'] = bool(b.get('client_is_lan'))
+                else:
+                    b['client_is_lan'] = (not hdr_proxied_p2p) and is_priv_hop
                 if str(b.get('target') or '') == 'vm:gaming':
                     direct_offer = None
                     try:
@@ -4761,7 +4766,12 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(200, c.p2p().create_offer(c, dev_key, perms, b))
                 return
             if path == '/api/p2p/close':
-                self.send(200, c.p2p().close_session(b.get('session_id', '')))
+                sid_close = str(b.get('session_id', '') or '')
+                try:
+                    c.vm().close_direct_p2p_session(sid_close)
+                except Exception:
+                    pass
+                self.send(200, c.p2p().close_session(sid_close))
                 return
             if path.startswith('/api/gaming/'):
                 rm = c.gaming()
@@ -5723,6 +5733,11 @@ class Handler(BaseHTTPRequestHandler):
                             ack.set()
                         elif mtype == 'p2p_active':
                             state['p2p_video_paused'] = bool(msg.get('active', False))
+                        elif mtype == 'rx_feedback':
+                            try:
+                                stream_runtime.record_rx_feedback_for_target(state['target'], msg)
+                            except Exception:
+                                pass
                         elif mtype == 'req_kf':
                             cb_kf = state.get('on_req_kf')
                             if callable(cb_kf):
@@ -5759,6 +5774,7 @@ class Handler(BaseHTTPRequestHandler):
                                 changed_enc = True
                             if msg.get('quality') in ('360', '720', '900', '1080', '1080u') and msg['quality'] != state['quality']:
                                 state['quality'] = str(msg['quality'])
+                                state['_base_quality'] = str(msg['quality'])
                                 changed_enc = True
                             if msg.get('codec') in ('h264', 'hevc', 'h265', 'jpeg'):
                                 nc = 'hevc' if msg['codec'] == 'h265' else str(msg['codec'])

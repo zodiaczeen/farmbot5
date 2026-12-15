@@ -206,6 +206,105 @@ class TestPhase2AsyncNativeEngine(unittest.TestCase):
         sr = (HERE / 'stream_runtime.py').read_text(encoding='utf-8')
         self.assertIn('stats_seq', cpp)
         self.assertIn('stats_stale', sr)
+        self.assertIn('auBufPool', cpp)
+        self.assertIn('present_sync_fps', cpp)
+        self.assertIn('g_fec_group_size', cpp)
+
+    def test_gaming_active_vm_governor_allows_100pct_and_protects_host(self):
+        import vm_governor as vg
+        self.assertEqual(vg.MODE_PROFILES['GAMING_ACTIVE']['max_pct'], 100)
+        self.assertEqual(vg.MODE_PROFILES['GAMING_ACTIVE']['weight'], 100)
+        # During gameplay with host headroom -> 100% GAMING_ACTIVE (not capped at 85%!)
+        self.assertEqual(vg.select_orchestrator_mode(2.0, 45.0, 'explorer.exe', prev_mode='BALANCED', gaming_active=True), 'GAMING_ACTIVE')
+        # Hysteresis holds GAMING_ACTIVE until critical host saturation (>= 88%)
+        self.assertEqual(vg.select_orchestrator_mode(1.0, 84.0, 'chrome.exe', prev_mode='GAMING_ACTIVE', gaming_active=True), 'GAMING_ACTIVE')
+        self.assertEqual(vg.select_orchestrator_mode(1.0, 90.0, 'chrome.exe', prev_mode='GAMING_ACTIVE', gaming_active=True), 'GUEST_BURST')
+        # Active IDE + heavy host CPU yields gracefully to BALANCED
+        self.assertEqual(vg.select_orchestrator_mode(1.0, 70.0, 'code.exe', prev_mode='GAMING_ACTIVE', gaming_active=True), 'BALANCED')
+        # Non-gaming behavior preserved 100%
+        self.assertEqual(vg.select_orchestrator_mode(2.0, 30.0, 'code.exe', prev_mode='BALANCED', gaming_active=False), 'HOST_CODING')
+
+    def test_receiver_driven_abr_adaptive_fec_and_dynamic_resolution_scaling(self):
+        abr = stream_runtime.AdaptiveBitrateController(base_kbps=12000, fps=60, is_lan=True, quality='1080u')
+        # 1. Spotless LAN receiver feedback -> Adaptive FEC disables parity overhead (group=0) after 6 clean ticks
+        for _ in range(6):
+            abr.ingest_receiver_feedback({'loss_pct': 0.0, 'fec_rec': 0, 'jitter_ms': 1.2, 'q_age_ms': 1.5, 'ren_fps': 60, 'late': 0, 'rtt_ms': 5.0})
+            abr.evaluate(eff_send_ms=2.0, enc_fps=60.0)
+        self.assertEqual(abr.recommended_fec_group(), 0)
+        # 2. Sudden receiver packet loss on UDP (even while local send_ms=2ms looks fast!) -> steps bitrate down + tightens FEC to group=2
+        abr.ingest_receiver_feedback({'loss_pct': 4.5, 'fec_rec': 5, 'jitter_ms': 18.0, 'q_age_ms': 40.0, 'ren_fps': 48, 'late': 6, 'rtt_ms': 45.0})
+        kb, reason = abr.evaluate(eff_send_ms=2.0, enc_fps=59.0)
+        self.assertIsNotNone(kb)
+        self.assertLess(kb, 12000)
+        self.assertEqual(reason, 'receiver_congestion')
+        self.assertEqual(abr.recommended_fec_group(), 2)
+        # 3. Sustained severe congestion at bitrate floor -> Dynamic Resolution Scaling steps down 1080u -> 1080
+        abr.scale = abr.min_scale
+        stepped_q = None
+        for _ in range(4):
+            abr.ingest_receiver_feedback({'loss_pct': 5.0, 'fec_rec': 6, 'jitter_ms': 25.0, 'q_age_ms': 50.0, 'ren_fps': 42, 'late': 9, 'rtt_ms': 60.0})
+            _, r = abr.evaluate(eff_send_ms=2.0, enc_fps=58.0)
+            if r == 'drs_step_down':
+                stepped_q = abr.recommended_quality()
+        self.assertEqual(stepped_q, '1080')
+
+    def test_vm_ping_forwards_to_vm_and_android_transport_handover_isolated(self):
+        p2p_src = (HERE / 'udp_p2p.py').read_text(encoding='utf-8')
+        self.assertIn("if self.target == 'vm:gaming' and self._vm_ctrl_ws is not None:", p2p_src)
+        self.assertIn('UdpVmCtrlRx', p2p_src)
+        java_src = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'NativeConsoleActivity.java').read_text(encoding='utf-8')
+        self.assertIn('transportHandoverLock', java_src)
+        self.assertIn('activeTransportIsUdp', java_src)
+        self.assertIn('qau.transportGen != activeTransportGen', java_src)
+        self.assertIn('boolean isFrameLate =', java_src)
+        self.assertIn('"rx_feedback"', java_src)
+        self.assertIn('resetTransportToWebSocket()', java_src)
+        self.assertIn('diagLastInputRttMs', java_src)
+
+    def test_v7_alpha3_integration_regressions(self):
+        # 1. vm_bridge uses self._orchestrator (never nonexistent self.governor!)
+        vb_src = (HERE / 'vm_bridge.py').read_text(encoding='utf-8')
+        self.assertNotIn('self.governor', vb_src)
+        br = vm_bridge.VmGamingBridge()
+        fake_orch = mock.MagicMock()
+        br._orchestrator = fake_orch
+        br._adjust_gaming_stream_refs(+1)
+        br._adjust_gaming_stream_refs(+1)
+        fake_orch.set_gaming_active.assert_called_with(True)
+        br._adjust_gaming_stream_refs(-1)
+        fake_orch.set_gaming_active.assert_called_with(True)
+        br._adjust_gaming_stream_refs(-1)
+        fake_orch.set_gaming_active.assert_called_with(False)
+
+        # 2. Direct VM offer passes bind_ip on kernel_winnat & close_direct_p2p_session forwards /api/p2p/close
+        vm_resp = json.dumps({
+            'ok': True, 'session_id': 'vm_sid_close', 'token': 'bb' * 16,
+            'host_port': 47998, 'host_lan_ips': ['172.25.37.86'],
+            'host_public_ip': '', 'host_public_port': 0, 'transport_engine': 'native_cpp_udp',
+        }).encode('utf-8')
+        with mock.patch.object(br, 'status', return_value={'farmbot_ready': True, 'ip': '172.25.37.86'}), \
+             mock.patch.object(br, 'detect_direct_udp_route', return_value={
+                 'mode': 'kernel_winnat', 'kernel_nat_port': 47998,
+                 'kernel_nat_internal_ip': '10.77.0.2', 'vm_direct_lan_ips': [],
+             }), \
+             mock.patch.object(br, 'proxy_http', return_value=(200, vm_resp, 'application/json')) as m_px:
+            offer = br.create_direct_p2p_offer({'target': 'vm:gaming', 'prefer_lan': True})
+            self.assertTrue(offer['direct_vm'])
+            sent_cfg = json.loads(m_px.call_args.kwargs['body_bytes'].decode('utf-8'))
+            self.assertEqual(sent_cfg['bind_ip'], '10.77.0.2')
+            self.assertEqual(sent_cfg['bind_port'], 47998)
+            self.assertTrue(br.close_direct_p2p_session('vm_sid_close'))
+
+        # 3. DRS retains original base_quality across encoder restarts and steps back up after 20 clean ticks
+        abr_restarted = stream_runtime.AdaptiveBitrateController(
+            base_kbps=8000, fps=60, is_lan=True, quality='1080', base_quality='1080u',
+        )
+        restored = None
+        for _ in range(20):
+            _, r = abr_restarted.evaluate(eff_send_ms=2.0, enc_fps=60.0)
+            if r == 'drs_step_up':
+                restored = abr_restarted.recommended_quality()
+        self.assertEqual(restored, '1080u')
 
 
 class TestPhase3AbrAndVmUdpP2p(unittest.TestCase):
@@ -282,13 +381,13 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 701)
-        self.assertEqual(host.APK_VERSION_NAME, '7.0.0-alpha2')
+        self.assertEqual(host.APK_VERSION_CODE, 702)
+        self.assertEqual(host.APK_VERSION_NAME, '7.0.0-alpha3')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="701"', manifest)
-        self.assertIn('android:versionName="7.0.0-alpha2"', manifest)
+        self.assertIn('android:versionCode="702"', manifest)
+        self.assertIn('android:versionName="7.0.0-alpha3"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=7.0.0-alpha2', iss)
+        self.assertIn('AppVersion=7.0.0-alpha3', iss)
 
 
 if __name__ == '__main__':

@@ -1336,6 +1336,8 @@ class VmGamingBridge:
                 new_qs.append((k, v))
         if ws_run_id:
             self.set_active_run_id(ws_run_id)
+        if is_video_ws:
+            self._adjust_gaming_stream_refs(+1)
         conn_stats_key = ws_run_id or f'conn_{uuid.uuid4().hex[:10]}'
         with self._lock:
             bkt = self._get_or_create_proxy_bucket_unlocked(conn_stats_key)
@@ -1468,6 +1470,8 @@ class VmGamingBridge:
                 t_ckpt.join(timeout=2.5)
             return True, ''
         finally:
+            if is_video_ws:
+                self._adjust_gaming_stream_refs(-1)
             try:
                 vm_sock.close()
             except OSError:
@@ -1501,13 +1505,44 @@ class VmGamingBridge:
             sink.set_guest_telemetry_status(run_id, 'unavailable', type(exc).__name__)
         return False
 
+    def _adjust_gaming_stream_refs(self, delta):
+        """Ref-counted GAMING_ACTIVE governor lock using self._orchestrator (safe across reconnects)."""
+        with self._lock:
+            cur = max(0, int(getattr(self, '_gaming_stream_refs', 0)) + int(delta))
+            self._gaming_stream_refs = cur
+            orch = getattr(self, '_orchestrator', None)
+        if orch is not None and callable(getattr(orch, 'set_gaming_active', None)):
+            try:
+                orch.set_gaming_active(cur > 0)
+            except Exception:
+                pass
+
+    def close_direct_p2p_session(self, session_id):
+        """Close a VM-owned direct P2P session cleanly so farmbot7_nvenc.exe immediately resumes stdout."""
+        sid = str(session_id or '').strip()
+        if not sid:
+            return False
+        vm_sid = ''
+        with self._lock:
+            smap = getattr(self, '_vm_p2p_sids', None)
+            if isinstance(smap, dict):
+                vm_sid = smap.pop(sid, '')
+        if not vm_sid:
+            return False
+        try:
+            body = json.dumps({'session_id': vm_sid}).encode('utf-8')
+            self.proxy_http('POST', '/api/p2p/close', body_bytes=body, content_type='application/json', timeout=2.0, auto_boot=False)
+            return True
+        except Exception:
+            return False
+
     def detect_direct_udp_route(self):
         """Detect zero-host-bridge VM-to-phone direct UDP paths (External vSwitch or Kernel WinNAT 47998)."""
         now = time.monotonic()
         cached = getattr(self, '_direct_route_cache', None)
         if cached and (now - cached[0]) < 30.0:
             return dict(cached[1])
-        info = {'mode': 'default_switch', 'kernel_nat_port': 0, 'vm_direct_lan_ips': []}
+        info = {'mode': 'default_switch', 'kernel_nat_port': 0, 'kernel_nat_internal_ip': '', 'vm_direct_lan_ips': []}
         # 1. Check if VM already has a LAN-routable non-172.16-31 IP (External vSwitch)
         try:
             st = self.status()
@@ -1537,23 +1572,18 @@ class VmGamingBridge:
                 if r.returncode == 0 and txt.startswith('{'):
                     d = json.loads(txt)
                     ep = int(d.get('ExternalPort') or 0)
+                    iip = str(d.get('InternalIPAddress') or '').strip()
                     if ep > 0:
                         info['mode'] = 'kernel_winnat'
                         info['kernel_nat_port'] = ep
+                        info['kernel_nat_internal_ip'] = iip
             except Exception:
                 pass
         self._direct_route_cache = (now, info)
         return dict(info)
 
     def create_direct_p2p_offer(self, cfg, p2p_mgr=None):
-        """Forward /api/p2p/offer directly to VM's native C++ farmbot7_nvenc.exe UDP engine.
-
-        - External vSwitch: Phone connects straight to VM's LAN IP:port (0 host bridge!).
-        - Kernel WinNAT (FarmBotDirectNat UDP 47998): Phone connects to Host LAN IP:47998 and
-          Windows kernel winnat.sys forwards directly to VM 10.77.0.2:47998 (0 host user-space bridge!).
-        - WAN STUN: Phone punches directly to VM's public STUN endpoint (0 host bridge!).
-        - Default Switch LAN (unconfigured): Uses zero-decode RawUdpVmRelaySession to VM C++ UDP socket!
-        """
+        """Forward /api/p2p/offer directly to VM's native C++ farmbot7_nvenc.exe UDP engine."""
         st = self.status()
         if not st.get('farmbot_ready') or not st.get('ip'):
             return None
@@ -1561,8 +1591,13 @@ class VmGamingBridge:
         route = self.detect_direct_udp_route()
         vm_cfg = dict(cfg or {})
         vm_cfg['target'] = 'monitor:0'
-        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0:
+        is_lan_req = bool(vm_cfg.get('prefer_lan') or vm_cfg.get('client_is_lan', False))
+        vm_cfg['client_is_lan'] = is_lan_req
+        vm_cfg['prefer_lan'] = is_lan_req
+        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0 and is_lan_req:
             vm_cfg['bind_port'] = int(route['kernel_nat_port'])
+            if route.get('kernel_nat_internal_ip'):
+                vm_cfg['bind_ip'] = str(route['kernel_nat_internal_ip'])
         body = json.dumps(vm_cfg).encode('utf-8')
         code, raw, _ = self.proxy_http('POST', '/api/p2p/offer', body_bytes=body, content_type='application/json', timeout=4.0, auto_boot=False)
         if code != 200 or not raw:
@@ -1574,27 +1609,42 @@ class VmGamingBridge:
         if not isinstance(resp, dict) or not resp.get('ok'):
             return None
         vm_port = int(resp.get('host_port') or 0)
+        vm_sid = str(resp.get('session_id') or '')
         token_hex = str(resp.get('token') or '')
         if vm_port <= 0 or not token_hex:
             return None
 
-        if route['mode'] == 'external_vswitch' and route['vm_direct_lan_ips']:
+        def _track_vm_sid(ext_sid):
+            if ext_sid and vm_sid:
+                with self._lock:
+                    smap = getattr(self, '_vm_p2p_sids', None)
+                    if smap is None:
+                        smap = {}
+                        self._vm_p2p_sids = smap
+                    if len(smap) >= 16:
+                        smap.pop(next(iter(smap)), None)
+                    smap[ext_sid] = vm_sid
+
+        if route['mode'] == 'external_vswitch' and route['vm_direct_lan_ips'] and is_lan_req:
             resp['host_lan_ips'] = route['vm_direct_lan_ips']
             resp['direct_vm'] = True
             resp['direct_mode'] = 'external_vswitch'
+            _track_vm_sid(vm_sid)
             return resp
-        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0 and vm_port == route['kernel_nat_port']:
+        if route['mode'] == 'kernel_winnat' and route['kernel_nat_port'] > 0 and vm_port == route['kernel_nat_port'] and is_lan_req:
             import udp_p2p as _u2p
             resp['host_lan_ips'] = _u2p._get_local_ipv4s()
             resp['host_port'] = route['kernel_nat_port']
             resp['direct_vm'] = True
             resp['direct_mode'] = 'kernel_winnat'
+            _track_vm_sid(vm_sid)
             return resp
         # WAN direct STUN hole-punch straight into VM's native C++ UDP socket!
-        if not bool(cfg.get('prefer_lan') or cfg.get('client_is_lan', False)) and resp.get('host_public_ip') and int(resp.get('host_public_port') or 0) > 0:
+        if (not is_lan_req) and resp.get('host_public_ip') and int(resp.get('host_public_port') or 0) > 0:
             resp['host_lan_ips'] = []
             resp['direct_vm'] = True
             resp['direct_mode'] = 'wan_stun_direct'
+            _track_vm_sid(vm_sid)
             return resp
         # Unconfigured Default Switch on LAN: zero-decode raw UDP datagram forwarder to VM's C++ UDP socket
         if p2p_mgr is not None:
@@ -1602,5 +1652,6 @@ class VmGamingBridge:
             relay['direct_vm'] = False
             relay['direct_mode'] = 'default_switch_raw_udp'
             relay['vm_transport_engine'] = resp.get('transport_engine', 'native_cpp_udp')
+            _track_vm_sid(relay.get('session_id', ''))
             return relay
         return None

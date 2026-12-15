@@ -346,19 +346,23 @@ def _adaptive_wan_bitrate(base_kbps, scale):
 
 
 class AdaptiveBitrateController:
-    """FarmBot v7 Adaptive Smoothness Engine for both LAN and WAN.
+    """FarmBot v7 Receiver-Driven Adaptive Smoothness Engine (LAN + WAN + Adaptive FEC + DRS).
 
-    Tracks network delivery congestion independently from GPU encoder overload:
-    - Network congestion (send delay spikes, output drops, queue overflows): steps bitrate down smoothly.
-    - Encoder overload (high encode time / raw frame drops while network is clear): flags encoder pressure
-      and trims bitrate conservatively without misattributing it to Wi-Fi/WAN.
-    - Sustained stability: gradually restores bitrate up to the configured ceiling.
+    Combines sender-side telemetry with periodic Android receiver feedback (loss_pct, fec_rec,
+    jitter_ms, q_age_ms, ren_fps, late frames, control RTT):
+    - Receiver/network congestion: steps bitrate down smoothly & tightens Adaptive FEC.
+    - Encoder overload: tracked separately without misattributing it to Wi-Fi/WAN.
+    - Dynamic Resolution Scaling (DRS): if severe congestion persists at the bitrate floor, steps down
+      one resolution tier (1080u -> 1080 -> 900 -> 720) to protect 60 FPS and restores after stability.
     """
 
-    def __init__(self, base_kbps, fps=60, is_lan=True, quality='1080'):
+    QUALITY_LADDER = ('1080u', '1080', '900', '720')
+
+    def __init__(self, base_kbps, fps=60, is_lan=True, quality='1080', base_quality=None):
         self.base_kbps = max(400, int(base_kbps))
         self.fps = max(15, int(fps or 60))
         self.is_lan = bool(is_lan)
+        self.base_quality = str(base_quality or quality or '1080')
         self.quality = str(quality or '1080')
         self.min_scale = 0.45 if self.is_lan else 0.38
         self.scale = 1.0
@@ -366,9 +370,48 @@ class AdaptiveBitrateController:
         self.net_high_ticks = 0
         self.enc_high_ticks = 0
         self.clean_ticks = 0
+        self.drs_bad_ticks = 0
+        self.drs_clean_ticks = 0
+        self.fec_clean_ticks = 0
+        self.fec_group = 4
         self.last_reason = 'stable'
         self.encoder_overloaded = False
         self.network_congested = False
+        self.receiver_congested = False
+        self._rx_lock = threading.Lock()
+        self._rx_fb = None
+        self._rx_fb_at = 0.0
+        self._rtt_baseline_ms = None
+
+    def ingest_receiver_feedback(self, fb):
+        """Record latest periodic Android receiver congestion report."""
+        if not isinstance(fb, dict):
+            return
+        with self._rx_lock:
+            self._rx_fb = dict(fb)
+            self._rx_fb_at = time.monotonic()
+            rtt = float(fb.get('rtt_ms') or 0.0)
+            if rtt > 0.5:
+                if self._rtt_baseline_ms is None:
+                    self._rtt_baseline_ms = rtt
+                elif rtt < self._rtt_baseline_ms:
+                    self._rtt_baseline_ms = round(self._rtt_baseline_ms * 0.7 + rtt * 0.3, 2)
+                else:
+                    self._rtt_baseline_ms = round(self._rtt_baseline_ms * 0.96 + rtt * 0.04, 2)
+
+    def _fresh_rx_feedback(self):
+        with self._rx_lock:
+            if self._rx_fb and (time.monotonic() - self._rx_fb_at) <= 4.0:
+                return dict(self._rx_fb), self._rtt_baseline_ms
+            return None, self._rtt_baseline_ms
+
+    def recommended_fec_group(self):
+        """Return optimal Adaptive FEC group size (0=off on lossless LAN, 2=heavy, 4=balanced, 6=light)."""
+        return int(self.fec_group)
+
+    def recommended_quality(self):
+        """Return target resolution tier under Dynamic Resolution Scaling (DRS)."""
+        return str(self.quality)
 
     def target_kbps(self):
         floor_kbps = 1200 if self.is_lan and self.quality != '360' else 400
@@ -385,33 +428,80 @@ class AdaptiveBitrateController:
         out_dropped = int(out_dropped or 0)
         queue_overflows = int(queue_overflows or 0)
 
+        rx, rtt_base = self._fresh_rx_feedback()
+        rx_loss = float(rx.get('loss_pct') or 0.0) if rx else 0.0
+        rx_fec = int(rx.get('fec_rec') or 0) if rx else 0
+        rx_jit = float(rx.get('jitter_ms') or 0.0) if rx else 0.0
+        rx_qage = float(rx.get('q_age_ms') or 0.0) if rx else 0.0
+        rx_late = int(rx.get('late') or 0) if rx else 0
+        rx_rtt = float(rx.get('rtt_ms') or 0.0) if rx else 0.0
+        rtt_inflated = bool(rtt_base and rx_rtt >= max(30.0 if self.is_lan else 90.0, rtt_base * 2.2))
+
+        # Adaptive FEC tuning driven by actual receiver packet loss & FEC recoveries
+        if rx is not None:
+            if rx_loss >= 3.0 or rx_fec >= 4:
+                self.fec_group = 2
+                self.fec_clean_ticks = 0
+            elif rx_loss >= 0.5 or rx_fec >= 1:
+                self.fec_group = 4
+                self.fec_clean_ticks = 0
+            else:
+                self.fec_clean_ticks += 1
+                if self.fec_clean_ticks >= 6:
+                    self.fec_group = 0 if self.is_lan else 6
+
+        rx_bad = (
+            rx_loss >= 1.5
+            or rx_jit >= (12.0 if self.is_lan else 22.0)
+            or rx_qage >= 35.0
+            or rx_late >= 4
+            or rtt_inflated
+        )
         net_hi_thresh = 35.0 if self.is_lan else 65.0
         net_ok_thresh = 16.0 if self.is_lan else 25.0
-        net_bad = (eff_send_ms >= net_hi_thresh) or (out_dropped >= 2) or (queue_overflows >= 1)
+        net_bad = (eff_send_ms >= net_hi_thresh) or (out_dropped >= 2) or (queue_overflows >= 1) or rx_bad
         enc_bad = (not net_bad) and (enc_ms_max >= 28.0 or raw_dropped >= 6)
 
         self.network_congested = net_bad
+        self.receiver_congested = rx_bad
         self.encoder_overloaded = enc_bad
 
         if net_bad:
             self.net_high_ticks += 1
             self.enc_high_ticks = 0
             self.clean_ticks = 0
-            if self.net_high_ticks >= 2 and self.scale > self.min_scale + 0.01:
+            self.drs_clean_ticks = 0
+            # Dynamic Resolution Scaling when already at bitrate floor and severe congestion persists
+            severe = (rx_loss >= 4.0) or (eff_send_ms >= (75.0 if self.is_lan else 120.0)) or (rx_late >= 8)
+            if severe and self.scale <= self.min_scale + 0.02 and self.quality in self.QUALITY_LADDER:
+                self.drs_bad_ticks += 1
+                idx = self.QUALITY_LADDER.index(self.quality)
+                if self.drs_bad_ticks >= 4 and idx + 1 < len(self.QUALITY_LADDER):
+                    self.quality = self.QUALITY_LADDER[idx + 1]
+                    self.drs_bad_ticks = 0
+                    self.scale = 0.85
+                    self.last_reason = 'drs_step_down'
+                    return self.target_kbps(), self.last_reason
+            else:
+                self.drs_bad_ticks = 0
+            need_ticks = 1 if rx_loss >= 3.0 else 2
+            if self.net_high_ticks >= need_ticks and self.scale > self.min_scale + 0.01:
                 step = 0.16 if self.is_lan else 0.18
                 self.scale = max(self.min_scale, round(self.scale - step, 2))
                 self.net_high_ticks = 0
                 new_kbps = self.target_kbps()
                 if new_kbps != self.cur_kbps:
                     self.cur_kbps = new_kbps
-                    self.last_reason = 'network_congestion'
+                    self.last_reason = 'receiver_congestion' if rx_bad else 'network_congestion'
                     return new_kbps, self.last_reason
-            return None, 'network_pressure'
+            return None, ('receiver_pressure' if rx_bad else 'network_pressure')
 
+        self.drs_bad_ticks = 0
         if enc_bad:
             self.enc_high_ticks += 1
             self.net_high_ticks = 0
             self.clean_ticks = 0
+            self.drs_clean_ticks = 0
             if self.enc_high_ticks >= 3 and self.scale > max(self.min_scale, 0.65):
                 self.scale = max(max(self.min_scale, 0.65), round(self.scale - 0.12, 2))
                 self.enc_high_ticks = 0
@@ -424,7 +514,8 @@ class AdaptiveBitrateController:
 
         self.net_high_ticks = 0
         self.enc_high_ticks = 0
-        if eff_send_ms < net_ok_thresh and out_dropped == 0 and queue_overflows == 0 and enc_fps >= self.fps * 0.75:
+        rx_ok = (rx is None) or (rx_loss < 0.5 and rx_jit < (8.0 if self.is_lan else 15.0) and rx_late <= 1)
+        if rx_ok and eff_send_ms < net_ok_thresh and out_dropped == 0 and queue_overflows == 0 and enc_fps >= self.fps * 0.75:
             if self.scale < 0.999:
                 self.clean_ticks += 1
                 need_clean = 5 if self.is_lan else 6
@@ -437,8 +528,19 @@ class AdaptiveBitrateController:
                         self.cur_kbps = new_kbps
                         self.last_reason = 'stability_recovery'
                         return new_kbps, self.last_reason
+            elif self.quality != self.base_quality and self.quality in self.QUALITY_LADDER and self.base_quality in self.QUALITY_LADDER:
+                self.drs_clean_ticks += 1
+                if self.drs_clean_ticks >= 20:
+                    cur_i = self.QUALITY_LADDER.index(self.quality)
+                    base_i = self.QUALITY_LADDER.index(self.base_quality)
+                    if cur_i > base_i:
+                        self.quality = self.QUALITY_LADDER[cur_i - 1]
+                        self.drs_clean_ticks = 0
+                        self.last_reason = 'drs_step_up'
+                        return self.target_kbps(), self.last_reason
         else:
             self.clean_ticks = 0
+            self.drs_clean_ticks = 0
         return None, 'stable'
 
 
@@ -509,7 +611,10 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
     last_st = time.monotonic()
     pkts_out = 0
     max_send_ms = 0.0
-    abr = AdaptiveBitrateController(kbps, fps=fps, is_lan=is_lan, quality=quality)
+    base_q = state.setdefault('_base_quality', quality)
+    abr = AdaptiveBitrateController(kbps, fps=fps, is_lan=is_lan, quality=quality, base_quality=base_q)
+    state['_abr'] = abr
+    last_fec_group = abr.recommended_fec_group()
     res_sampler = _SystemResourceSampler()
     res_sampler.sample()  # prime baseline CPU tick counters
     cur_kbps = kbps
@@ -519,7 +624,7 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
     last_stats_seq = 0
 
     def _emit_status_tick():
-        nonlocal last_st, pkts_out, max_send_ms, cur_kbps, last_stats_seq
+        nonlocal last_st, pkts_out, max_send_ms, cur_kbps, last_stats_seq, last_fec_group
         with st_lock:
             now = time.monotonic()
             if now - last_st < 0.95:
@@ -558,6 +663,14 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
             if new_kbps is not None and new_kbps != cur_kbps:
                 if wk.reconfigure_bitrate(new_kbps):
                     cur_kbps = new_kbps
+            want_fec = abr.recommended_fec_group()
+            if want_fec != last_fec_group and callable(getattr(wk, 'reconfigure_fec', None)):
+                if wk.reconfigure_fec(want_fec):
+                    last_fec_group = want_fec
+            want_q = abr.recommended_quality()
+            if want_q != quality and abr_reason in ('drs_step_down', 'drs_step_up'):
+                state['quality'] = want_q
+                state['gen'] += 1
             status = {
                 'type': 'stream_status',
                 'target': target,
@@ -569,6 +682,8 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                 'nvenc_async': bool(st.get('nvenc_async', wk.nvenc_async)),
                 'udp_active': bool(st.get('udp_active', wk.udp_active)),
                 'udp_pkts': 0 if stats_stale else int(st.get('udp_pkts') or 0),
+                'fec_group': int(st.get('fec_group', last_fec_group)),
+                'present_sync_fps': 0.0 if stats_stale else round(float(st.get('present_sync_fps') or 0.0), 1),
                 'quality': quality,
                 'fps': fps,
                 'enc_fps': enc_fps_val,
@@ -1284,6 +1399,22 @@ class VideoBroadcastHub:
                 return enc, ch
         return None, None
 
+    def ingest_rx_feedback(self, target, msg):
+        """Deliver periodic Android receiver feedback to the active AdaptiveBitrateController(s) for target."""
+        tgt = str(target or '')
+        with self._lock:
+            channels = list(self._channels.values())
+        matched = False
+        for ch in channels:
+            if ch.stop.is_set() or (tgt and str(ch.key[0]) != tgt):
+                continue
+            st = getattr(ch, '_state', None)
+            abr = st.get('_abr') if isinstance(st, dict) else None
+            if abr is not None:
+                abr.ingest_receiver_feedback(msg)
+                matched = True
+        return matched
+
 
 _VIDEO_HUB = VideoBroadcastHub()
 
@@ -1291,6 +1422,11 @@ _VIDEO_HUB = VideoBroadcastHub()
 def find_active_native_worker(target):
     """Locate a live NativeNvencWorker with built-in C++ Winsock2 UDP support for target."""
     return _VIDEO_HUB.find_active_native_worker(target)
+
+
+def record_rx_feedback_for_target(target, msg):
+    """Route receiver congestion feedback (loss, jitter, queue age, late frames, RTT) into v7 ABR."""
+    return _VIDEO_HUB.ingest_rx_feedback(target, msg)
 
 
 def subscribe_shared_channel(ctrl, target, quality, fps, codec, is_lan, gaming, encoder_factory, on_status=None, is_spectator=False, native_worker=None):

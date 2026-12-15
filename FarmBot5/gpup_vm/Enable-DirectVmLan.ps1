@@ -85,15 +85,18 @@ if ($vm) {
     if ($vm.State -eq 'Running') {
         $sec = ConvertTo-SecureString $VmPass -AsPlainText -Force
         $cred = New-Object System.Management.Automation.PSCredential($VmUser, $sec)
-        Invoke-Command -VMName $VmName -Credential $cred -ArgumentList $VmIp, $UdpPort -ScriptBlock {
-            param($ip, $port)
+        Invoke-Command -VMName $VmName -Credential $cred -ArgumentList $VmIp, $HostIp, $UdpPort -ScriptBlock {
+            param($ip, $gw, $port)
             $nic = Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and (Get-NetIPAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -like '169.254.*' -or $_.IPAddress -eq $ip }) } | Select-Object -First 1
             if ($nic) {
                 $cur = Get-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.IPAddress -eq $ip }
                 if (-not $cur) {
                     Remove-NetIPAddress -InterfaceIndex $nic.ifIndex -AddressFamily IPv4 -Confirm:$false -ErrorAction SilentlyContinue
-                    New-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress $ip -PrefixLength 24 | Out-Null
+                    Remove-NetRoute -InterfaceIndex $nic.ifIndex -DestinationPrefix '0.0.0.0/0' -Confirm:$false -ErrorAction SilentlyContinue
+                    New-NetIPAddress -InterfaceIndex $nic.ifIndex -IPAddress $ip -PrefixLength 24 -DefaultGateway $gw | Out-Null
                 }
+                # High metric (500) keeps internet traffic on Default Switch while allowing sockets bound to 10.77.0.2 to reply via Kernel WinNAT!
+                Set-NetIPInterface -InterfaceIndex $nic.ifIndex -InterfaceMetric 500 -ErrorAction SilentlyContinue
             }
             if (-not (Get-NetFirewallRule -DisplayName 'FarmBot7 Native UDP' -ErrorAction SilentlyContinue)) {
                 New-NetFirewallRule -DisplayName 'FarmBot7 Native UDP' -Direction Inbound -Protocol UDP -LocalPort $port -Action Allow -Profile Any | Out-Null

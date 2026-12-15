@@ -46,15 +46,19 @@ using Microsoft::WRL::ComPtr;
 
 // -------------------- Helpers --------------------
 
-static int64_t now_us() {
+static int64_t qpc_to_us(int64_t qpcVal) {
     static LARGE_INTEGER freq = []() {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
         return f;
     }();
+    return (qpcVal * 1000000LL) / freq.QuadPart;
+}
+
+static int64_t now_us() {
     LARGE_INTEGER c;
     QueryPerformanceCounter(&c);
-    return (c.QuadPart * 1000000LL) / freq.QuadPart;
+    return qpc_to_us(c.QuadPart);
 }
 
 static std::string wide_to_utf8(const wchar_t* ws) {
@@ -667,7 +671,9 @@ struct CapturePipeline {
 
     // Grab latest desktop texture onto rtxDev target slot (returns: 1=fresh, 0=repeat, -1=need_reattach)
     int grab_to_rtx(ID3D11Device* rtxDev, ID3D11DeviceContext* rtxCtx, GpuScaler& scaler,
-                    ID3D11Texture2D* nvencDst, int dstW, int dstH, UINT timeoutMs) {
+                    ID3D11Texture2D* nvencDst, int dstW, int dstH, UINT timeoutMs,
+                    int64_t* outPresentUs = nullptr) {
+        if (outPresentUs) *outPresentUs = 0;
         if (!dupl) return -1;
         ComPtr<IDXGIResource> res;
         DXGI_OUTDUPL_FRAME_INFO fi{};
@@ -679,6 +685,9 @@ struct CapturePipeline {
                 capCtx->CopyResource(lastCapTex.Get(), frameTex.Get());
                 hasValidFrame = true;
                 fresh = (fi.LastPresentTime.QuadPart != 0 || fi.AccumulatedFrames > 0);
+                if (outPresentUs && fi.LastPresentTime.QuadPart > 0) {
+                    *outPresentUs = qpc_to_us(fi.LastPresentTime.QuadPart);
+                }
             }
             dupl->ReleaseFrame();
         } else if (hr == DXGI_ERROR_WAIT_TIMEOUT) {
@@ -1012,6 +1021,7 @@ static std::atomic<bool> g_stop{false};
 static std::atomic<bool> g_force_idr{false};
 static std::atomic<int64_t> g_idr_req_us{0};
 static std::atomic<int> g_pending_bitrate{0};
+static std::atomic<int> g_fec_group_size{4}; // Adaptive FEC: 0=off (lossless LAN), 2=high, 4=balanced, 6=light
 static std::condition_variable* g_raw_cv_ptr = nullptr;
 static std::condition_variable* g_async_cv_ptr = nullptr;
 static std::condition_variable* g_out_cv_ptr = nullptr;
@@ -1166,7 +1176,8 @@ struct NativeUdpTransport {
     }
 
     bool start(const std::string& tokenHex, int bindPort, bool preferLan,
-               const std::string& peersCsv, const std::string& infoJson) {
+               const std::string& peersCsv, const std::string& infoJson,
+               const std::string& bindIp = "") {
         stop();
         if (!hex_to_bytes16(tokenHex, token)) {
             emit_json("{\"type\":\"udp_error\",\"error\":\"invalid_token\"}");
@@ -1212,9 +1223,16 @@ struct NativeUdpTransport {
         sockaddr_in bindAddr{};
         bindAddr.sin_family = AF_INET;
         bindAddr.sin_addr.s_addr = INADDR_ANY;
+        if (!bindIp.empty()) {
+            in_addr specific{};
+            if (inet_pton(AF_INET, bindIp.c_str(), &specific) == 1) {
+                bindAddr.sin_addr = specific;
+            }
+        }
         bindAddr.sin_port = htons((uint16_t)(bindPort > 0 && bindPort <= 65535 ? bindPort : 0));
         if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
-            // Fall back to ephemeral port if requested fixed port was busy
+            // Fall back to INADDR_ANY + ephemeral port if requested fixed IP/port was unavailable
+            bindAddr.sin_addr.s_addr = INADDR_ANY;
             bindAddr.sin_port = 0;
             if (bind(s, reinterpret_cast<sockaddr*>(&bindAddr), sizeof(bindAddr)) == SOCKET_ERROR) {
                 closesocket(s);
@@ -1412,9 +1430,10 @@ struct NativeUdpTransport {
             }
         }
 
-        // Fast 64-bit word-aligned XOR Parity FEC (recovers single lost UDP packets in 0ms!)
-        if (chunkCnt >= 2) {
-            size_t gsize = (isKey && chunkCnt >= 4) ? 3 : kFecGroupSize;
+        // Adaptive 64-bit word-aligned XOR Parity FEC (0=off on spotless LAN, 2..8 driven by receiver loss!)
+        int cfgFec = g_fec_group_size.load();
+        if (cfgFec > 0 && chunkCnt >= 2) {
+            size_t gsize = (isKey && chunkCnt >= 4 && cfgFec > 3) ? 3 : (size_t)cfgFec;
             alignas(8) uint8_t parity[kMaxChunkData];
             for (size_t gStart = 0; gStart < chunkCnt; gStart += gsize) {
                 size_t gLen = std::min(gsize, chunkCnt - gStart);
@@ -1487,12 +1506,18 @@ static void stdin_control_thread() {
             int lan = json_get_int(line, "lan", 1);
             std::string peers = json_get_str(line, "peers");
             std::string infoB64 = json_get_str(line, "info_b64");
-            g_udp.start(tok, port, lan != 0, peers, base64_decode(infoB64));
+            std::string bindIp = json_get_str(line, "bind_ip");
+            g_udp.start(tok, port, lan != 0, peers, base64_decode(infoB64), bindIp);
         } else if (line.find("\"udp_stop\"") != std::string::npos) {
             g_udp.stop();
         } else if (line.find("\"udp_reply\"") != std::string::npos) {
             std::string b64 = json_get_str(line, "b64");
             if (!b64.empty()) g_udp.send_control_reply_json(base64_decode(b64));
+        } else if (line.find("\"fec\"") != std::string::npos) {
+            int g = json_get_int(line, "group", 4);
+            if (g == 0 || (g >= 2 && g <= 8)) {
+                g_fec_group_size.store(g);
+            }
         }
         auto pos = line.find("\"kbps\"");
         if (pos != std::string::npos) {
@@ -1701,8 +1726,39 @@ int main(int argc, char** argv) {
     std::condition_variable outCv;
     std::deque<EncodedAuPacket> outQueue;
 
+    // Reusable Packet Memory Pool (zero per-frame heap malloc/free spikes on hot video path!)
+    static constexpr size_t kBufPoolMax = 8;
+    std::mutex poolMtx;
+    std::vector<std::vector<uint8_t>> auBufPool;
+    auBufPool.reserve(kBufPoolMax);
+    for (size_t i = 0; i < 6; ++i) {
+        std::vector<uint8_t> b;
+        b.reserve(262144);
+        auBufPool.push_back(std::move(b));
+    }
+    auto acquire_au_buf = [&]() -> std::vector<uint8_t> {
+        std::lock_guard<std::mutex> lk(poolMtx);
+        if (!auBufPool.empty()) {
+            std::vector<uint8_t> b = std::move(auBufPool.back());
+            auBufPool.pop_back();
+            b.clear();
+            return b;
+        }
+        std::vector<uint8_t> b;
+        b.reserve(262144);
+        return b;
+    };
+    auto release_au_buf = [&](std::vector<uint8_t>&& b) {
+        if (b.capacity() > 4 * 1024 * 1024) return;
+        b.clear();
+        std::lock_guard<std::mutex> lk(poolMtx);
+        if (auBufPool.size() < kBufPoolMax) {
+            auBufPool.push_back(std::move(b));
+        }
+    };
+
     std::mutex statMtx;
-    int statFresh = 0, statRep = 0, statCapCnt = 0, statRawDropped = 0;
+    int statFresh = 0, statRep = 0, statCapCnt = 0, statRawDropped = 0, statPresentSync = 0;
     double statCapSumMs = 0.0, statCapMaxMs = 0.0;
     int statEnc = 0, statEncFails = 0, statOutDropped = 0;
     double statEncSumMs = 0.0, statEncMaxMs = 0.0, lastIdrMs = 0.0;
@@ -1734,18 +1790,18 @@ int main(int argc, char** argv) {
                 g_udp.send_au(pkt.data.data(), pkt.data.size(), pkt.isKey, pkt.ptsMs);
             } else {
                 if (!write_au_packet(pkt.data.data(), (uint32_t)pkt.data.size(), pkt.flags, pkt.ptsMs, pkt.cap10, pkt.enc10)) {
+                    release_au_buf(std::move(pkt.data));
                     g_stop.store(true);
                     notify_pipeline_wake();
                     break;
                 }
             }
+            release_au_buf(std::move(pkt.data));
         }
     });
 
     // Stage 2b: Dedicated Overlapped NVENC Completion & Bitstream Lock Thread
     std::thread lockThread([&]() {
-        std::vector<uint8_t> auBuf;
-        auBuf.reserve(262144);
         int consecLockFails = 0;
         while (true) {
             InFlightJob job{};
@@ -1757,6 +1813,7 @@ int main(int argc, char** argv) {
                 inFlightQueue.pop_front();
             }
 
+            std::vector<uint8_t> auBuf = acquire_au_buf();
             bool outKey = false;
             std::string lerr;
             bool okLock = enc.finish_slot(job.ticket, job.mapped, auBuf, outKey, lerr);
@@ -1793,8 +1850,7 @@ int main(int argc, char** argv) {
                     }
                 }
                 EncodedAuPacket pkt;
-                pkt.data.swap(auBuf);
-                auBuf.reserve(262144);
+                pkt.data = std::move(auBuf);
                 pkt.flags = (uint8_t)((outKey ? 1 : 0) | (job.meta.isFresh ? 2 : 0));
                 pkt.ptsMs = job.meta.ptsMs;
                 pkt.cap10 = (uint16_t)std::min<int64_t>(65535, job.meta.capUs / 10);
@@ -1807,11 +1863,18 @@ int main(int argc, char** argv) {
                     if (outQueue.size() >= kMaxOutQueue) {
                         if (outKey) {
                             droppedOutNow = (int)outQueue.size();
-                            outQueue.clear();
+                            while (!outQueue.empty()) {
+                                release_au_buf(std::move(outQueue.front().data));
+                                outQueue.pop_front();
+                            }
                             outQueue.push_back(std::move(pkt));
                         } else {
                             droppedOutNow = (int)outQueue.size() + 1;
-                            outQueue.clear();
+                            while (!outQueue.empty()) {
+                                release_au_buf(std::move(outQueue.front().data));
+                                outQueue.pop_front();
+                            }
+                            release_au_buf(std::move(pkt.data));
                             g_force_idr.store(true);
                         }
                     } else {
@@ -1824,6 +1887,7 @@ int main(int argc, char** argv) {
                 }
                 outCv.notify_one();
             } else {
+                release_au_buf(std::move(auBuf));
                 ++consecLockFails;
                 {
                     std::lock_guard<std::mutex> slk(statMtx);
@@ -1840,7 +1904,7 @@ int main(int argc, char** argv) {
         }
     });
 
-    // Stage 1: Independent DXGI/WGC GPU Capture Thread -> 5-Slot Latest-Frame GPU Ring Buffer
+    // Stage 1: Presentation-Synchronized DXGI/WGC Capture Thread -> 5-Slot Latest-Frame GPU Ring
     std::thread capThread([&]() {
         HANDLE paceTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
         if (!paceTimer) paceTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
@@ -1867,10 +1931,16 @@ int main(int argc, char** argv) {
                 continue;
             }
 
+            // Presentation-sync wait budget: let DXGI AcquireNextFrame wake the instant the game presents!
+            int64_t nowBefore = now_us();
+            int64_t waitBudgetUs = std::max<int64_t>(2000, std::min<int64_t>(periodUs, nextTickUs - nowBefore + 2000));
+            UINT dxgiTimeoutMs = firstCap ? 100U : (UINT)std::max<int64_t>(2, std::min<int64_t>(18, waitBudgetUs / 1000LL));
+            int64_t presentUs = 0;
+
             int64_t tc0 = now_us();
             int grabRes = useWgcWin
                 ? wgcCap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height)
-                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, firstCap ? 100 : 1);
+                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, dxgiTimeoutMs, &presentUs);
             int64_t tc1 = now_us();
 
             if (grabRes < 0) {
@@ -1900,6 +1970,7 @@ int main(int argc, char** argv) {
             lastCapSlot = writeSlot;
 
             bool isFresh = (grabRes == 1);
+            bool presentSynced = (isFresh && presentUs > 0 && std::abs(tc1 - presentUs) < periodUs * 2);
             double capMs = (double)(tc1 - tc0) / 1000.0;
             uint32_t ptsMs = (uint32_t)((tc1 - tStartUs) / 1000LL);
             if (ptsMs <= lastPtsMs && lastPtsMs > 0) ptsMs = lastPtsMs + 1;
@@ -1920,6 +1991,7 @@ int main(int argc, char** argv) {
             {
                 std::lock_guard<std::mutex> slk(statMtx);
                 if (isFresh) ++statFresh; else ++statRep;
+                if (presentSynced) ++statPresentSync;
                 ++statCapCnt;
                 statCapSumMs += capMs;
                 if (capMs > statCapMaxMs) statCapMaxMs = capMs;
@@ -1927,21 +1999,33 @@ int main(int argc, char** argv) {
             }
             rawCv.notify_one();
 
-            nextTickUs += periodUs;
+            // Phase-lock next deadline to DXGI LastPresentTime when fresh frames arrive (reduces A->A->C->C repeats!)
+            int64_t nowAfter = now_us();
+            if (presentSynced) {
+                int64_t targetNext = presentUs + periodUs;
+                int64_t minNext = nowAfter + (periodUs / 4);
+                int64_t maxNext = nowAfter + periodUs;
+                nextTickUs = std::max(minNext, std::min(maxNext, targetNext));
+            } else {
+                nextTickUs += periodUs;
+                if (nextTickUs < nowAfter - periodUs) {
+                    nextTickUs = nowAfter + periodUs;
+                }
+            }
+            // Wait only if we captured far earlier than target FPS (DXGI AcquireNextFrame already absorbed wait when fresh!)
             int64_t remUs = nextTickUs - now_us();
-            if (remUs < -periodUs * 2) {
-                nextTickUs = now_us();
-            } else if (remUs > 500) {
+            int64_t sleepAllowanceUs = isFresh ? (remUs - 3000) : remUs;
+            if (sleepAllowanceUs > 800) {
                 if (paceTimer) {
                     LARGE_INTEGER due{};
-                    due.QuadPart = -remUs * 10LL;
+                    due.QuadPart = -sleepAllowanceUs * 10LL;
                     if (SetWaitableTimer(paceTimer, &due, 0, nullptr, nullptr, FALSE)) {
                         WaitForSingleObject(paceTimer, 50);
                     } else {
-                        Sleep((DWORD)(remUs / 1000));
+                        Sleep((DWORD)(sleepAllowanceUs / 1000));
                     }
                 } else {
-                    Sleep((DWORD)(remUs / 1000));
+                    Sleep((DWORD)(sleepAllowanceUs / 1000));
                 }
             }
         }
@@ -2040,7 +2124,7 @@ int main(int argc, char** argv) {
         int64_t now = now_us();
         if (now - statStartUs >= 1000000LL) {
             double dt = (double)(now - statStartUs) / 1000000.0;
-            int snapFresh = 0, snapRep = 0, snapCapCnt = 0, snapRawDrop = 0, snapOutDrop = 0;
+            int snapFresh = 0, snapRep = 0, snapCapCnt = 0, snapRawDrop = 0, snapOutDrop = 0, snapPSync = 0;
             int snapEnc = 0, snapEncFails = 0;
             double snapCapSum = 0.0, snapCapMax = 0.0, snapEncSum = 0.0, snapEncMax = 0.0, snapIdrMs = 0.0;
             std::string snapErr;
@@ -2048,6 +2132,7 @@ int main(int argc, char** argv) {
                 std::lock_guard<std::mutex> slk(statMtx);
                 snapFresh = statFresh; statFresh = 0;
                 snapRep = statRep; statRep = 0;
+                snapPSync = statPresentSync; statPresentSync = 0;
                 snapCapCnt = statCapCnt; statCapCnt = 0;
                 snapCapSum = statCapSumMs; statCapSumMs = 0.0;
                 snapCapMax = statCapMaxMs; statCapMaxMs = 0.0;
@@ -2066,11 +2151,11 @@ int main(int argc, char** argv) {
             double capAvgMs = snapCapCnt > 0 ? (snapCapSum / (double)snapCapCnt) : 0.0;
             double encAvgMs = snapEnc > 0 ? (snapEncSum / (double)snapEnc) : 0.0;
             ++statsSeq;
-            char buf[896];
+            char buf[960];
             std::snprintf(
                 buf, sizeof(buf),
                 "{\"type\":\"stats\",\"stats_seq\":%llu,\"pipeline\":\"async_4stage_native_udp\",\"nvenc_async\":%s,\"udp_active\":%s,"
-                "\"udp_pkts\":%llu,\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
+                "\"udp_pkts\":%llu,\"fec_group\":%d,\"present_sync_fps\":%.1f,\"fresh_fps\":%.1f,\"rep_fps\":%.1f,\"enc_fps\":%.1f,"
                 "\"cap_ms_avg\":%.2f,\"cap_ms_max\":%.2f,\"enc_ms_avg\":%.2f,\"enc_ms_max\":%.2f,"
                 "\"raw_dropped\":%d,\"out_dropped\":%d,\"idr_req_to_out_ms\":%.2f,\"zero_copy\":%s,"
                 "\"enc_fails\":%d,\"last_enc_err\":\"%s\"}",
@@ -2078,6 +2163,8 @@ int main(int argc, char** argv) {
                 enc.asyncMode ? "true" : "false",
                 g_udp.peerConnected.load() ? "true" : "false",
                 (unsigned long long)udpDelta,
+                g_fec_group_size.load(),
+                snapPSync / dt,
                 snapFresh / dt, snapRep / dt, snapEnc / dt,
                 capAvgMs, snapCapMax, encAvgMs, snapEncMax,
                 snapRawDrop, snapOutDrop, snapIdrMs,

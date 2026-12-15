@@ -100,8 +100,8 @@ def parse_packet(raw, expected_token_prefix):
     return raw[4], raw[HEADER_LEN:]
 
 
-def encode_video_frame_packets(token_prefix, frame_id, is_key, ts_ms, payload_bytes):
-    """Split an Annex-B frame into MTU-safe UDP chunks + 1 XOR parity FEC packet per 6-chunk group."""
+def encode_video_frame_packets(token_prefix, frame_id, is_key, ts_ms, payload_bytes, fec_group_size=FEC_GROUP_SIZE):
+    """Split an Annex-B frame into MTU-safe UDP chunks + adaptive XOR parity FEC packets."""
     if not payload_bytes:
         return []
     total = len(payload_bytes)
@@ -120,9 +120,10 @@ def encode_video_frame_packets(token_prefix, frame_id, is_key, ts_ms, payload_by
         hdr = struct.pack('>IBBBI', frame_id & 0xFFFFFFFF, idx, chunk_cnt, flags, ts_ms & 0xFFFFFFFF)
         out.append(build_packet(PKT_VIDEO_CHUNK, token_prefix, hdr + part))
 
-    # Emit lightweight XOR parity FEC packet for every group (3 chunks on keyframes, 4 chunks on P-frames!)
-    if chunk_cnt >= 2:
-        gsize = 3 if (is_key and chunk_cnt >= 4) else FEC_GROUP_SIZE
+    # Adaptive XOR parity FEC (0=off on lossless LAN, 2..8 chunks per parity group)
+    eff_fec = int(fec_group_size)
+    if eff_fec > 0 and chunk_cnt >= 2:
+        gsize = 3 if (is_key and chunk_cnt >= 4 and eff_fec > 3) else eff_fec
         for g_start in range(0, chunk_cnt, gsize):
             group = chunks[g_start:g_start + gsize]
             g_len = len(group)
@@ -503,7 +504,28 @@ class UdpP2pSession:
                 except ValueError:
                     continue
                 mtype = msg.get('type')
+                if mtype == 'rx_feedback':
+                    if self.target == 'vm:gaming' and self._vm_ctrl_ws is not None:
+                        try:
+                            self._vm_ctrl_ws.send_text(json.dumps(msg))
+                        except Exception:
+                            pass
+                    else:
+                        try:
+                            import stream_runtime as _sr
+                            _sr.record_rx_feedback_for_target(self.target, msg)
+                        except Exception:
+                            pass
+                    continue
                 if mtype == 'room_ping':
+                    # Bug fix: on vm:gaming, forward room_ping all the way to the VM so reported RTT
+                    # measures the TRUE end-to-end Phone <-> Host <-> VM round-trip!
+                    if self.target == 'vm:gaming' and self._vm_ctrl_ws is not None:
+                        try:
+                            self._vm_ctrl_ws.send_text(json.dumps(msg))
+                            continue
+                        except Exception:
+                            pass
                     t1_ms = int(time.monotonic() * 1000.0)
                     t2_ms = int(time.monotonic() * 1000.0)
                     self._send_control_reply({'type': 'room_pong', 't': msg.get('t', 0), 't1': t1_ms, 't2': t2_ms})
@@ -601,6 +623,19 @@ class UdpP2pSession:
             try:
                 vm_ctrl = _VmWsClient(ip, vm.vm_port, f'/ws/stream?{ctrl_qs}', auth_token=tok, is_lan=is_lan, timeout=3.0)
                 self._vm_ctrl_ws = vm_ctrl
+                def _vm_ctrl_rx():
+                    while not self.closed.is_set() and not vm_ctrl.closed:
+                        cop, cpay = vm_ctrl.recv_frame()
+                        if cop == 0:
+                            break
+                        if cop == 0x1 and cpay:
+                            try:
+                                cobj = json.loads(cpay.decode('utf-8', errors='replace'))
+                                if isinstance(cobj, dict) and cobj.get('type') in ('room_pong', 'rumble'):
+                                    self._send_control_reply(cobj)
+                            except ValueError:
+                                pass
+                threading.Thread(target=_vm_ctrl_rx, daemon=True, name='UdpVmCtrlRx').start()
             except OSError:
                 vm_ctrl = None
             drop_until_key = False
@@ -768,6 +803,7 @@ class NativeCppUdpSession:
         self._used_gamepad = False
         self.prefer_lan = bool(cfg.get('prefer_lan') or cfg.get('client_is_lan', False))
         self.bind_port = int(cfg.get('bind_port') or 0)
+        self.bind_ip = str(cfg.get('bind_ip') or '').strip()
         self.lan_ips = _get_local_ipv4s()
         self.local_port = 0
         self.public_ip = ''
@@ -792,6 +828,7 @@ class NativeCppUdpSession:
             on_control=self._on_control,
             on_closed=self._on_udp_closed,
             timeout=2.5,
+            bind_ip=self.bind_ip,
         )
         if not res.get('ok'):
             raise RuntimeError(res.get('error') or 'native_udp_start_failed')
@@ -816,6 +853,13 @@ class NativeCppUdpSession:
         if self.closed.is_set() or not isinstance(msg, dict):
             return
         mtype = msg.get('type')
+        if mtype == 'rx_feedback':
+            try:
+                import stream_runtime as _sr
+                _sr.record_rx_feedback_for_target(self.target, msg)
+            except Exception:
+                pass
+            return
         rm = self.ctrl.gaming()
         if mtype == 'gamepad':
             if self.perms.get('gaming_buddy') or self.perms.get('pc_control') or self.perms.get('admin'):

@@ -225,8 +225,15 @@ class NativeNvencWorker:
         self.bitrate_kbps = kbps
         return self._send_cmd({'cmd': 'bitrate', 'kbps': kbps})
 
+    def reconfigure_fec(self, group_size):
+        """Live Adaptive FEC redundancy control (0=off on lossless LAN, 2..8 chunks per parity packet)."""
+        g = int(group_size)
+        if g != 0:
+            g = max(2, min(8, g))
+        return self._send_cmd({'cmd': 'fec', 'group': g})
+
     def start_native_udp(self, token_hex, punch_targets=None, port=0, is_lan=True,
-                         stream_info='', on_control=None, on_closed=None, timeout=2.5):
+                         stream_info='', on_control=None, on_closed=None, timeout=2.5, bind_ip=''):
         """Activate Complete Native C++ Winsock2 UDP + 64-bit XOR-FEC video delivery (0 Python video frames!)."""
         if self.closed or not self.native_udp:
             return {'ok': False, 'error': 'native_udp_unavailable'}
@@ -240,14 +247,17 @@ class NativeNvencWorker:
             self._on_udp_closed = on_closed
         peers_csv = ','.join(f'{ip}:{int(p)}' for ip, p in (punch_targets or []) if ip and int(p or 0) > 0)
         info_b64 = base64.b64encode((stream_info or '').encode('utf-8')).decode('ascii') if stream_info else ''
-        ok_cmd = self._send_cmd({
+        cmd_obj = {
             'cmd': 'udp_start',
             'token': str(token_hex or ''),
             'port': int(port or 0),
             'lan': 1 if is_lan else 0,
             'peers': peers_csv,
             'info_b64': info_b64,
-        })
+        }
+        if bind_ip:
+            cmd_obj['bind_ip'] = str(bind_ip).strip()
+        ok_cmd = self._send_cmd(cmd_obj)
         if not ok_cmd or not self._udp_ready_ev.wait(timeout=float(timeout)):
             return {'ok': False, 'error': self.udp_error or 'native_udp_timeout'}
         with self._lock:
