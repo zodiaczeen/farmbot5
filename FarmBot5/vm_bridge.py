@@ -614,13 +614,24 @@ class VmGamingBridge:
 
     @staticmethod
     def _is_save_file_included(filename, size_bytes):
-        """Include real save files AND matching .bak recovery files; exclude internal temp/log/backup files."""
+        """Include real save files AND matching .bak recovery files; exclude temp/log/backup and per-machine graphics configs."""
         low = str(filename or '').lower()
+        base = os.path.basename(low)
         if size_bytes >= 41943040:
             return False
         if low.endswith('.farmbot_backup') or low.endswith('.log') or low.endswith('.tmp'):
             return False
         if '.fb_tmp_' in low or '.fb_in_' in low or '.vm_incoming' in low:
+            return False
+        # Per-machine graphics/display settings naturally diverge between Host and Gaming VM
+        # and must never trigger a 409 save-progress conflict or overwrite VM display tuning.
+        if base in (
+            'graphicsconfig.xml',
+            'gameusersettings.ini',
+            'displaysettings.xml',
+            'videoconfig.txt',
+            'graphics.ini',
+        ):
             return False
         return True
 
@@ -1044,6 +1055,8 @@ class VmGamingBridge:
             v_sha = str(gf.get('sha256') or '').upper()
             sp = spec_by_id.get(rid)
             if not sp or not rel or not v_full or not v_sha:
+                continue
+            if not self._is_save_file_included(rel, int(gf.get('size') or 0)):
                 continue
 
             mkey = self._save_manifest_key(rid, rel)

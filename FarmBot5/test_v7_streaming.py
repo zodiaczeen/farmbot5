@@ -395,14 +395,14 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 801)
-        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha2')
+        self.assertEqual(host.APK_VERSION_CODE, 802)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha3')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="801"', manifest)
-        self.assertIn('android:versionName="8.0.0-alpha2"', manifest)
+        self.assertIn('android:versionCode="802"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha3"', manifest)
         self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=8.0.0-alpha2', iss)
+        self.assertIn('AppVersion=8.0.0-alpha3', iss)
 
 
 class TestV8MidnightVioletUiRedesign(unittest.TestCase):
@@ -553,6 +553,11 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
         self.assertFalse(vm_bridge.VmGamingBridge._is_vm_ip_on_host_lan('172.25.37.86', ['172.25.32.1', '192.168.1.50']))
         self.assertFalse(vm_bridge.VmGamingBridge._is_vm_ip_on_host_lan('10.0.0.5', ['192.168.1.50']))
         self.assertTrue(vm_bridge.VmGamingBridge._is_vm_ip_on_host_lan('192.168.1.99', ['192.168.1.50']))
+        # 4. Per-machine graphics configs must never cause a 409 save conflict while real saves + .bak stay included
+        self.assertFalse(vm_bridge.VmGamingBridge._is_save_file_included('GraphicsConfig.xml', 2562))
+        self.assertFalse(vm_bridge.VmGamingBridge._is_save_file_included('GameUserSettings.ini', 1024))
+        self.assertTrue(vm_bridge.VmGamingBridge._is_save_file_included('ER0000.sl2', 28967888))
+        self.assertTrue(vm_bridge.VmGamingBridge._is_save_file_included('ER0000.sl2.bak', 28967888))
 
 
 if __name__ == '__main__':
