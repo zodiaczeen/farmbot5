@@ -670,7 +670,8 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
             if _agent_orch is not None:
                 try:
                     _agent_orch.ram.ingest_guest_ram(sys_res['ram_pct'], sys_res['ram_avail_mb'])
-                    rx_fb = abr._fresh_rx_feedback() or {}
+                    _rx_pair = abr._fresh_rx_feedback()
+                    rx_fb = (_rx_pair[0] if isinstance(_rx_pair, tuple) else _rx_pair) or {}
                     net_dec = _agent_orch.net.observe(
                         target,
                         rtt_ms=rx_fb.get('rtt_ms', 0.0),
