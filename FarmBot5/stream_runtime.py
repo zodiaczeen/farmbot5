@@ -670,16 +670,16 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
             if _agent_orch is not None:
                 try:
                     _agent_orch.ram.ingest_guest_ram(sys_res['ram_pct'], sys_res['ram_avail_mb'])
-                    rx_fb = getattr(abr, '_rx_fb', None) or {}
+                    rx_fb = abr._fresh_rx_feedback() or {}
                     net_dec = _agent_orch.net.observe(
                         target,
                         rtt_ms=rx_fb.get('rtt_ms', 0.0),
                         loss_pct=rx_fb.get('loss_pct', 0.0),
                         jitter_ms=rx_fb.get('jitter_ms', 0.0),
-                        fec_recovered=rx_fb.get('fec_recovered', 0),
+                        fec_recovered=rx_fb.get('fec_rec', rx_fb.get('fec_recovered', 0)),
                         send_ms=eff_ms,
-                        queue_age_ms=rx_fb.get('queue_age_ms', 0.0),
-                        late_frames=rx_fb.get('late_frames', 0),
+                        queue_age_ms=rx_fb.get('q_age_ms', rx_fb.get('queue_age_ms', 0.0)),
+                        late_frames=rx_fb.get('late', rx_fb.get('late_frames', 0)),
                         base_kbps=kbps,
                         is_lan=is_lan,
                     )

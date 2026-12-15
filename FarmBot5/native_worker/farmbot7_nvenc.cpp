@@ -1494,8 +1494,10 @@ struct NativeUdpTransport {
                 dgram[25] = (uint8_t)(lenXor & 0xFF);
                 dgram[26] = (uint8_t)chunkCnt;
                 std::memcpy(dgram + 27, parity, maxLen);
-                send_raw_to(dgram, 27 + maxLen, dst);
+                size_t fecLen = 27 + maxLen;
+                send_raw_to(dgram, fecLen, dst);
                 ++udpPacketsSent;
+                pace_wait(fecLen);
             }
         }
         return true;

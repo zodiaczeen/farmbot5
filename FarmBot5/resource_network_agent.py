@@ -163,27 +163,28 @@ def _list_windows_processes():
     return out
 
 
-def _soft_trim_and_eco_pid(pid, apply_trim=True, apply_eco=True):
-    """Apply Windows 11 EcoQoS and/or a one-shot working-set soft-trim to a background PID."""
+def _soft_trim_and_eco_pid(pid, apply_trim=True, apply_eco=True, restore_eco=False):
+    """Apply (or restore) Windows 11 EcoQoS and/or a one-shot working-set soft-trim to a background PID."""
     if os.name != 'nt' or pid <= 4 or pid == os.getpid():
         return False
     PROCESS_SET_QUOTA = 0x0100
     PROCESS_SET_INFORMATION = 0x0200
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    flags = PROCESS_QUERY_LIMITED_INFORMATION | (PROCESS_SET_QUOTA if apply_trim else 0) | (PROCESS_SET_INFORMATION if apply_eco else 0)
+    need_info = apply_eco or restore_eco
+    flags = PROCESS_QUERY_LIMITED_INFORMATION | (PROCESS_SET_QUOTA if apply_trim else 0) | (PROCESS_SET_INFORMATION if need_info else 0)
     h = ctypes.windll.kernel32.OpenProcess(flags, False, int(pid))
     if not h:
         return False
     did = False
     try:
-        if apply_eco:
+        if need_info:
             class _PT_STATE(ctypes.Structure):
                 _fields_ = [
                     ('Version', wintypes.ULONG),
                     ('ControlMask', wintypes.ULONG),
                     ('StateMask', wintypes.ULONG),
                 ]
-            st = _PT_STATE(1, 0x1, 0x1)  # PROCESS_POWER_THROTTLING_EXECUTION_SPEED (EcoQoS)
+            st = _PT_STATE(1, 0x1, 0x0 if restore_eco else 0x1)
             if ctypes.windll.kernel32.SetProcessInformation(h, 4, ctypes.byref(st), ctypes.sizeof(st)):
                 did = True
         if apply_trim:
@@ -218,8 +219,8 @@ class RamManagerAgent:
         self._vm_ram_pct = 0.0
         self._vm_avail_mb = 0
         self._vm_last_ts = 0.0
-        self._pressure_state = 'normal'  # normal | elevated | critical
-        self._last_reclaim_ts = 0.0
+        self._pressure_state = self._evaluate_pressure(self._host_stats, 0.0, 0, False)
+        self._last_reclaim_ts = -1e9
         self._last_reclaimed_mb = 0.0
         self._eco_parked_pids = set()
         self._guest_optimized_gen = -1
@@ -402,6 +403,17 @@ class RamManagerAgent:
                     if parked > 0:
                         with self._lock:
                             self._log_action('pressure_eco_park', f'state={next_state}, eco_parked={parked} bg procs')
+                elif next_state == 'normal' and prev_state != 'normal' and os.name == 'nt':
+                    with self._lock:
+                        to_restore = list(self._eco_parked_pids)
+                        self._eco_parked_pids.clear()
+                    restored = 0
+                    for pid in to_restore:
+                        if _soft_trim_and_eco_pid(pid, apply_trim=False, apply_eco=False, restore_eco=True):
+                            restored += 1
+                    if restored > 0:
+                        with self._lock:
+                            self._log_action('pressure_eco_restore', f'restored={restored} bg procs')
             except Exception:
                 pass
 
