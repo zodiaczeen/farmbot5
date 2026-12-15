@@ -230,7 +230,7 @@ class TestPhase2AsyncNativeEngine(unittest.TestCase):
         for _ in range(6):
             abr.ingest_receiver_feedback({'loss_pct': 0.0, 'fec_rec': 0, 'jitter_ms': 1.2, 'q_age_ms': 1.5, 'ren_fps': 60, 'late': 0, 'rtt_ms': 5.0})
             abr.evaluate(eff_send_ms=2.0, enc_fps=60.0)
-        self.assertEqual(abr.recommended_fec_group(), 0)
+        self.assertEqual(abr.recommended_fec_group(), 6)
         # 2. Sudden receiver packet loss on UDP (even while local send_ms=2ms looks fast!) -> steps bitrate down + tightens FEC to group=2
         abr.ingest_receiver_feedback({'loss_pct': 4.5, 'fec_rec': 5, 'jitter_ms': 18.0, 'q_age_ms': 40.0, 'ren_fps': 48, 'late': 6, 'rtt_ms': 45.0})
         kb, reason = abr.evaluate(eff_send_ms=2.0, enc_fps=59.0)
@@ -602,11 +602,11 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
             orch.net.register_flow('monitor:0', base_kbps=10000, is_lan=True, worker=fake_wk)
             fake_wk.set_udp_pacing.assert_called_with(12500)
 
-            # Prime baseline min_rtt ~ 3ms
+            # Prime baseline min_rtt ~ 3ms (always keeps light 1-in-6 Wi-Fi FEC shield)
             for _ in range(4):
                 d = orch.net.observe('monitor:0', rtt_ms=3.0, loss_pct=0.0, jitter_ms=1.5)
             self.assertEqual(d['state'], 'steady')
-            self.assertEqual(d['fec_group'], 0)
+            self.assertEqual(d['fec_group'], 6)
 
             # Sustained queuing delay + Wi-Fi packet loss -> reduces bitrate, tightens pacing, enables proactive FEC
             for rtt in (25.0, 48.0, 75.0, 95.0):

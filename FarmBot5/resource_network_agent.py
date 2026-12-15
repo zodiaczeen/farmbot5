@@ -560,15 +560,13 @@ class _FlowState:
         pace_mult = 1.15 if self.state in ('queuing', 'congested') else 1.25
         self.pacing_kbps = max(self.min_kbps, int(round(self.target_kbps * pace_mult)))
 
-        # 5. Proactive Adaptive XOR-FEC (absorbs Wi-Fi drops before decoder freezes / WS fallback!)
+        # 5. Proactive Adaptive XOR-FEC (always keeps light 1-in-6 Wi-Fi shield so single drops recover in 0ms!)
         if self.loss_ewma >= 3.0 or loss >= 6.0:
             self.fec_group = 2  # 50% redundancy (1 parity per 2 data)
         elif self.loss_ewma >= 1.0 or self.fec_recov_ewma >= 2.0 or self.jitter_ewma >= 15.0:
             self.fec_group = 4  # 25% redundancy
-        elif self.loss_ewma >= 0.25 or self.fec_recov_ewma >= 0.5 or self.jitter_ewma >= 12.0 or self.qdelay_ms >= 18.0 or not self.is_lan:
-            self.fec_group = 6  # ~17% light Wi-Fi shield
         else:
-            self.fec_group = 0
+            self.fec_group = 6  # ~17% always-on light Wi-Fi shield (eliminates 150-180ms single-drop NACK stalls)
 
         return {
             'target_kbps': self.target_kbps,

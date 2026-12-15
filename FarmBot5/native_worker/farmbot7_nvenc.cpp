@@ -690,12 +690,15 @@ struct CapturePipeline {
     // Grab latest desktop texture onto rtxDev target slot (returns: 1=fresh, 0=repeat/skipped, -1=need_reattach)
     int grab_to_rtx(ID3D11Device* rtxDev, ID3D11DeviceContext* rtxCtx, GpuScaler& scaler,
                     ID3D11Texture2D* nvencDst, int dstW, int dstH, UINT timeoutMs,
-                    int64_t* outPresentUs = nullptr, bool copyOnRepeat = true) {
+                    int64_t* outPresentUs = nullptr, bool copyOnRepeat = true,
+                    int64_t* outCopyUs = nullptr) {
         if (outPresentUs) *outPresentUs = 0;
+        if (outCopyUs) *outCopyUs = 0;
         if (!dupl) return -1;
         ComPtr<IDXGIResource> res;
         DXGI_OUTDUPL_FRAME_INFO fi{};
         HRESULT hr = dupl->AcquireNextFrame(timeoutMs, &fi, &res);
+        int64_t tCopyStart = now_us();
         bool fresh = false;
         if (hr == S_OK) {
             ComPtr<ID3D11Texture2D> frameTex;
@@ -756,6 +759,7 @@ struct CapturePipeline {
                 scaler.blit(rtxDev, rtxCtx, rtxUploadTex.Get(), nvencDst, dstW, dstH);
             }
         }
+        if (outCopyUs) *outCopyUs = std::max<int64_t>(0, now_us() - tCopyStart);
         return fresh ? 1 : 0;
     }
 };
@@ -1819,16 +1823,42 @@ int main(int argc, char** argv) {
     const int64_t periodUs = 1000000LL / (fps > 0 ? fps : 60);
 
     // Stage 3: Native C++ Network Sender Thread (Winsock2 UDP + 64-bit XOR-FEC, or stdout WS fallback)
+    // Smooths output spacing when small repeat frames finish NVENC faster than large fresh frames,
+    // preventing 3ms/30ms frame bunching without adding latency to keyframes or queued bursts!
     std::thread netThread([&]() {
+        HANDLE netTimer = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (!netTimer) netTimer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        int64_t lastSendStartUs = 0;
         while (true) {
             EncodedAuPacket pkt;
+            bool queueEmptyAfter = true;
             {
                 std::unique_lock<std::mutex> lk(outMtx);
                 outCv.wait(lk, [&]() { return !outQueue.empty() || g_stop.load(); });
                 if (g_stop.load()) break;
                 pkt = std::move(outQueue.front());
                 outQueue.pop_front();
+                queueEmptyAfter = outQueue.empty();
             }
+            bool pktFresh = ((pkt.flags & 2) != 0);
+            if (!pkt.isKey && queueEmptyAfter && lastSendStartUs > 0) {
+                // Hold tiny fast-encoded repeat frames (and ultra-early frames) so wire spacing stays ~16.7ms
+                int64_t minGapUs = pktFresh ? (periodUs - 4500LL) : (periodUs - 1500LL);
+                int64_t elapsedUs = now_us() - lastSendStartUs;
+                int64_t holdUs = minGapUs - elapsedUs;
+                if (holdUs > 1000LL && holdUs <= 13000LL) {
+                    if (netTimer) {
+                        LARGE_INTEGER due{};
+                        due.QuadPart = -holdUs * 10LL;
+                        if (SetWaitableTimer(netTimer, &due, 0, nullptr, nullptr, FALSE)) {
+                            WaitForSingleObject(netTimer, 20);
+                        }
+                    } else {
+                        Sleep((DWORD)(holdUs / 1000));
+                    }
+                }
+            }
+            lastSendStartUs = now_us();
             if (g_udp.peerConnected.load()) {
                 // Complete Native C++ Video Delivery: 0 bytes cross Python stdout pipe!
                 g_udp.send_au(pkt.data.data(), pkt.data.size(), pkt.isKey, pkt.ptsMs);
@@ -1842,6 +1872,7 @@ int main(int argc, char** argv) {
             }
             release_au_buf(std::move(pkt.data));
         }
+        if (netTimer) CloseHandle(netTimer);
     });
 
     // Stage 2b: Dedicated Overlapped NVENC Completion & Bitstream Lock Thread
@@ -2010,10 +2041,11 @@ int main(int argc, char** argv) {
                 : (UINT)std::max<int64_t>(1, std::min<int64_t>(14, remUs / 1000LL));
             int64_t presentUs = 0;
 
+            int64_t copyUs = 0;
             int64_t tc0 = now_us();
             int grabRes = useWgcWin
                 ? wgcCap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height)
-                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, dxgiTimeoutMs, &presentUs, /*copyOnRepeat=*/false);
+                : cap.grab_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height, dxgiTimeoutMs, &presentUs, /*copyOnRepeat=*/false, &copyUs);
             int64_t tc1 = now_us();
 
             if (grabRes < 0) {
@@ -2066,15 +2098,20 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (!isFresh && !useWgcWin) {
+                int64_t tr0 = now_us();
                 cap.copy_last_to_rtx(rtxDev.Get(), rtxCtx.Get(), scaler, enc.ringTex[writeSlot].Get(), width, height);
+                copyUs = std::max<int64_t>(0, now_us() - tr0);
             }
 
+            int64_t tf0 = now_us();
             rtxCtx->Flush();
+            int64_t flushUs = std::max<int64_t>(0, now_us() - tf0);
+            int64_t realCapUs = useWgcWin ? std::max<int64_t>(0, tc1 - tc0) : (copyUs + flushUs);
             lastCapSlot = writeSlot;
             lastEmitUs = tc1;
 
             bool presentSynced = (isFresh && presentUs > 0 && std::abs(tc1 - presentUs) < periodUs * 2);
-            double capMs = (double)(tc1 - tc0) / 1000.0;
+            double capMs = (double)realCapUs / 1000.0;
             uint32_t ptsMs = (uint32_t)((tc1 - tStartUs) / 1000LL);
             if (ptsMs <= lastPtsMs && lastPtsMs > 0) ptsMs = lastPtsMs + 1;
             lastPtsMs = ptsMs;
@@ -2087,7 +2124,7 @@ int main(int argc, char** argv) {
                 }
                 slotMeta[writeSlot].valid = true;
                 slotMeta[writeSlot].isFresh = isFresh;
-                slotMeta[writeSlot].capUs = tc1 - tc0;
+                slotMeta[writeSlot].capUs = realCapUs;
                 slotMeta[writeSlot].ptsMs = ptsMs;
                 latestSlot = writeSlot;
             }

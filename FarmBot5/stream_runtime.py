@@ -449,7 +449,9 @@ class AdaptiveBitrateController:
             else:
                 self.fec_clean_ticks += 1
                 if self.fec_clean_ticks >= 6:
-                    self.fec_group = 0 if self.is_lan else 6
+                    # Always keep an ultra-light 1-in-6 XOR-FEC Wi-Fi shield (~16% parity) on LAN too,
+                    # so single dropped Wi-Fi UDP packets recover in 0ms instead of 150-180ms NACK+IDR stalls!
+                    self.fec_group = 6
 
         # NOTE: Do NOT treat rx_late (Android frame interval > 20.7ms on a 60Hz display) as network congestion!
         # A 35-45 FPS game (e.g. Elden Ring) naturally produces 22-28ms intervals, which made rx_late=35/s
