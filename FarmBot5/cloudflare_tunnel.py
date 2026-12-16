@@ -503,9 +503,10 @@ class CloudflareTunnelManager:
                 fail_streak = self._publish_fail_streak
             need_publish = False
             if not pub_ok:
-                # Wait at least 8s after tunnel connection registration before probing DNS
+                # Wait at least 8s after tunnel connection registration (or 12s after start) before first DNS probe
                 reg_at = self._conn_registered_at
-                if self._quick_pending and (reg_at <= 0.0 or (now_m - reg_at) < 8.0):
+                too_soon = (reg_at > 0.0 and (now_m - reg_at) < 8.0) or (reg_at <= 0.0 and (now_w - started_at) < 12.0)
+                if self._quick_pending and too_soon:
                     need_publish = False
                 else:
                     retry_wait = 6.0 if self._quick_pending else min(60.0, 15.0 * max(1, fail_streak))

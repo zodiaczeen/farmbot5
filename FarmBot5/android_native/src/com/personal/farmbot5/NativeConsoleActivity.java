@@ -818,6 +818,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         if (!audioEnabled) audioBtnRef.setText("PC");
         hudBar.addView(audioBtnRef);
 
+        currentRouteMode = getSharedPreferences("farmbot5_prefs", MODE_PRIVATE).getString("route_mode", "auto");
+        quickRoute = hudBtn(routeModeShortLabel(currentRouteMode), Color.parseColor("#242D40"));
+        quickRoute.setOnClickListener(v -> openRoutePickerDialog());
+        hudBar.addView(quickRoute);
+
         copyBtnRef = hudBtn("Copy→Phone", Color.parseColor("#1D4E4A"));
         copyBtnRef.setOnClickListener(v -> triggerCopyFromPc());
         Button pastePcBtn = hudBtn("Paste→PC", Color.parseColor("#1E3A5F"));
@@ -1042,7 +1047,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             dp(30), dp(86), Gravity.START | Gravity.CENTER_VERTICAL);
         hlp.leftMargin = dp(4);
         root.addView(leftEdgeHandle, hlp);
-        if (gamingMode) buildQuickBar(root, bQual);
+        // Clean full-screen gameplay: no permanent top-center FPS bar; all controls live inside the collapsible left-edge drawer.
 
         // Exclude strictly <= 160dp vertical strip on left edge (Android 10+ caps exclusion at 200dp total!)
         if (Build.VERSION.SDK_INT >= 29) {

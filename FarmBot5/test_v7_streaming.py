@@ -402,14 +402,14 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 808)
-        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha9')
+        self.assertEqual(host.APK_VERSION_CODE, 809)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha10')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="808"', manifest)
-        self.assertIn('android:versionName="8.0.0-alpha9"', manifest)
+        self.assertIn('android:versionCode="809"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha10"', manifest)
         self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=8.0.0-alpha9', iss)
+        self.assertIn('AppVersion=8.0.0-alpha10', iss)
 
 
 class TestV8MidnightVioletUiRedesign(unittest.TestCase):
@@ -975,6 +975,13 @@ class CloudflareTurnTests(unittest.TestCase):
         self.assertNotIn('BiometricManager', main_java)
         self.assertIn('downloadAndOpenReport', main_java)
         self.assertIn('/api/session-reports/master-pdf', main_java)
+        # VM runtime sync MUST include session_report.py & report_book.py so guest /ws/stream never crashes with AttributeError
+        vmb = (HERE / 'vm_bridge.py').read_text(encoding='utf-8')
+        for mod in ('session_report.py', 'report_book.py', 'telemetry_journal.py'):
+            self.assertIn(mod, vmb)
+        # No permanent floating top-center FPS bar cluttering gameplay
+        nca = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'NativeConsoleActivity.java').read_text(encoding='utf-8')
+        self.assertNotIn('if (gamingMode) buildQuickBar(root, bQual);', nca)
 
         # 2. Master PDF route & UI button wired cleanly
         host_src = (HERE / 'host.py').read_text(encoding='utf-8')

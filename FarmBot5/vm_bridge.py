@@ -164,6 +164,11 @@ class VmGamingBridge:
         pairs = [
             (base_dir / 'bin' / 'farmbot7_nvenc.exe', r'C:\FarmBot5\bin\farmbot7_nvenc.exe', False),
             (base_dir / 'host.py', r'C:\FarmBot5\host.py', True),
+            (base_dir / 'session_report.py', r'C:\FarmBot5\session_report.py', True),
+            (base_dir / 'report_book.py', r'C:\FarmBot5\report_book.py', True),
+            (base_dir / 'telemetry_journal.py', r'C:\FarmBot5\telemetry_journal.py', True),
+            (base_dir / 'cloudflare_tunnel.py', r'C:\FarmBot5\cloudflare_tunnel.py', True),
+            (base_dir / 'mini_qr.py', r'C:\FarmBot5\mini_qr.py', True),
             (base_dir / 'udp_p2p.py', r'C:\FarmBot5\udp_p2p.py', True),
             (base_dir / 'native_nvenc_encoder.py', r'C:\FarmBot5\native_nvenc_encoder.py', True),
             (base_dir / 'cloudflare_turn.py', r'C:\FarmBot5\cloudflare_turn.py', True),
