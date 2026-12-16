@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 807
-APK_VERSION_NAME = '8.0.0-alpha8'
+APK_VERSION_CODE = 808
+APK_VERSION_NAME = '8.0.0-alpha9'
 _WOL_CACHE = None
 
 
@@ -4498,7 +4498,7 @@ class Handler(BaseHTTPRequestHandler):
                     '/api/status', '/api/screens', '/api/preview', '/api/emulator-stream',
                     '/api/desktop', '/api/desktop-stream', '/api/session', '/api/chart',
                     '/api/session-reports', '/api/session-reports/latest', '/api/session-reports/file',
-                    '/api/session-reports/diagnostic', '/api/session-reports/bundle',
+                    '/api/session-reports/diagnostic', '/api/session-reports/bundle', '/api/session-reports/master-pdf',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
                     '/api/gaming/room', '/api/gaming/icon', '/api/gaming/vdd-status', '/api/gaming/vm-status',
                     '/api/ice-servers', '/api/network/latency', '/api/network/route',
@@ -4588,6 +4588,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/session-reports/export':
                 filename, content, mime = c.session_reports().export_session(
                     q.get('name', [''])[0], q.get('format', ['pdf'])[0])
+                self.send(200, content, mime, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+                return
+            if path == '/api/session-reports/master-pdf':
+                filename, content, mime = c.session_reports().export_master_pdf()
                 self.send(200, content, mime, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
                 return
             if path == '/api/session-reports/bundle':

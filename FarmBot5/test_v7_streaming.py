@@ -402,14 +402,14 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 807)
-        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha8')
+        self.assertEqual(host.APK_VERSION_CODE, 808)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha9')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="807"', manifest)
-        self.assertIn('android:versionName="8.0.0-alpha8"', manifest)
+        self.assertIn('android:versionCode="808"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha9"', manifest)
         self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=8.0.0-alpha8', iss)
+        self.assertIn('AppVersion=8.0.0-alpha9', iss)
 
 
 class TestV8MidnightVioletUiRedesign(unittest.TestCase):
@@ -963,6 +963,78 @@ class CloudflareTurnTests(unittest.TestCase):
         main_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'MainActivity.java').read_text(encoding='utf-8')
         self.assertIn('switchToVerifiedSamePcUrl', main_java)
         self.assertIn('FarmBotApi.discoverLanHost', main_java)
+
+    def test_biometric_removed_and_master_pdf_book(self):
+        import report_book
+
+        # 1. Biometric / fingerprint lock is completely removed from APK
+        manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
+        self.assertNotIn('USE_BIOMETRIC', manifest)
+        main_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'MainActivity.java').read_text(encoding='utf-8')
+        self.assertNotIn('BiometricPrompt', main_java)
+        self.assertNotIn('BiometricManager', main_java)
+        self.assertIn('downloadAndOpenReport', main_java)
+        self.assertIn('/api/session-reports/master-pdf', main_java)
+
+        # 2. Master PDF route & UI button wired cleanly
+        host_src = (HERE / 'host.py').read_text(encoding='utf-8')
+        self.assertIn('/api/session-reports/master-pdf', host_src)
+        self.assertIn('export_master_pdf', host_src)
+        app_js = (HERE / 'web' / 'app.js').read_text(encoding='utf-8')
+        self.assertIn('repMasterPdfBtn', app_js)
+        self.assertIn('downloadAndOpenReport', app_js)
+
+        # 3. MasterBook generates valid multi-page vector PDF with all requested sections
+        sample_records = [
+            {
+                'build': '8.0.0-alpha8', 'timestamp': '2026-12-16 19:00:00', 'saved_at': 1700000100,
+                'source': 'android', 'duration_sec': 185.0, 'session_id': 'run_best', 'game_name': 'Elden Ring',
+                'intended': {'target': 'vm:gaming', 'fps': 60, 'quality': '1080u'},
+                'actual': {
+                    'fps_avg': 59.4, 'input_ack_avg_ms': 4.7, 'input_ack_max_ms': 14.0, 'jitter_avg_ms': 2.1,
+                    'freezes': 0, 'frames': 10980, 'transport': 'udp-lan', 'link': 'lan',
+                    'backend': 'nvenc_async', 'codec': 'hevc', 'frame_interval_avg_ms': 16.8,
+                    'frame_interval_max_ms': 28.0,
+                    'route_candidates': [{'label': 'LAN UDP', 'rtt_ms': 4.7, 'selected': True}],
+                },
+                'host_metrics': {'enc_fps_avg': 59.8, 'fresh_cap_fps_avg': 56.2, 'repeat_fps_avg': 3.6, 'ws_send_ms_max_session': 3.1, 'bitrate_kbps': 8000},
+                'client_timeline': [
+                    {'t': 10, 'fps': 59.5, 'pkt_max_ms': 18, 'dec_max_ms': 18, 'ren_max_ms': 18, 'frz': 0},
+                    {'t': 70, 'fps': 59.2, 'pkt_max_ms': 20, 'dec_max_ms': 19, 'ren_max_ms': 19, 'frz': 0},
+                    {'t': 130, 'fps': 59.4, 'pkt_max_ms': 19, 'dec_max_ms': 18, 'ren_max_ms': 19, 'frz': 0},
+                ],
+                'host_timeline': [
+                    {'t': 10, 'fresh': 56, 'rep': 4, 'enc': 60, 'cap_max': 4, 'enc_max': 5, 'ws_max': 3, 'ovf': 0, 'kbps': 8000, 'cpu': 45, 'ram': 62, 'ram_mb': 6100},
+                    {'t': 70, 'fresh': 57, 'rep': 3, 'enc': 60, 'cap_max': 5, 'enc_max': 6, 'ws_max': 3, 'ovf': 0, 'kbps': 8000, 'cpu': 47, 'ram': 63, 'ram_mb': 5980},
+                    {'t': 130, 'fresh': 55, 'rep': 5, 'enc': 60, 'cap_max': 4, 'enc_max': 5, 'ws_max': 2, 'ovf': 0, 'kbps': 8000, 'cpu': 46, 'ram': 63, 'ram_mb': 5950},
+                ],
+                'verdicts': ['OK: Smooth 59.4 FPS over udp-lan (4.7 ms RTT)'],
+                'anomalies': ['[19:01:10] Minor 28 ms decode spike'],
+            },
+            {
+                'build': '8.0.0-alpha6', 'timestamp': '2026-12-15 18:00:00', 'saved_at': 1700000000,
+                'source': 'android', 'duration_sec': 120.0, 'session_id': 'run_older', 'game_name': 'Elden Ring',
+                'intended': {'target': 'vm:gaming', 'fps': 60},
+                'actual': {'fps_avg': 46.2, 'input_ack_avg_ms': 87.5, 'jitter_avg_ms': 14.2, 'freezes': 8, 'frames': 5540, 'transport': 'ws-cloudflare', 'link': 'wan', 'backend': 'nvenc_async', 'codec': 'h264'},
+                'verdicts': ['HIGH JITTER on ws-cloudflare'],
+            },
+            {
+                'build': '8.0.0-alpha8', 'timestamp': '2026-12-16 18:55:00', 'saved_at': 1700000050,
+                'source': 'android', 'duration_sec': 1.6, 'session_id': 'run_zero',
+                'intended': {'target': 'vm:gaming', 'fps': 60},
+                'actual': {'fps_avg': 0, 'frames': 0, 'transport': 'websocket', 'link': 'lan'},
+                'verdicts': ['NO MEASUREMENTS: no displayed frames or timing samples were recorded'],
+            },
+        ]
+        book = report_book.MasterBook(sample_records)
+        pdf = book.pdf()
+        txt = book.text()
+        self.assertTrue(pdf.startswith(b'%PDF-1.4'))
+        self.assertGreaterEqual(len(book.pages), 20)
+        for expected in ('All-Sessions Performance Book', 'Best update vs Last update', 'Engine & transport comparison',
+                         'What changed in each update', 'Failed & 0-frame attempts', 'Every-minute telemetry',
+                         'Verdicts, route probes & anomalies'):
+            self.assertIn(expected, txt)
 
 
 if __name__ == '__main__':

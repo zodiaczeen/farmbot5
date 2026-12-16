@@ -3326,7 +3326,14 @@ async function refreshSessionReportsPanel() {
     });
     const res = await api('/api/session-reports?' + qs.toString());
     const items = res?.reports || [];
-    const controlsHtml = `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
+    const masterBannerHtml = resourceAdmin() ? `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 14px;margin-bottom:10px;background:linear-gradient(135deg,rgba(185,166,255,0.16),rgba(105,224,182,0.08));border:1px solid var(--accent);border-radius:12px;">
+      <div style="min-width:0;flex:1;">
+        <strong style="font-size:14px;">📕 Master Session Report Book (All Sessions · PDF)</strong>
+        <div class="small-note" style="margin-top:2px;">One ~25–30 page formatted book: Best vs Last Update, Engine &amp; Transport charts, Changelog, Every-Minute breakdown, Failure audit &amp; full graphs.</div>
+      </div>
+      <button type="button" class="primary" id="repMasterPdfBtn" style="white-space:nowrap;">Download Master PDF</button>
+    </div>` : '';
+    const controlsHtml = masterBannerHtml + `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">
       <select id="repFilterTarget" style="width:auto;padding:4px 8px;font-size:12px;">
         <option value="" ${_reportFilterTarget === '' ? 'selected' : ''}>All Targets</option>
         <option value="vm:gaming" ${_reportFilterTarget === 'vm:gaming' ? 'selected' : ''}>Gaming VM</option>
@@ -3362,8 +3369,8 @@ async function refreshSessionReportsPanel() {
               <div class="tag ${cls}" style="margin-top:3px;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.summary || 'Saved')}</div>
             </div>
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
-              ${resourceAdmin() ? (it.has_data ? ['pdf','txt','json'] : ['txt']).map(fmt =>
-                `<button type="button" class="${fmt === 'pdf' ? 'primary' : 'secondary'} small-btn" data-export="${fmt}" data-report="${esc(it.file)}">${fmt === 'pdf' ? 'Save PDF' : fmt.toUpperCase()}</button>`).join('') : ''}
+              ${resourceAdmin() ? (it.has_data && (it.fps > 0 || it.duration_sec >= 20) ? ['pdf','txt','json'] : (it.has_data ? ['txt','json'] : ['txt'])).map(fmt =>
+                `<button type="button" class="secondary small-btn" data-export="${fmt}" data-report="${esc(it.file)}">${fmt.toUpperCase()}</button>`).join('') : ''}
               <button type="button" class="secondary small-btn" data-view-report="${esc(it.file)}">View</button>
               <button type="button" class="secondary small-btn" data-copy-report="${esc(it.file)}">Copy</button>
               <button type="button" class="secondary small-btn" data-share-diag="${esc(it.file)}">Share diagnostic report</button>
@@ -3376,6 +3383,36 @@ async function refreshSessionReportsPanel() {
         </div>`;
       }).join('');
     }
+    listEl.querySelector('#repMasterPdfBtn')?.addEventListener('click', async (e) => {
+      const btn = e.currentTarget;
+      btn.disabled = true;
+      const origTxt = btn.textContent;
+      btn.textContent = 'Building Master PDF...';
+      try {
+        const relUrl = '/api/session-reports/master-pdf';
+        if (typeof window.FarmBotNative?.downloadAndOpenReport === 'function') {
+          window.FarmBotNative.downloadAndOpenReport(relUrl, 'FarmBot-Master-Report.pdf');
+          msg('Downloading & opening Master PDF...');
+          return;
+        }
+        const res = await fetch(relUrl, { cache: 'no-store' });
+        const cd = res.headers.get('Content-Disposition') || '';
+        if (!res.ok || !cd.includes('attachment')) throw new Error('Check admin access and host version.');
+        const a = document.createElement('a');
+        a.download = cd.match(/filename="([^"]+)"/)?.[1] || 'FarmBot-Master-Report.pdf';
+        a.href = URL.createObjectURL(await res.blob());
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        msg('Master PDF downloaded!');
+      } catch (err) {
+        msg('Master PDF failed: ' + err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = origTxt;
+      }
+    });
     listEl.querySelector('#repFilterTarget')?.addEventListener('change', (e) => {
       _reportFilterTarget = e.target.value;
       refreshSessionReportsPanel();
@@ -3425,7 +3462,13 @@ async function refreshSessionReportsPanel() {
         btn.disabled = true;
         try {
           const params = new URLSearchParams({ name: btn.dataset.report, format: fmt });
-          const res = await fetch('/api/session-reports/export?' + params, { cache: 'no-store' });
+          const relUrl = '/api/session-reports/export?' + params;
+          if (typeof window.FarmBotNative?.downloadAndOpenReport === 'function') {
+            const stem = String(btn.dataset.report || 'FarmBot-session').replace(/\.(txt|json)$/i, '');
+            window.FarmBotNative.downloadAndOpenReport(relUrl, `${stem}.${fmt}`);
+            return;
+          }
+          const res = await fetch(relUrl, { cache: 'no-store' });
           const cd = res.headers.get('Content-Disposition') || '';
           if (!res.ok || !cd.includes('attachment')) throw new Error('Check admin access and host version, then refresh reports.');
           const a = document.createElement('a');

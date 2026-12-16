@@ -15,8 +15,6 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
-import android.hardware.biometrics.BiometricManager;
-import android.hardware.biometrics.BiometricPrompt;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -24,7 +22,6 @@ import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.CancellationSignal;
 import android.os.Environment;
 import android.provider.Settings;
 import android.text.InputType;
@@ -80,12 +77,10 @@ public class MainActivity extends Activity {
     private LinearLayout topBar;
     private LinearLayout updateBanner;
     private TextView updateBannerText;
-    private Button lockBtn;
     private TextView statusLabel;
     private Button pcSwitcherBtn;
     private WebView webView;
     private LinearLayout offlineOverlay;
-    private LinearLayout lockOverlay;
     private ScrollView setupView;
     private EditText phoneNameInput;
     private LinearLayout setupPcList;
@@ -105,8 +100,6 @@ public class MainActivity extends Activity {
     private TextView sidebarStatusTv;
     private long lastBackPressMs = 0L;
     private boolean updateChecked = false;
-    private boolean wasBackgrounded = false;
-    private boolean biometricPromptShowing = false;
     private long pendingUpdateDownloadId = -1L;
     private BroadcastReceiver downloadCompleteReceiver;
 
@@ -146,7 +139,6 @@ public class MainActivity extends Activity {
         buildWebView();
         buildOfflineOverlay();
         buildSetupView();
-        buildLockOverlay();
         buildPcSidebar();
 
         FrameLayout contentStack = new FrameLayout(this);
@@ -174,15 +166,12 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         rootContainer.addView(sidebarOverlay, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        rootContainer.addView(lockOverlay, new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(rootContainer);
 
         registerNetworkAutoReconnect();
         requestNotificationPermissionIfNeeded();
-        if (getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false)) {
-            showBiometricGate();
-        }
+        // Clear any legacy biometric_lock preference so upgraded installs open directly
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().remove(FarmBotApi.KEY_BIOMETRIC).apply();
 
         if (!handleIncomingIntent(getIntent())) {
             SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
@@ -254,6 +243,11 @@ public class MainActivity extends Activity {
                 clean = "auto";
             }
             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("route_mode", clean).apply();
+        }
+
+        @JavascriptInterface
+        public void downloadAndOpenReport(String relPath, String filename) {
+            runOnUiThread(() -> downloadAndOpenReportFile(relPath, filename));
         }
 
         @JavascriptInterface
@@ -879,11 +873,11 @@ public class MainActivity extends Activity {
         body.setPadding(dp(16), dp(12), dp(16), dp(22));
         body.setBackground(roundedBox(PANEL_BG, PANEL_LINE, 20));
         scroll.addView(body);
-        boolean locked = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
         menuHeading(body, "PLAY & STREAM");
         menuAction(body, sheet, 5, "Open console  ·  Ultra 60 FPS");
         menuAction(body, sheet, 11, "Stream settings");
         menuAction(body, sheet, 12, "PC & VM resources");
+        menuAction(body, sheet, 13, "Master PDF report (All sessions)");
         menuAction(body, sheet, 9, "Last session report");
         menuAction(body, sheet, 8, "PC files & phone vault");
         menuHeading(body, "CONNECTION");
@@ -892,7 +886,6 @@ public class MainActivity extends Activity {
         menuAction(body, sheet, 6, "Wake PC");
         menuAction(body, sheet, 7, "Wake-on-LAN settings");
         menuHeading(body, "APP  ·  " + getAppVersionName());
-        menuAction(body, sheet, 2, locked ? "Disable biometric lock" : "Enable biometric lock");
         menuAction(body, sheet, 1, "Check for updates");
         menuAction(body, sheet, 0, "Close");
         sheet.setContentView(scroll);
@@ -958,6 +951,8 @@ public class MainActivity extends Activity {
             launchNativeConsole("monitor:0", "1080u", 60);
         } else if (id == 8) {
             launchPhoneVault("pc");
+        } else if (id == 13) {
+            downloadAndOpenReportFile("/api/session-reports/master-pdf", "FarmBot-Master-Report.pdf");
         } else if (id == 9) {
             showLatestSessionReportDialog();
         } else if (id == 6) {
@@ -967,8 +962,6 @@ public class MainActivity extends Activity {
         } else if (id == 1) {
             Toast.makeText(this, "Checking for APK updates...", Toast.LENGTH_SHORT).show();
             checkForApkUpdate(true);
-        } else if (id == 2) {
-            toggleBiometricLock();
         } else if (id == 3) {
             openPcSidebar();
         }
@@ -995,36 +988,6 @@ public class MainActivity extends Activity {
             downloadApkUpdate();
         });
         updateBanner.addView(installBtn);
-    }
-
-    private void buildLockOverlay() {
-        lockOverlay = new LinearLayout(this);
-        lockOverlay.setOrientation(LinearLayout.VERTICAL);
-        lockOverlay.setGravity(Gravity.CENTER);
-        lockOverlay.setBackgroundColor(BG_DARK);
-        lockOverlay.setPadding(dp(28), dp(28), dp(28), dp(28));
-        lockOverlay.setVisibility(View.GONE);
-
-        TextView title = new TextView(this);
-        title.setText("FarmBot Locked");
-        title.setTextColor(TEXT_WHITE);
-        title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 22);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setGravity(Gravity.CENTER);
-        lockOverlay.addView(title);
-
-        TextView sub = new TextView(this);
-        sub.setText("Authenticate with Fingerprint or Face Unlock to control your PC.");
-        sub.setTextColor(TEXT_MUTED);
-        sub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        sub.setGravity(Gravity.CENTER);
-        sub.setPadding(0, dp(10), 0, dp(22));
-        lockOverlay.addView(sub);
-
-        Button unlockBtn = makeCompactButton("Unlock FarmBot", PURPLE_DEEP, 0);
-        unlockBtn.setPadding(dp(22), dp(12), dp(22), dp(12));
-        unlockBtn.setOnClickListener(v -> showBiometricGate());
-        lockOverlay.addView(unlockBtn);
     }
 
     private Button makeCompactButton(String text, int bgColor, int strokeColor) {
@@ -2100,7 +2063,14 @@ public class MainActivity extends Activity {
                     new android.app.AlertDialog.Builder(MainActivity.this)
                         .setTitle(fname)
                         .setView(sv)
-                        .setPositiveButton("Copy", (d, w) -> {
+                        .setPositiveButton("Open PDF", (d, w) -> {
+                            try {
+                                String enc = java.net.URLEncoder.encode(fname, "UTF-8");
+                                String pdfName = fname.replaceAll("\\.(txt|json)$", "") + ".pdf";
+                                downloadAndOpenReportFile("/api/session-reports/export?name=" + enc + "&format=pdf", pdfName);
+                            } catch (Exception ignored) {}
+                        })
+                        .setNeutralButton("Copy Text", (d, w) -> {
                             try {
                                 android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                                 if (cm != null) cm.setPrimaryClip(android.content.ClipData.newPlainText("FarmBot5 Session Report", txt));
@@ -2116,61 +2086,73 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void toggleBiometricLock() {
-        if (Build.VERSION.SDK_INT < 28) {
-            Toast.makeText(this, "Biometric lock requires Android 9+", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        boolean next = !prefs.getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
-        prefs.edit().putBoolean(FarmBotApi.KEY_BIOMETRIC, next).apply();
-        Toast.makeText(this, next ? "Biometric lock enabled" : "Biometric lock disabled", Toast.LENGTH_SHORT).show();
-    }
-
-    private void showBiometricGate() {
-        if (Build.VERSION.SDK_INT < 28 || biometricPromptShowing) return;
-        biometricPromptShowing = true;
-        lockOverlay.setVisibility(View.VISIBLE);
-        try {
-            BiometricPrompt.Builder b = new BiometricPrompt.Builder(this)
-                .setTitle("Unlock FarmBot 5")
-                .setSubtitle("Verify your identity to access your PC");
-            if (Build.VERSION.SDK_INT >= 30) {
-                b.setAllowedAuthenticators(
-                    BiometricManager.Authenticators.BIOMETRIC_STRONG
-                        | BiometricManager.Authenticators.DEVICE_CREDENTIAL
-                );
-            } else {
-                b.setNegativeButton("Cancel", getMainExecutor(), (d, w) -> {
-                    biometricPromptShowing = false;
-                });
-            }
-            b.build().authenticate(
-                new CancellationSignal(),
-                getMainExecutor(),
-                new BiometricPrompt.AuthenticationCallback() {
-                    @Override
-                    public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
-                        runOnUiThread(() -> {
-                            biometricPromptShowing = false;
-                            wasBackgrounded = false;
-                            lockOverlay.setVisibility(View.GONE);
-                        });
-                    }
-
-                    @Override
-                    public void onAuthenticationError(int errorCode, CharSequence errString) {
-                        runOnUiThread(() -> {
-                            biometricPromptShowing = false;
-                            Toast.makeText(MainActivity.this, errString, Toast.LENGTH_SHORT).show();
-                        });
-                    }
+    private void downloadAndOpenReportFile(String relPath, String filename) {
+        final String safeName = (filename != null && !filename.trim().isEmpty()) ? filename.trim() : "FarmBot-session-report.pdf";
+        final String mime = safeName.toLowerCase(java.util.Locale.US).endsWith(".pdf") ? "application/pdf"
+            : (safeName.toLowerCase(java.util.Locale.US).endsWith(".json") ? "application/json" : "text/plain");
+        Toast.makeText(this, "Downloading " + safeName + "...", Toast.LENGTH_SHORT).show();
+        new Thread(() -> {
+            java.net.HttpURLConnection conn = null;
+            try {
+                String base = FarmBotApi.getActiveLanBase();
+                if (base == null || base.isEmpty()) base = currentUrl;
+                if (base == null || base.isEmpty()) base = FarmBotApi.getCleanBaseUrl(this);
+                while (base.endsWith("/")) base = base.substring(0, base.length() - 1);
+                String fullUrl = relPath.startsWith("http") ? relPath : (base + relPath);
+                String cookie = CookieManager.getInstance().getCookie(base);
+                if (cookie == null || cookie.isEmpty()) cookie = FarmBotApi.getCookie(this);
+                conn = FarmBotApi.openGetFollowingRedirects(fullUrl, cookie, 8000, 20000);
+                int code = conn.getResponseCode();
+                if (code != 200) throw new java.io.IOException("HTTP " + code);
+                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                try (java.io.InputStream is = conn.getInputStream()) {
+                    int n;
+                    while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
                 }
-            );
-        } catch (Exception e) {
-            biometricPromptShowing = false;
-            Toast.makeText(this, "Authentication unavailable. Tap Unlock to retry.", Toast.LENGTH_SHORT).show();
-        }
+                byte[] bytes = bos.toByteArray();
+                if (bytes.length < 32) throw new java.io.IOException("Empty report file");
+
+                Uri savedUri = null;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    android.content.ContentValues cv = new android.content.ContentValues();
+                    cv.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, safeName);
+                    cv.put(android.provider.MediaStore.Downloads.MIME_TYPE, mime);
+                    cv.put(android.provider.MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/FarmBot");
+                    savedUri = getContentResolver().insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                    if (savedUri != null) {
+                        try (java.io.OutputStream os = getContentResolver().openOutputStream(savedUri)) {
+                            if (os != null) os.write(bytes);
+                        }
+                    }
+                } else {
+                    java.io.File dir = new java.io.File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "FarmBot");
+                    dir.mkdirs();
+                    java.io.File out = new java.io.File(dir, safeName);
+                    try (java.io.FileOutputStream fos = new java.io.FileOutputStream(out)) {
+                        fos.write(bytes);
+                    }
+                    savedUri = Uri.fromFile(out);
+                }
+                final Uri openUri = savedUri;
+                runOnUiThread(() -> {
+                    Toast.makeText(MainActivity.this, "Saved to Downloads/FarmBot/" + safeName, Toast.LENGTH_LONG).show();
+                    if (openUri != null) {
+                        try {
+                            Intent view = new Intent(Intent.ACTION_VIEW);
+                            view.setDataAndType(openUri, mime);
+                            view.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                            startActivity(Intent.createChooser(view, "Open " + safeName));
+                        } catch (Exception ignored) {}
+                    }
+                });
+            } catch (Exception e) {
+                final String em = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "PDF download failed: " + em, Toast.LENGTH_LONG).show());
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "FarmBot-ReportPdf").start();
     }
 
     @Override
@@ -2326,9 +2308,6 @@ public class MainActivity extends Activity {
         if (webView != null) {
             try { webView.onResume(); } catch (Exception ignored) {}
         }
-        if (wasBackgrounded && getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false)) {
-            showBiometricGate();
-        }
         // Re-ensure live alert service is running when user returns to app (e.g. after Android 15 6h FGS timeout)
         if (!currentUrl.isEmpty() && FarmBotApi.getCookie(this).contains("fb_session=")) {
             syncAlertServiceCookie(currentUrl);
@@ -2338,9 +2317,6 @@ public class MainActivity extends Activity {
     @Override
     protected void onStop() {
         super.onStop();
-        if (!isChangingConfigurations()) {
-            wasBackgrounded = true;
-        }
     }
 
     @Override

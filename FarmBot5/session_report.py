@@ -1120,6 +1120,22 @@ class SessionReportStore:
             return stem + '.txt', book.text().encode('utf-8-sig'), 'text/plain; charset=utf-8'
         return stem + '.pdf', book.pdf(), 'application/pdf'
 
+    def export_master_pdf(self):
+        """Generate one unified Master Engineering PDF Book covering ALL saved sessions, leaderboards, per-minute logs & changelog."""
+        import report_book
+        records = []
+        for jp in sorted(self.dir.glob('session_*.json'), reverse=True)[:120]:
+            try:
+                row = json.loads(jp.read_text(encoding='utf-8'))
+                if isinstance(row, dict):
+                    records.append(row)
+            except (OSError, TypeError, ValueError, AttributeError):
+                continue
+        red = tj.ReportRedactor()
+        book = report_book.MasterBook(records, red.sanitize_text)
+        stamp = datetime.now().strftime('%Y%m%d_%H%M')
+        return f'FarmBot-Master-Report-{stamp}.pdf', book.pdf(), 'application/pdf'
+
     def export_diagnostic_report(self, filename):
         """Export one redacted UTF-8 diagnostic text file generated from the canonical JSON (v2 & v3 compatible)."""
         name = Path(str(filename or '')).name
