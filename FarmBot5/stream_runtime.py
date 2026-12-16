@@ -378,6 +378,10 @@ class AdaptiveBitrateController:
         self.encoder_overloaded = False
         self.network_congested = False
         self.receiver_congested = False
+        self.cellular_jitter_active = False
+        self.cellular_cap_kbps = 2400
+        self._cell_bad_ticks = 0
+        self._cell_clean_ticks = 0
         self._rx_lock = threading.Lock()
         self._rx_fb = None
         self._rx_fb_at = 0.0
@@ -417,7 +421,10 @@ class AdaptiveBitrateController:
 
     def target_kbps(self):
         floor_kbps = 1200 if self.is_lan and self.quality != '360' else 400
-        return max(floor_kbps, int(round(self.base_kbps * max(self.min_scale, min(1.0, self.scale)))))
+        raw = max(floor_kbps, int(round(self.base_kbps * max(self.min_scale, min(1.0, self.scale)))))
+        if (not self.is_lan) and self.cellular_jitter_active:
+            return min(raw, int(self.cellular_cap_kbps))
+        return raw
 
     def evaluate(self, eff_send_ms, enc_fps, enc_ms_max=0.0, raw_dropped=0, out_dropped=0, queue_overflows=0, enc_ms_avg=0.0):
         """Evaluate one 1-second telemetry window. Returns (new_kbps_or_None, reason)."""
@@ -454,6 +461,30 @@ class AdaptiveBitrateController:
                     # Always keep an ultra-light 1-in-6 XOR-FEC Wi-Fi shield (~16% parity) on LAN too,
                     # so single dropped Wi-Fi UDP packets recover in 0ms instead of 150-180ms NACK+IDR stalls!
                     self.fec_group = 6
+
+        # Cellular High-Jitter Anti-Bufferbloat Guard (WAN-only: never touches 12 Mbps LAN!)
+        # Prevents uplink queues on congested 4G/5G towers from inflating 70ms radio RTT into 350ms+ stalls.
+        if (not self.is_lan) and rx is not None:
+            if rx_jit >= 25.0 or (rx_rtt >= 140.0 and rx_jit >= 18.0):
+                self._cell_bad_ticks += 1
+                self._cell_clean_ticks = 0
+                if self._cell_bad_ticks >= 2:
+                    self.cellular_jitter_active = True
+                    if self.fec_group == 0 or self.fec_group > 4:
+                        self.fec_group = 4
+            elif rx_jit < 15.0 and (rx_rtt <= 0.0 or rx_rtt < 110.0):
+                self._cell_bad_ticks = 0
+                if self.cellular_jitter_active:
+                    self._cell_clean_ticks += 1
+                    if self._cell_clean_ticks >= 6:
+                        self.cellular_jitter_active = False
+                        self._cell_clean_ticks = 0
+            if self.cellular_jitter_active and self.cur_kbps > self.cellular_cap_kbps and rx_loss < 3.0 and eff_send_ms < 140.0:
+                new_kbps = self.target_kbps()
+                if new_kbps < self.cur_kbps:
+                    self.cur_kbps = new_kbps
+                    self.last_reason = 'cellular_jitter_guard'
+                    return new_kbps, self.last_reason
 
         # NOTE: Do NOT treat rx_late (Android frame interval > 20.7ms on a 60Hz display) as network congestion!
         # A 35-45 FPS game (e.g. Elden Ring) naturally produces 22-28ms intervals, which made rx_late=35/s
@@ -730,6 +761,12 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
             if want_fec != last_fec_group and callable(getattr(wk, 'reconfigure_fec', None)):
                 if wk.reconfigure_fec(want_fec):
                     last_fec_group = want_fec
+            # Tighten UDP token-bucket pacing during WAN cellular jitter so keyframes don't burst into carrier queues
+            if (not is_lan) and getattr(abr, 'cellular_jitter_active', False) and callable(getattr(wk, 'set_udp_pacing', None)):
+                try:
+                    wk.set_udp_pacing(max(1800, int(cur_kbps * 1.25)))
+                except Exception:
+                    pass
             want_q = abr.recommended_quality()
             if want_q != quality and abr_reason in ('drs_step_down', 'drs_step_up'):
                 state['quality'] = want_q

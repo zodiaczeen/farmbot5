@@ -402,14 +402,14 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 805)
-        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha6')
+        self.assertEqual(host.APK_VERSION_CODE, 806)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha7')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="805"', manifest)
-        self.assertIn('android:versionName="8.0.0-alpha6"', manifest)
+        self.assertIn('android:versionCode="806"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha7"', manifest)
         self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=8.0.0-alpha6', iss)
+        self.assertIn('AppVersion=8.0.0-alpha7', iss)
 
 
 class TestV8MidnightVioletUiRedesign(unittest.TestCase):
@@ -915,6 +915,42 @@ class CloudflareTurnTests(unittest.TestCase):
         app_js = (HERE / 'web' / 'app.js').read_text(encoding='utf-8')
         for sym in ('NETWORK_ROUTE_OPTIONS', 'selectNetworkRouteMode', '/api/network/route', '/api/network/latency'):
             self.assertIn(sym, app_js)
+
+    def test_dscp_ef_qos_and_wan_cellular_jitter_guard(self):
+        import stream_runtime as sr
+
+        # DSCP EF (0xB8) tagged on C++, Python, and Android UDP sockets
+        cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
+        self.assertIn('IP_TOS', cpp)
+        self.assertIn('0xB8', cpp)
+        u2p_py = (HERE / 'udp_p2p.py').read_text(encoding='utf-8')
+        self.assertIn('IP_TOS, 0xB8', u2p_py)
+        u2p_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'UdpP2pClient.java').read_text(encoding='utf-8')
+        self.assertIn('setTrafficClass(0xB8)', u2p_java)
+
+        # Cellular high-jitter guard caps WAN bitrate at <=2400 kbps & holds FEC <= 4, but NEVER touches LAN
+        abr_wan = sr.AdaptiveBitrateController(3800, fps=60, is_lan=False, quality='1080u', base_quality='1080u')
+        abr_wan.ingest_receiver_feedback({'jitter_ms': 32.0, 'rtt_ms': 175.0, 'loss_pct': 0.0, 'fec_rec': 0})
+        abr_wan.evaluate(eff_send_ms=10.0, enc_fps=60.0, enc_ms_avg=8.0)
+        abr_wan.ingest_receiver_feedback({'jitter_ms': 34.0, 'rtt_ms': 185.0, 'loss_pct': 0.0, 'fec_rec': 0})
+        new_kbps, reason = abr_wan.evaluate(eff_send_ms=10.0, enc_fps=60.0, enc_ms_avg=8.0)
+        self.assertTrue(abr_wan.cellular_jitter_active)
+        self.assertEqual(reason, 'cellular_jitter_guard')
+        self.assertLessEqual(new_kbps, 2400)
+        self.assertLessEqual(abr_wan.recommended_fec_group(), 4)
+
+        # Clean WAN ticks release the cellular jitter guard
+        for _ in range(7):
+            abr_wan.ingest_receiver_feedback({'jitter_ms': 8.0, 'rtt_ms': 55.0, 'loss_pct': 0.0, 'fec_rec': 0})
+            abr_wan.evaluate(eff_send_ms=8.0, enc_fps=60.0, enc_ms_avg=8.0)
+        self.assertFalse(abr_wan.cellular_jitter_active)
+
+        # LAN 12 Mbps is NEVER capped by the cellular guard
+        abr_lan = sr.AdaptiveBitrateController(12000, fps=60, is_lan=True, quality='1080u', base_quality='1080u')
+        for _ in range(3):
+            abr_lan.ingest_receiver_feedback({'jitter_ms': 32.0, 'rtt_ms': 20.0, 'loss_pct': 0.0, 'fec_rec': 0})
+            abr_lan.evaluate(eff_send_ms=4.0, enc_fps=60.0, enc_ms_avg=8.0)
+        self.assertFalse(abr_lan.cellular_jitter_active)
 
 
 if __name__ == '__main__':

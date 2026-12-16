@@ -324,6 +324,8 @@ public class UdpP2pClient {
             DatagramSocket s = new DatagramSocket();
             s.setReceiveBufferSize(512 * 1024);
             s.setSendBufferSize(256 * 1024);
+            // DSCP Expedited Forwarding (EF = 46 -> 0xB8): maps to Wi-Fi WMM AC_VO & cellular priority queue
+            try { s.setTrafficClass(0xB8); } catch (Exception ignored) {}
             this.sock = s;
 
             boolean skipStun = preferLan && !"wan_direct".equals(routeMode) && !"azure".equals(routeMode);

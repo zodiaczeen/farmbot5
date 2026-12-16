@@ -1689,6 +1689,9 @@ struct NativeUdpTransport {
         int rcvBuf = 512 * 1024;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
+        // DSCP Expedited Forwarding (EF = 46 -> TOS 0xB8) for Wi-Fi WMM AC_VO / cellular QoS priority
+        int dscpEf = 0xB8;
+        setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&dscpEf), sizeof(dscpEf));
         BOOL reuse = TRUE;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 
