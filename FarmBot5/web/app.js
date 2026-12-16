@@ -2341,16 +2341,27 @@ async function loadDiagnostics(forceProbe = false) {
       )
       .join('');
 
-    // Load 1-Scan QR code when viewing Diagnostics locally on PC
+    // Load 1-Scan Admin QR code when viewing Diagnostics locally on PC (Cloudflare or LAN fallback)
     try {
       const pi = await api('/api/pair-info');
       lastMagicLink = '';
+      window._lastAdminPairToken = pi?.token || '';
       if (pi?.lan_urls?.length && $('cfStatusLine')) {
         $('cfStatusLine').textContent += ' · On trusted Wi-Fi use ' + pi.lan_urls[0];
       }
       if (pi && pi.qr_svg) {
         lastMagicLink = pi.magic_url || '';
         $('pairQrSvg').innerHTML = pi.qr_svg;
+        if ($('pairQrTitle')) {
+          $('pairQrTitle').textContent = pi.transport === 'cloudflare'
+            ? '1-Scan Main Host (Admin) QR · Worldwide (Cloudflare)'
+            : '1-Scan Main Host (Admin) QR · Local Wi-Fi / Hotspot';
+        }
+        if ($('pairQrHint')) {
+          $('pairQrHint').innerHTML = pi.transport === 'cloudflare'
+            ? 'Scan with your phone Camera → tap <b>Open FarmBot</b> to pair as Main Host (Admin) over any network.'
+            : `Cloudflare is starting — this QR pairs instantly over your local Wi-Fi / Hotspot (<code>${esc(pi.active_url || '')}</code>).`;
+        }
         $('pairQrBox').hidden = false;
       } else {
         $('pairQrBox').hidden = true;
@@ -2370,6 +2381,17 @@ $('copyMagicLinkBtn').addEventListener('click', async () => {
     msg('1-Tap Magic Link copied! Send/open it on your Pixel 7a to auto-connect.');
   } catch (_) {
     msg(lastMagicLink);
+  }
+});
+
+$('copyAdminKeyBtn')?.addEventListener('click', async () => {
+  const key = window._lastAdminPairToken || '';
+  if (!key) { msg('Admin pairing key is only available locally on the PC.'); return; }
+  try {
+    await navigator.clipboard.writeText(key);
+    msg('Admin pairing key copied! Paste it into the Pairing Key screen on your phone to become Main Host.');
+  } catch (_) {
+    msg('Could not copy automatically — check astra/farmbot5_host.json');
   }
 });
 

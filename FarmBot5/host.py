@@ -3387,22 +3387,25 @@ class Controller:
         import mini_qr
         cf = self.tunnel_status()
         cf_url = cf.get('url', '') if cf.get('running') else ''
-        primary_url = cf_url
+        lan_urls = get_lan_urls(getattr(self, '_port', 8765))
+        primary_url = cf_url or (lan_urls[0] if lan_urls else '')
         magic_url = f'{primary_url}/?pair={self.token}' if primary_url else ''
+        lan_magic_url = f'{lan_urls[0]}/?pair={self.token}' if lan_urls else ''
         extra_sync = ''
         if self.cf_sync_url and self.cf_sync_secret:
             extra_sync = f'&su={quote(self.cf_sync_url, safe="")}&sk={quote(self.cf_sync_secret, safe="")}'
         app_link = f'farmbot5://connect?u={quote(primary_url, safe="")}&k={quote(self.token, safe="")}{extra_sync}' if primary_url else ''
-        # Use short clickable https:// magic_url for QR so Google Lens / Camera scans in 0.1s AND WhatsApp links are clickable!
+        # Use short clickable http(s):// magic_url for QR so Phone Camera scans in 0.1s even on LAN/hotspot before Cloudflare finishes starting!
         qr_svg = mini_qr.to_svg(magic_url, box_px=6, border=4) if magic_url else ''
         return {
             'cloudflare_url': cf_url,
-            'lan_urls': get_lan_urls(getattr(self, '_port', 8765)),
+            'lan_urls': lan_urls,
             'checking_route': bool(cf.get('checking_route')),
             'active_url': primary_url,
-            'transport': 'cloudflare' if cf_url else '',
+            'transport': 'cloudflare' if cf_url else ('lan' if primary_url else ''),
             'token': self.token,
             'magic_url': magic_url,
+            'lan_magic_url': lan_magic_url,
             'app_link': app_link,
             'qr_svg': qr_svg,
         }
