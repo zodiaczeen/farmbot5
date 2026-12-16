@@ -3395,8 +3395,9 @@ class Controller:
         if self.cf_sync_url and self.cf_sync_secret:
             extra_sync = f'&su={quote(self.cf_sync_url, safe="")}&sk={quote(self.cf_sync_secret, safe="")}'
         app_link = f'farmbot5://connect?u={quote(primary_url, safe="")}&k={quote(self.token, safe="")}{extra_sync}' if primary_url else ''
-        # Use short clickable http(s):// magic_url for QR so Phone Camera scans in 0.1s even on LAN/hotspot before Cloudflare finishes starting!
+        # Use short clickable http(s):// magic_url for QR AND also provide direct farmbot5:// app_qr_svg (bypasses Chrome HTTPS-First completely!)
         qr_svg = mini_qr.to_svg(magic_url, box_px=6, border=4) if magic_url else ''
+        app_qr_svg = mini_qr.to_svg(app_link, box_px=5, border=4) if app_link else ''
         return {
             'cloudflare_url': cf_url,
             'lan_urls': lan_urls,
@@ -3408,6 +3409,7 @@ class Controller:
             'lan_magic_url': lan_magic_url,
             'app_link': app_link,
             'qr_svg': qr_svg,
+            'app_qr_svg': app_qr_svg,
         }
 
     def desktop_input(self, body):

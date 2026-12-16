@@ -985,6 +985,7 @@
             <p class="small-note">Host binds locally on <code>127.0.0.1:8765</code> and connects cleanly via Cloudflare Tunnel for worldwide remote access.</p>
             <div class="actions">
               <button id="toggleCfTunnelBtn" type="button">Start Cloudflare Tunnel</button>
+              <button id="refreshPairQrBtn" class="secondary" type="button">🔄 Refresh QR &amp; Status</button>
               <button id="cleanupStaleBtn" class="secondary" type="button">🧹 Clean Stale Tunnels &amp; Encoders</button>
               <button id="toggleRemoteBtn" class="secondary" type="button">Toggle remote desktop</button>
               <button id="rotateTokenBtn" class="danger-outline" type="button">Rotate pairing key</button>
@@ -1013,9 +1014,19 @@
               <div class="qr-meta">
                 <strong id="pairQrTitle">1-Scan Main Host (Admin) Connect</strong>
                 <p id="pairQrHint" class="small-note">Scan with your phone Camera → tap <b>Open FarmBot</b> to pair as full Admin / Main Host. No typing URL or key!</p>
+                <div class="stack" style="gap:5px;margin:8px 0;">
+                  <label class="small-note" style="display:flex;flex-direction:column;gap:2px;">PC Address (for FarmBot App → Switch PC → Add PC)
+                    <input id="pairActiveUrlInput" type="text" readonly onclick="this.select()" style="font:600 12px monospace;">
+                  </label>
+                  <label class="small-note" style="display:flex;flex-direction:column;gap:2px;">Main Host (Admin) Pairing Key
+                    <input id="pairAdminKeyInput" type="text" readonly onclick="this.select()" style="font:600 12px monospace;">
+                  </label>
+                </div>
                 <div class="actions">
                   <button id="copyMagicLinkBtn" class="small-btn" type="button">Copy 1-Tap Link</button>
-                  <button id="copyAdminKeyBtn" class="secondary small-btn" type="button">Copy Admin Pairing Key</button>
+                  <button id="copyAdminKeyBtn" class="secondary small-btn" type="button">Copy Admin Key</button>
+                  <button id="toggleQrModeBtn" class="secondary small-btn" type="button">Switch to Web QR</button>
+                  <button id="refreshQrCardBtn" class="secondary small-btn" type="button">🔄 Refresh</button>
                 </div>
               </div>
             </div>

@@ -2341,27 +2341,25 @@ async function loadDiagnostics(forceProbe = false) {
       )
       .join('');
 
-    // Load 1-Scan Admin QR code when viewing Diagnostics locally on PC (Cloudflare or LAN fallback)
+    // Load 1-Scan Admin QR code when viewing Diagnostics locally on PC (Cloudflare or LAN Direct App fallback)
     try {
       const pi = await api('/api/pair-info');
       lastMagicLink = '';
+      window._lastPairInfo = pi || null;
       window._lastAdminPairToken = pi?.token || '';
       if (pi?.lan_urls?.length && $('cfStatusLine')) {
         $('cfStatusLine').textContent += ' · On trusted Wi-Fi use ' + pi.lan_urls[0];
       }
-      if (pi && pi.qr_svg) {
+      if (pi && (pi.qr_svg || pi.app_qr_svg)) {
         lastMagicLink = pi.magic_url || '';
-        $('pairQrSvg').innerHTML = pi.qr_svg;
-        if ($('pairQrTitle')) {
-          $('pairQrTitle').textContent = pi.transport === 'cloudflare'
-            ? '1-Scan Main Host (Admin) QR · Worldwide (Cloudflare)'
-            : '1-Scan Main Host (Admin) QR · Local Wi-Fi / Hotspot';
+        // On LAN (no HTTPS Cloudflare yet), default to Direct App QR (farmbot5://) so Android Chrome never breaks http:// IP links!
+        if (typeof window._pairQrAppMode !== 'boolean') {
+          window._pairQrAppMode = pi.transport !== 'cloudflare';
+        } else if (pi.transport === 'cloudflare' && window._pairQrAutoSwitchedToCf !== true) {
+          window._pairQrAppMode = false;
+          window._pairQrAutoSwitchedToCf = true;
         }
-        if ($('pairQrHint')) {
-          $('pairQrHint').innerHTML = pi.transport === 'cloudflare'
-            ? 'Scan with your phone Camera → tap <b>Open FarmBot</b> to pair as Main Host (Admin) over any network.'
-            : `Cloudflare is starting — this QR pairs instantly over your local Wi-Fi / Hotspot (<code>${esc(pi.active_url || '')}</code>).`;
-        }
+        renderPairQrCard();
         $('pairQrBox').hidden = false;
       } else {
         $('pairQrBox').hidden = true;
@@ -2374,25 +2372,83 @@ async function loadDiagnostics(forceProbe = false) {
   }
 }
 
-$('copyMagicLinkBtn').addEventListener('click', async () => {
-  if (!lastMagicLink) return;
-  try {
-    await navigator.clipboard.writeText(lastMagicLink);
-    msg('1-Tap Magic Link copied! Send/open it on your Pixel 7a to auto-connect.');
-  } catch (_) {
-    msg(lastMagicLink);
+function renderPairQrCard() {
+  const pi = window._lastPairInfo;
+  if (!pi) return;
+  const useAppQr = Boolean(window._pairQrAppMode && pi.app_qr_svg);
+  if ($('pairQrSvg')) $('pairQrSvg').innerHTML = useAppQr ? pi.app_qr_svg : (pi.qr_svg || pi.app_qr_svg || '');
+  if ($('pairActiveUrlInput')) $('pairActiveUrlInput').value = pi.active_url || (pi.lan_urls?.[0] || '');
+  if ($('pairAdminKeyInput')) $('pairAdminKeyInput').value = pi.token || '';
+  if ($('toggleQrModeBtn')) $('toggleQrModeBtn').textContent = useAppQr ? 'Switch to Web QR' : 'Switch to Direct App QR';
+  if ($('pairQrTitle')) {
+    if (useAppQr) {
+      $('pairQrTitle').textContent = pi.transport === 'cloudflare'
+        ? '1-Scan Direct FarmBot App QR · Worldwide'
+        : '1-Scan Direct FarmBot App QR · Local Wi-Fi / Hotspot';
+    } else {
+      $('pairQrTitle').textContent = pi.transport === 'cloudflare'
+        ? '1-Scan Main Host (Admin) QR · Worldwide (Cloudflare)'
+        : '1-Scan Web QR · Local Wi-Fi / Hotspot';
+    }
   }
+  if ($('pairQrHint')) {
+    $('pairQrHint').innerHTML = useAppQr
+      ? `Opens <b>FarmBot APK directly</b> (bypasses Chrome!) as full Main Host on <code>${esc(pi.active_url || '')}</code>. Or copy the PC Address + Admin Key below into FarmBot → ⋮ → Switch PC → Add PC.`
+      : (pi.transport === 'cloudflare'
+          ? 'Scan with your phone Camera → tap <b>Open FarmBot</b> to pair as Main Host (Admin) over any network.'
+          : `Plain HTTP LAN link (<code>${esc(pi.active_url || '')}</code>). If Chrome blocks HTTP, click <b>Switch to Direct App QR</b> or copy the key below into the FarmBot app.`);
+  }
+}
+
+async function copyTextReliable(text, inputEl, okMsg) {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    msg(okMsg);
+    return;
+  } catch (_) {}
+  try {
+    const el = inputEl || document.createElement('textarea');
+    const created = !inputEl;
+    if (created) {
+      el.value = text;
+      el.style.position = 'fixed';
+      el.style.opacity = '0';
+      document.body.appendChild(el);
+    }
+    el.focus();
+    el.select();
+    const ok = document.execCommand('copy');
+    if (created) el.remove();
+    if (ok) { msg(okMsg); return; }
+  } catch (_) {}
+  msg('Select the text box above and press Ctrl+C.');
+}
+
+$('copyMagicLinkBtn').addEventListener('click', () => {
+  if (!lastMagicLink) return;
+  copyTextReliable(lastMagicLink, null, '1-Tap Magic Link copied! Paste it into FarmBot App → Switch PC → Add PC (or WhatsApp).');
 });
 
-$('copyAdminKeyBtn')?.addEventListener('click', async () => {
+$('copyAdminKeyBtn')?.addEventListener('click', () => {
   const key = window._lastAdminPairToken || '';
   if (!key) { msg('Admin pairing key is only available locally on the PC.'); return; }
-  try {
-    await navigator.clipboard.writeText(key);
-    msg('Admin pairing key copied! Paste it into the Pairing Key screen on your phone to become Main Host.');
-  } catch (_) {
-    msg('Could not copy automatically — check astra/farmbot5_host.json');
-  }
+  copyTextReliable(key, $('pairAdminKeyInput'), 'Main Host (Admin) Pairing Key copied!');
+});
+
+$('toggleQrModeBtn')?.addEventListener('click', () => {
+  window._pairQrAppMode = !window._pairQrAppMode;
+  renderPairQrCard();
+});
+
+$('refreshPairQrBtn')?.addEventListener('click', async () => {
+  msg('Refreshing QR & tunnel status...');
+  await loadDiagnostics();
+});
+
+$('refreshQrCardBtn')?.addEventListener('click', async () => {
+  msg('Refreshing QR & tunnel status...');
+  await loadDiagnostics();
 });
 
 $('refreshDiag').addEventListener('click', () => loadDiagnostics(true));

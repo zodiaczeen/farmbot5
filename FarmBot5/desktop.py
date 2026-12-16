@@ -192,6 +192,13 @@ class Shell(QMainWindow):
 
         self.url = QUrl(f'http://127.0.0.1:{self.port}/')
         self.view = QWebEngineView()
+        try:
+            from PyQt6.QtWebEngineCore import QWebEngineSettings
+            ws = self.view.settings()
+            ws.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanAccessClipboard, True)
+            ws.setAttribute(QWebEngineSettings.WebAttribute.JavascriptCanPaste, True)
+        except Exception:
+            pass
         self.view.page().profile().downloadRequested.connect(self.handle_download)
         self.setCentralWidget(self.view)
 

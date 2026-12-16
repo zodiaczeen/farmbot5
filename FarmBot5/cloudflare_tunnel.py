@@ -196,6 +196,7 @@ class CloudflareTunnelManager:
         self._last_tick_wall = time.time()
         self._retry_after = 0.0
         self._rate_limit_streak = 0
+        self._conn_registered_at = 0.0
         atexit.register(self.stop)
 
     def available(self):
@@ -248,6 +249,7 @@ class CloudflareTunnelManager:
             self._last_tick_wall = time.time()
             self._retry_after = 0.0
             self._rate_limit_streak = 0
+            self._conn_registered_at = 0.0
             self._spawn_unlocked(exe)
             if self._mode == 'named' and self._url and self.on_url:
                 self._trigger_publish_async(self._url)
@@ -308,9 +310,25 @@ class CloudflareTunnelManager:
                                 self._quick_pending = True
                                 self._publish_ok = False
                                 self._publish_fail_streak = 0
+                                self._conn_registered_at = 0.0
                             self._rate_limit_streak = 0
                             self._retry_after = 0.0
-                        self._trigger_publish_async(new_url)
+                        # Do NOT probe DNS before Registered tunnel connection — probing too early poisons Windows/ISP DNS with NXDOMAIN!
+                    elif 'registered tunnel connection' in line.lower():
+                        reg_url = ''
+                        with self._lock:
+                            if proc is not self._proc or self._mode != 'quick':
+                                return
+                            if self._conn_registered_at <= 0.0:
+                                self._conn_registered_at = time.monotonic()
+                                reg_url = self._url
+                        if reg_url:
+                            # Give Cloudflare authoritative edge DNS 8s to publish the brand-new trycloudflare subdomain before first probe
+                            def _delayed_pub(u=reg_url):
+                                time.sleep(8.0)
+                                if not self._stop_ev.is_set() and self._url == u:
+                                    self._trigger_publish_async(u)
+                            threading.Thread(target=_delayed_pub, daemon=True, name='CF-DnsWait').start()
                     elif 'status 429' in line.lower() or 'too many requests' in line.lower():
                         with self._lock:
                             if proc is not self._proc:
@@ -330,34 +348,50 @@ class CloudflareTunnelManager:
         self._thread.start()
 
     def _probe_url_health(self, url, timeout=8.0):
-        """Return True if <url>/api/health answers HTTP 200; False on 530/502/DNS/timeout."""
+        """Return True if <url>/api/health answers HTTP 200; uses DoH first to avoid ISP NXDOMAIN caching."""
         target = str(url or '').strip().rstrip('/') + '/api/health'
         if not target.startswith('http'):
             return False
+        if target.startswith('https://'):
+            curl = shutil.which('curl.exe') or shutil.which('curl')
+            if curl:
+                for extra in (['--doh-url', 'https://1.1.1.1/dns-query'], []):
+                    try:
+                        res = subprocess.run(
+                            [curl, '-fsS', '--max-time', str(int(max(4, timeout))), '-H', 'User-Agent: FarmBot/8', *extra, target],
+                            capture_output=True, text=True, timeout=timeout + 2, creationflags=CREATE_NO_WINDOW,
+                        )
+                        if res.returncode == 0 and '"farmbot"' in (res.stdout or ''):
+                            return True
+                    except Exception:
+                        pass
         req = urllib.request.Request(target, headers={'User-Agent': 'FarmBot6-Watchdog/1.0'})
         try:
             with urllib.request.urlopen(req, timeout=timeout, context=_tls_context()) as r:
                 return 200 <= r.status < 300
         except Exception:
-            curl = shutil.which('curl.exe') or shutil.which('curl')
-            if curl:
-                try:
-                    res = subprocess.run(
-                        [curl, '-fsS', '--max-time', str(int(timeout)), target],
-                        capture_output=True,
-                        timeout=timeout + 2,
-                        creationflags=CREATE_NO_WINDOW,
-                    )
-                    return res.returncode == 0
-                except Exception:
-                    return False
             return False
 
     def _matches_local_host(self, url):
-        """Do not share a pairing link until the public route reaches this PC."""
+        """Do not share a pairing link until the public route reaches this PC (uses DoH first to avoid poisoning Windows DNS)."""
         try:
             def identity(base):
                 target = base.rstrip('/') + '/api/health'
+                if target.startswith('https://'):
+                    curl = shutil.which('curl.exe') or shutil.which('curl')
+                    if curl:
+                        for extra in (['--doh-url', 'https://1.1.1.1/dns-query'], []):
+                            try:
+                                r = subprocess.run(
+                                    [curl, '-fsS', '--max-time', '6', '-H', 'User-Agent: FarmBot/8', *extra, target],
+                                    capture_output=True, text=True, timeout=8, creationflags=CREATE_NO_WINDOW,
+                                )
+                                if r.returncode == 0 and r.stdout:
+                                    info = json.loads(r.stdout[:8192])
+                                    if info.get('ok') and info.get('service') == 'farmbot':
+                                        return info.get('host_id')
+                            except Exception:
+                                pass
                 req = urllib.request.Request(target, headers={'User-Agent': 'FarmBot/8'})
                 try:
                     with urllib.request.urlopen(req, timeout=5, context=_tls_context()) as response:
@@ -365,17 +399,7 @@ class CloudflareTunnelManager:
                         if info.get('ok') and info.get('service') == 'farmbot':
                             return info.get('host_id')
                 except Exception:
-                    if target.startswith('https://'):
-                        curl = shutil.which('curl.exe') or shutil.which('curl')
-                        if curl:
-                            r = subprocess.run(
-                                [curl, '-fsS', '--max-time', '5', '-H', 'User-Agent: FarmBot/8', target],
-                                capture_output=True, text=True, timeout=7, creationflags=CREATE_NO_WINDOW,
-                            )
-                            if r.returncode == 0 and r.stdout:
-                                info = json.loads(r.stdout[:8192])
-                                if info.get('ok') and info.get('service') == 'farmbot':
-                                    return info.get('host_id')
+                    pass
                 return None
             local = identity('http://127.0.0.1:' + str(self.port))
             return bool(local and identity(url) == local)
@@ -479,9 +503,14 @@ class CloudflareTunnelManager:
                 fail_streak = self._publish_fail_streak
             need_publish = False
             if not pub_ok:
-                retry_wait = 5.0 if self._quick_pending else min(60.0, 15.0 * max(1, fail_streak))
-                if (now_m - last_try_m) >= retry_wait or last_try_m <= 0.0:
-                    need_publish = True
+                # Wait at least 8s after tunnel connection registration before probing DNS
+                reg_at = self._conn_registered_at
+                if self._quick_pending and (reg_at <= 0.0 or (now_m - reg_at) < 8.0):
+                    need_publish = False
+                else:
+                    retry_wait = 6.0 if self._quick_pending else min(60.0, 15.0 * max(1, fail_streak))
+                    if (now_m - last_try_m) >= retry_wait or last_try_m <= 0.0:
+                        need_publish = True
             elif (now_m - last_pub_m) >= self._publish_refresh_sec or (now_w - last_pub_w) >= self._publish_refresh_sec:
                 need_publish = True
             if need_publish:
