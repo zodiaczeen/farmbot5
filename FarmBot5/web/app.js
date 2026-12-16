@@ -6381,6 +6381,7 @@ async function loadStreamSettings() {
   if (phone) $('phoneAudio').checked = native.phoneSound();
   $('audioInfo').textContent = document.body.classList.contains('guest-no-pc')
     ? 'PC volume requires desktop control.' : 'Volume buttons change the PC speakers immediately.';
+  loadNetworkRouting(false);
   const request = ++historyRequest;
   savedHistory = [];
   drawHistory();
@@ -6409,6 +6410,109 @@ for (const profile of Object.values(V8_PRESETS)) {
   button.onclick = () => applyV8StreamPreset(profile.id);
   $('streamProfiles').append(button);
 }
+
+const NETWORK_ROUTE_OPTIONS = [
+  { id: 'auto', label: '🟢 Auto — Recommended', desc: 'Automatically select the best working route' },
+  { id: 'lan', label: '🏠 Direct LAN', desc: 'Force hotspot / Wi-Fi' },
+  { id: 'wan_direct', label: '⚡ Direct WAN', desc: 'Prefer internet P2P' },
+  { id: 'azure', label: '☁️ Azure UDP', desc: 'Force Azure relay' },
+  { id: 'cloudflare', label: '🌐 Cloudflare', desc: 'Force WebSocket fallback' },
+];
+let activeNetworkRouteMode = (() => {
+  try {
+    if (typeof window.FarmBotNative?.routeMode === 'function') return window.FarmBotNative.routeMode() || 'auto';
+    return localStorage.getItem('fb_route_mode') || 'auto';
+  } catch (_) { return 'auto'; }
+})();
+
+function renderNetworkRouteButtons() {
+  const box = $('networkRouteButtons');
+  if (!box) return;
+  box.querySelectorAll('button[data-route]').forEach((btn) => {
+    const selected = btn.dataset.route === activeNetworkRouteMode;
+    btn.classList.toggle('is-selected', selected);
+    btn.setAttribute('aria-pressed', selected ? 'true' : 'false');
+  });
+}
+
+async function selectNetworkRouteMode(mode) {
+  const clean = NETWORK_ROUTE_OPTIONS.some((o) => o.id === mode) ? mode : 'auto';
+  activeNetworkRouteMode = clean;
+  try { localStorage.setItem('fb_route_mode', clean); } catch (_) {}
+  try { if (typeof window.FarmBotNative?.setRouteMode === 'function') window.FarmBotNative.setRouteMode(clean); } catch (_) {}
+  renderNetworkRouteButtons();
+  try {
+    await api('/api/network/route', { route_mode: clean });
+    const opt = NETWORK_ROUTE_OPTIONS.find((o) => o.id === clean);
+    msg(`Route mode: ${opt ? opt.label : clean}`);
+  } catch (err) {
+    msg(`Route saved locally (${err?.message || 'offline'})`, true);
+  }
+}
+
+async function loadNetworkRouting(forceProbe = false) {
+  renderNetworkRouteButtons();
+  try {
+    const res = await api('/api/network/latency' + (forceProbe ? '?refresh=1' : ''));
+    if (!res || !res.ok) return;
+    if (res.route_mode && NETWORK_ROUTE_OPTIONS.some((o) => o.id === res.route_mode)) {
+      activeNetworkRouteMode = res.route_mode;
+      try { localStorage.setItem('fb_route_mode', res.route_mode); } catch (_) {}
+      try { if (typeof window.FarmBotNative?.setRouteMode === 'function') window.FarmBotNative.setRouteMode(res.route_mode); } catch (_) {}
+      renderNetworkRouteButtons();
+    }
+    const paths = res.paths || {};
+    const az = paths.azure_turn || {};
+    const cf = paths.cloudflare_turn || {};
+    const st = paths.direct_stun || {};
+    const e2e = res.e2e || null;
+    const sig = res.signalling || {};
+
+    if ($('routeE2eVal')) {
+      $('routeE2eVal').textContent = e2e && e2e.last_ms != null ? `${Math.round(e2e.last_ms)} ms` : 'Idle';
+      $('routeE2eNote').textContent = e2e
+        ? `${e2e.transport || 'active'} · avg ${Math.round(e2e.ewma_ms || e2e.last_ms)} ms`
+        : 'Measures complete phone → game path during play';
+    }
+    if ($('routeAzVal')) {
+      $('routeAzVal').textContent = az.ok && az.last_ms != null ? `${Math.round(az.last_ms)} ms` : (az.host ? 'Offline' : 'Not set');
+      $('routeAzNote').textContent = az.host
+        ? `${az.host}${az.ewma_ms != null ? ` · avg ${Math.round(az.ewma_ms)} ms` : ''}`
+        : 'Configure Azure coturn to enable';
+    }
+    if ($('routeStunVal')) {
+      const bestMs = cf.ok && cf.last_ms != null ? cf.last_ms : (st.ok ? st.last_ms : null);
+      $('routeStunVal').textContent = bestMs != null ? `${Math.round(bestMs)} ms` : 'Unavailable';
+      $('routeStunNote').textContent = cf.ok && st.ok
+        ? `CF ${Math.round(cf.last_ms)} ms · STUN ${Math.round(st.last_ms)} ms`
+        : (st.ok ? `Google STUN ${Math.round(st.last_ms)} ms` : 'UDP probe blocked or offline');
+    }
+    if ($('routeSigVal')) {
+      const lanCount = Array.isArray(sig.lan_urls) ? sig.lan_urls.length : 0;
+      $('routeSigVal').textContent = sig.cloudflare_ready ? 'Online' : (sig.cloudflare_checking ? 'Verifying…' : (lanCount > 0 ? 'LAN only' : 'Offline'));
+      $('routeSigNote').textContent = sig.cloudflare_ready
+        ? `Cloudflare + ${lanCount} LAN endpoint${lanCount === 1 ? '' : 's'}`
+        : (sig.cloudflare_checking ? 'Waiting for Cloudflare DNS verification' : 'Cloudflare signalling offline; LAN direct still works');
+    }
+    if ($('routeSignallingNote')) {
+      $('routeSignallingNote').textContent = sig.note || '';
+    }
+  } catch (_) {}
+}
+
+if ($('networkRouteButtons')) {
+  for (const opt of NETWORK_ROUTE_OPTIONS) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'secondary route-pill';
+    btn.dataset.route = opt.id;
+    btn.innerHTML = '<strong>' + opt.label + '</strong><small>' + opt.desc + '</small>';
+    btn.onclick = () => selectNetworkRouteMode(opt.id);
+    $('networkRouteButtons').append(btn);
+  }
+  renderNetworkRouteButtons();
+}
+$('refreshRouteLatencyBtn')?.addEventListener('click', () => loadNetworkRouting(true));
 
  // Wire v8 Theme, Search, Preset & Hero Controls
 applyV8Theme((() => { try { return localStorage.getItem('fb_theme') || 'midnight'; } catch (_) { return 'midnight'; } })());

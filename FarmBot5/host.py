@@ -564,6 +564,8 @@ class Controller:
         self.turn_custom_url = str(settings.get('turn_custom_url', '') or '').strip()
         self.turn_custom_user = str(settings.get('turn_custom_user', '') or '').strip()
         self.turn_custom_pass = str(settings.get('turn_custom_pass', '') or '').strip()
+        rmode = str(settings.get('network_route_mode', 'auto') or 'auto').strip().lower()
+        self.network_route_mode = rmode if rmode in ('auto', 'lan', 'wan_direct', 'azure', 'cloudflare') else 'auto'
         self._cf_sync_status = ''
         self._cf_tunnel = None
         self._cf_turn = None
@@ -639,19 +641,45 @@ class Controller:
                 self._cf_turn.start_latency_monitor(interval_sec=45.0, tunnel_url_fn=_live_tunnel_url)
         return self._cf_turn
 
+    def set_network_route_mode(self, mode):
+        m = str(mode or 'auto').strip().lower()
+        if m not in ('auto', 'lan', 'wan_direct', 'azure', 'cloudflare'):
+            raise ValueError(f'Unknown route mode: {mode}')
+        with self.lock:
+            self.network_route_mode = m
+            self._save_host_settings()
+        return {'ok': True, 'route_mode': self.network_route_mode}
+
     def network_latency(self, refresh=False):
         mgr = self.turn_manager()
         t_url = ''
+        t_checking = False
+        t_running = False
         try:
             if self._cf_tunnel is not None:
-                t_url = str(self._cf_tunnel.status().get('url') or '')
+                tst = self._cf_tunnel.status()
+                t_url = str(tst.get('url') or '')
+                t_checking = bool(tst.get('checking_route'))
+                t_running = bool(tst.get('running'))
         except Exception:
             t_url = ''
         if refresh or mgr.latency_snapshot().get('last_probe_age_sec') is None:
             snap = mgr.probe_paths(cf_tunnel_url=t_url, force=bool(refresh))
         else:
             snap = mgr.latency_snapshot()
-        return {'ok': True, **snap}
+        return {
+            'ok': True,
+            'route_mode': self.network_route_mode,
+            'signalling': {
+                'cloudflare_ready': bool(t_url),
+                'cloudflare_running': t_running,
+                'cloudflare_checking': t_checking,
+                'cloudflare_url': t_url,
+                'lan_urls': self.get_lan_urls(),
+                'note': 'Initial UDP negotiation uses LAN (when on same Wi-Fi) or Cloudflare signalling (when remote).',
+            },
+            **snap,
+        }
 
     def ice_servers(self, force=False):
         try:
@@ -1402,6 +1430,7 @@ class Controller:
                 'turn_custom_url': self.turn_custom_url,
                 'turn_custom_user': self.turn_custom_user,
                 'turn_custom_pass': self.turn_custom_pass,
+                'network_route_mode': self.network_route_mode,
             },
         )
 
@@ -4425,7 +4454,7 @@ class Handler(BaseHTTPRequestHandler):
                     '/api/session-reports/diagnostic', '/api/session-reports/bundle',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
                     '/api/gaming/room', '/api/gaming/icon', '/api/gaming/vdd-status', '/api/gaming/vm-status',
-                    '/api/ice-servers', '/api/network/latency',
+                    '/api/ice-servers', '/api/network/latency', '/api/network/route',
                 )
                 files_allowed = (
                     '/api/pc/drives', '/api/pc/files', '/api/pc/search',
@@ -4888,6 +4917,9 @@ class Handler(BaseHTTPRequestHandler):
                 do_refresh = bool(q.get('refresh', [''])[0] in ('1', 'true'))
                 self.send(200, c.network_latency(refresh=do_refresh))
                 return
+            if path == '/api/network/route':
+                self.send(200, {'ok': True, 'route_mode': c.network_route_mode})
+                return
             if path == '/api/export':
                 out = io.StringIO()
                 w = csv.writer(out)
@@ -4996,7 +5028,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self.has_perm('admin'):
                 if path in ('/api/webrtc/offer', '/api/session-report', '/api/session-reports/chunk'):
                     pass  # Viewing screens and uploading session diagnostics allowed for any authenticated guest
-                elif path in ('/api/p2p/offer', '/api/p2p/close'):
+                elif path in ('/api/p2p/offer', '/api/p2p/close', '/api/network/route'):
                     if not (self.has_perm('pc_control') or self.has_perm('gaming_buddy')):
                         self.send(403, {'error': 'Restricted access: PC Control or Gaming Buddy required'})
                         return
@@ -5045,8 +5077,23 @@ class Handler(BaseHTTPRequestHandler):
                     b['client_is_lan'] = bool(b.get('client_is_lan'))
                 else:
                     b['client_is_lan'] = (not hdr_proxied_p2p) and is_priv_hop
-                # Pass client's observed public HTTP IP + Cloudflare Realtime TURN UDP credentials for WAN CG-NAT traversal
-                if not b['client_is_lan']:
+                # Respect explicit manual route selector (auto / lan / wan_direct / azure / cloudflare)
+                route_mode = str(b.get('route_mode') or c.network_route_mode or 'auto').strip().lower()
+                if route_mode not in ('auto', 'lan', 'wan_direct', 'azure', 'cloudflare'):
+                    route_mode = 'auto'
+                b['route_mode'] = route_mode
+                if route_mode == 'cloudflare':
+                    self.send(200, {'ok': False, 'disabled_by_route': 'cloudflare', 'route_mode': 'cloudflare',
+                                    'error': 'UDP disabled: route mode set to Cloudflare WebSocket'})
+                    return
+                if route_mode == 'lan':
+                    b['client_is_lan'] = True
+                    b['prefer_lan'] = True
+                elif route_mode in ('wan_direct', 'azure'):
+                    b['client_is_lan'] = False
+                    b['prefer_lan'] = False
+                # Pass client's observed public HTTP IP + fastest TURN UDP credentials for WAN / forced-Azure CG-NAT traversal
+                if (not b['client_is_lan']) or route_mode == 'azure':
                     cf_ip = str(self.headers.get('CF-Connecting-IP') or '').strip()
                     if not cf_ip:
                         xff = str(self.headers.get('X-Forwarded-For') or '').strip()
@@ -5056,7 +5103,7 @@ class Handler(BaseHTTPRequestHandler):
                         cf_ip = client_ip_p2p
                     if cf_ip and not b.get('client_http_ip'):
                         b['client_http_ip'] = cf_ip
-                    if not b.get('turn_udp'):
+                    if route_mode != 'wan_direct' and not b.get('turn_udp'):
                         try:
                             t_udp = c.turn_manager().get_turn_udp_creds()
                             if t_udp:
@@ -5070,9 +5117,18 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         direct_offer = None
                     if direct_offer and direct_offer.get('ok'):
+                        direct_offer['route_mode'] = route_mode
                         self.send(200, direct_offer)
                         return
-                self.send(200, c.p2p().create_offer(c, dev_key, perms, b))
+                offer_res = c.p2p().create_offer(c, dev_key, perms, b)
+                offer_res['route_mode'] = route_mode
+                self.send(200, offer_res)
+                return
+            if path == '/api/network/route':
+                try:
+                    self.send(200, c.set_network_route_mode(b.get('route_mode', b.get('mode', 'auto'))))
+                except ValueError as exc:
+                    self.send(400, {'ok': False, 'error': str(exc)})
                 return
             if path == '/api/p2p/close':
                 sid_close = str(b.get('session_id', '') or '')
@@ -6058,11 +6114,22 @@ class Handler(BaseHTTPRequestHandler):
                             ack.set()
                         elif mtype == 'p2p_active':
                             state['p2p_video_paused'] = bool(msg.get('active', False))
+                            if msg.get('transport'):
+                                state['active_transport'] = str(msg.get('transport'))
+                            elif not state['p2p_video_paused']:
+                                state['active_transport'] = 'ws-lan' if state.get('is_lan') else 'ws-cloudflare'
                         elif mtype == 'rx_feedback':
                             try:
                                 from stream_runtime import record_rx_feedback_for_target
                                 c.record_dashboard_sample(self.connection, state['target'], msg, receiver=True)
                                 record_rx_feedback_for_target(state['target'], msg)
+                                if msg.get('rtt_ms') and msg.get('rtt_fresh', True) is not False:
+                                    c.turn_manager().record_e2e_rtt(
+                                        msg.get('rtt_ms'),
+                                        transport=str(msg.get('transport') or state.get('active_transport') or ('ws-lan' if state.get('is_lan') else 'ws-cloudflare')),
+                                        link='lan' if state.get('is_lan') else 'wan',
+                                        target=state['target'],
+                                    )
                             except Exception:
                                 pass
                         elif mtype == 'req_kf':

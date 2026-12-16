@@ -81,7 +81,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private SurfaceView surfaceView;
     private volatile Surface activeSurface;
     private TextView hudBadge;
-    private Button quickFps, quickAudio, quickPad, quickQuality;
+    private Button quickFps, quickAudio, quickPad, quickQuality, quickRoute;
     private LinearLayout hudBar;
     private ScrollView hudScrollWrap;
     private View leftEdgeHandle;
@@ -197,6 +197,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile UdpP2pClient p2pClient;
     private volatile boolean p2pActive = false;
     private volatile String p2pPeerDesc = "";
+    private volatile String p2pTransportLabel = "udp-p2p";
+    private volatile String currentRouteMode = "auto";
     private boolean userPickedQuality = false;
     private Button fpsBtnRef;
     private Button endGameBtnRef;
@@ -374,6 +376,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 rxFb.put("rtt_fresh", lastAckAtMs > 0L && android.os.SystemClock.elapsedRealtime() - lastAckAtMs < 5000L);
                 rxFb.put("late", lateWin);
                 rxFb.put("rtt_ms", Math.round(rttCur * 10.0) / 10.0);
+                rxFb.put("transport", p2pActive ? p2pTransportLabel : (activeStreamIsLan ? "ws-lan" : "ws-cloudflare"));
                 sendJson(rxFb);
             } catch (Exception ignored) {}
             updateDiagOverlayUi();
@@ -618,10 +621,13 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         quickAudio = hudBtn("Audio · " + audioRouteMode, Color.parseColor("#242D40"));
         quickPad = hudBtn("Pad", Color.parseColor("#242D40"));
         quickQuality = hudBtn(quality.getText().toString(), Color.parseColor("#242D40"));
+        currentRouteMode = getSharedPreferences("farmbot5_prefs", MODE_PRIVATE).getString("route_mode", "auto");
+        quickRoute = hudBtn(routeModeShortLabel(currentRouteMode), Color.parseColor("#242D40"));
         quickAudio.setOnClickListener(v -> audioBtnRef.performClick());
         quickPad.setOnClickListener(v -> vpadBtnRef.performClick());
         quickQuality.setOnClickListener(v -> quality.performClick());
-        Button[] options = {quickAudio, quickPad, quickQuality};
+        quickRoute.setOnClickListener(v -> openRoutePickerDialog());
+        Button[] options = {quickAudio, quickPad, quickQuality, quickRoute};
         bar.addView(quickFps, new LinearLayout.LayoutParams(-2, dp(36)));
         for (Button b : options) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(36));
@@ -636,6 +642,58 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         lp.topMargin = dp(6);
         root.addView(bar, lp);
+    }
+
+    private static String routeModeShortLabel(String mode) {
+        if ("lan".equals(mode)) return "Route · LAN";
+        if ("wan_direct".equals(mode)) return "Route · WAN";
+        if ("azure".equals(mode)) return "Route · Azure";
+        if ("cloudflare".equals(mode)) return "Route · CF WS";
+        return "Route · Auto";
+    }
+
+    private static String transportHudTag(String transport, String fallbackLink) {
+        if ("udp-lan".equals(transport)) return "LAN · UDP";
+        if ("udp-direct-wan".equals(transport)) return "WAN · DIRECT UDP";
+        if ("udp-azure-turn".equals(transport)) return "WAN · AZURE UDP";
+        if ("udp-cf-turn".equals(transport)) return "WAN · CF TURN";
+        if ("ws-lan".equals(transport)) return "LAN · WS";
+        if ("ws-cloudflare".equals(transport)) return "WAN · CF WS";
+        return fallbackLink;
+    }
+
+    private void openRoutePickerDialog() {
+        final String[] labels = new String[]{
+            "🟢 Auto — Recommended (best working route)",
+            "🏠 Direct LAN (force Wi-Fi / hotspot)",
+            "⚡ Direct WAN (prefer internet P2P)",
+            "☁️ Azure UDP (force Hyderabad relay)",
+            "🌐 Cloudflare (force WebSocket fallback)"
+        };
+        final String[] keys = new String[]{"auto", "lan", "wan_direct", "azure", "cloudflare"};
+        int checked = 0;
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i].equals(currentRouteMode)) { checked = i; break; }
+        }
+        new android.app.AlertDialog.Builder(this)
+            .setTitle("Network & Routing")
+            .setSingleChoiceItems(labels, checked, (dlg, which) -> {
+                String chosen = keys[which];
+                currentRouteMode = chosen;
+                getSharedPreferences("farmbot5_prefs", MODE_PRIVATE).edit().putString("route_mode", chosen).apply();
+                if (quickRoute != null) quickRoute.setText(routeModeShortLabel(chosen));
+                new Thread(() -> {
+                    try {
+                        JSONObject body = new JSONObject();
+                        body.put("route_mode", chosen);
+                        FarmBotApi.postJson(NativeConsoleActivity.this, "/api/network/route", body);
+                    } catch (Exception ignored) {}
+                }).start();
+                dlg.dismiss();
+                restartStream();
+            })
+            .setNegativeButton("Cancel", null)
+            .show();
     }
 
     private void buildHudOverlay(FrameLayout root) {
@@ -2294,7 +2352,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             root.put("intended", intended);
 
             JSONObject actual = new JSONObject();
-            actual.put("transport", p2pActive ? "udp-p2p" : "websocket");
+            String resolvedTransport = p2pActive ? p2pTransportLabel : (activeStreamIsLan ? "ws-lan" : "ws-cloudflare");
+            actual.put("transport", resolvedTransport);
+            actual.put("route_mode", currentRouteMode);
+            UdpP2pClient p2pSnap = p2pClient;
+            if (p2pSnap != null) {
+                JSONObject rtts = p2pSnap.getCandidateRttsJson();
+                if (rtts.length() > 0) actual.put("route_candidates_ms", rtts);
+            }
             actual.put("link", activeStreamIsLan ? "lan" : "wan");
             actual.put("width", videoWidth);
             actual.put("height", videoHeight);
@@ -3429,29 +3494,36 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                         }, "FarmBot6-MediaCodecIn");
                         feederThread.start();
 
-                        // FarmBot v7: Direct authenticated UDP P2P + XOR-FEC for both LAN & WAN on physical monitors AND Gaming VM!
-                        // Falls back automatically to Dual-Socket WebSocket if UDP cannot establish or stalls.
-                        if (!p2pStarted && (currentTarget.startsWith("monitor:") || "vm:gaming".equals(currentTarget))) {
+                        // FarmBot v7/v8: Route-aware UDP P2P + XOR-FEC (Auto RTT racing / LAN / Direct WAN / Azure UDP / Cloudflare WS)
+                        currentRouteMode = getSharedPreferences("farmbot5_prefs", MODE_PRIVATE).getString("route_mode", "auto");
+                        if (quickRoute != null) uiHandler.post(() -> quickRoute.setText(routeModeShortLabel(currentRouteMode)));
+                        if (!"cloudflare".equals(currentRouteMode) && !p2pStarted && (currentTarget.startsWith("monitor:") || "vm:gaming".equals(currentTarget))) {
                             p2pStarted = true;
                             stopP2pClient();
                             final OutputStream mainWsOut = out;
+                            final UdpP2pClient[] clientRef = new UdpP2pClient[1];
                             UdpP2pClient client = new UdpP2pClient(NativeConsoleActivity.this, new UdpP2pClient.Listener() {
                                 @Override
                                 public void onP2pConnected(String peerDesc, String infoJson) {
                                     if (!running || myGen != sessionGen) return;
+                                    String tLabel = (clientRef[0] != null) ? clientRef[0].getActiveTransportLabel() : "udp-p2p";
                                     // Atomic keyframe-gated handover from WebSocket -> UDP P2P (zero packet interleaving!)
                                     synchronized (transportHandoverLock) {
                                         activeTransportGen++;
                                         activeTransportIsUdp = true;
                                         p2pActive = true;
                                         p2pPeerDesc = peerDesc;
+                                        p2pTransportLabel = tLabel;
                                         packetQueue.clear();
                                         feederSeenKey.set(false);
                                     }
-                                    recordDiagAnomaly("Transport switch -> UDP P2P (" + peerDesc + ")");
+                                    recordDiagAnomaly("Transport switch -> " + tLabel + " (" + peerDesc + ")");
                                     try {
-                                        byte[] b = "{\"type\":\"p2p_active\",\"active\":true}".getBytes(StandardCharsets.UTF_8);
-                                        writeWsFrameTo(mainWsOut, sendLock, 0x1, b);
+                                        JSONObject pa = new JSONObject();
+                                        pa.put("type", "p2p_active");
+                                        pa.put("active", true);
+                                        pa.put("transport", tLabel);
+                                        writeWsFrameTo(mainWsOut, sendLock, 0x1, pa.toString().getBytes(StandardCharsets.UTF_8));
                                     } catch (Exception ignored) {}
                                     uiHandler.post(() -> updateDiagOverlayUi());
                                 }
@@ -3509,8 +3581,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                     uiHandler.post(() -> updateDiagOverlayUi());
                                 }
                             });
+                            clientRef[0] = client;
                             p2pClient = client;
-                            client.startAsync(currentTarget, effQuality, currentFps, negotiatedCodec, gamingMode, usedLan, diagRunId);
+                            client.startAsync(currentTarget, effQuality, currentFps, negotiatedCodec, gamingMode, usedLan, diagRunId, currentRouteMode);
                         }
 
                         // Stage 3: Hardware SurfaceFlinger VSync Drain Thread:
@@ -3663,7 +3736,11 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                             uiHandler.post(() -> {
                                                 boolean fresh = lastAckAtMs > 0L && android.os.SystemClock.elapsedRealtime() - lastAckAtMs < 5000L;
                                                 String timing = fresh ? String.format(Locale.US, " · %.0f ms RTT", diagLastInputRttMs) : "";
-                                                hudBadge.setText(String.format(Locale.US, "%s%s · %s · %d FPS%s · %dx%d", seatPrefix, linkTag, encTag, fps, timing, cw, ch));
+                                                String activeTag = transportHudTag(
+                                                    p2pActive ? p2pTransportLabel : (activeStreamIsLan ? "ws-lan" : "ws-cloudflare"),
+                                                    linkTag
+                                                );
+                                                hudBadge.setText(String.format(Locale.US, "%s%s · %s · %d FPS%s · %dx%d", seatPrefix, activeTag, encTag, fps, timing, cw, ch));
                                                 hudBadge.setTextColor(badgeColor);
                                                 if (quickFps != null) {
                                                     quickFps.setText(fps + " FPS");

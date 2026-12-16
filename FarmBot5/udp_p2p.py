@@ -520,6 +520,16 @@ class UdpP2pSession:
                     continue
                 mtype = msg.get('type')
                 if mtype == 'rx_feedback':
+                    try:
+                        if msg.get('rtt_ms') and msg.get('rtt_fresh', True) is not False and hasattr(self.ctrl, 'turn_manager'):
+                            self.ctrl.turn_manager().record_e2e_rtt(
+                                msg.get('rtt_ms'),
+                                transport=str(msg.get('transport') or 'udp-p2p'),
+                                link='lan' if self.prefer_lan else 'wan',
+                                target=self.target,
+                            )
+                    except Exception:
+                        pass
                     if self.target == 'vm:gaming' and self._vm_ctrl_ws is not None:
                         try:
                             self._vm_ctrl_ws.send_text(json.dumps(msg))
@@ -908,6 +918,16 @@ class NativeCppUdpSession:
             return
         mtype = msg.get('type')
         if mtype == 'rx_feedback':
+            try:
+                if msg.get('rtt_ms') and msg.get('rtt_fresh', True) is not False and hasattr(self.ctrl, 'turn_manager'):
+                    self.ctrl.turn_manager().record_e2e_rtt(
+                        msg.get('rtt_ms'),
+                        transport=str(msg.get('transport') or ('udp-azure-turn' if self.turn_source == 'custom_turn' else ('udp-cf-turn' if self.turn_source else 'udp-lan'))),
+                        link='lan' if self.prefer_lan else 'wan',
+                        target=self.target,
+                    )
+            except Exception:
+                pass
             try:
                 import stream_runtime as _sr
                 _sr.record_rx_feedback_for_target(self.target, msg)

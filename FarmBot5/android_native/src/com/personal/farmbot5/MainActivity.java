@@ -242,6 +242,21 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public String routeMode() {
+            String m = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("route_mode", "auto");
+            return (m != null && !m.isEmpty()) ? m : "auto";
+        }
+
+        @JavascriptInterface
+        public void setRouteMode(String mode) {
+            String clean = (mode != null ? mode.trim().toLowerCase() : "auto");
+            if (!"lan".equals(clean) && !"wan_direct".equals(clean) && !"azure".equals(clean) && !"cloudflare".equals(clean)) {
+                clean = "auto";
+            }
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString("route_mode", clean).apply();
+        }
+
+        @JavascriptInterface
         public void dashboardState(int state) {
             runOnUiThread(() -> {
                 if (pageHadError || statusLabel == null) return;

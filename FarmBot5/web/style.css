@@ -1892,6 +1892,42 @@ main {
 .live-card small, .more-grid strong { color: var(--accent); font-weight: 650; }
 .more-grid button { min-height: 100px; }
 .more-grid button:hover, button.live-card:hover { background: var(--panel-alt); border-color: var(--accent); }
+.route-grid {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.route-pill {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  text-align: left;
+  padding: 12px 14px;
+  border-radius: 13px;
+  border: 1px solid var(--line);
+  background: var(--panel-alt);
+  min-height: 68px;
+}
+.route-pill strong { font-size: 13.5px; color: var(--white); }
+.route-pill small { font-size: 11.5px; color: var(--muted); font-weight: 450; }
+.route-pill.is-selected {
+  border-color: var(--accent);
+  background: rgba(185, 166, 255, 0.16);
+  box-shadow: 0 0 0 1px rgba(185, 166, 255, 0.35);
+}
+.route-metrics {
+  display: grid;
+  gap: 10px;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+@media (max-width: 980px) {
+  .route-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .route-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 520px) {
+  .route-grid { grid-template-columns: 1fr; }
+}
 #playSession {
   display: flex;
   align-items: center;

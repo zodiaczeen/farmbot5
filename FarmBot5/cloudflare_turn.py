@@ -256,6 +256,7 @@ class CloudflareTurnManager:
         self._monitor_thread = None
         self._monitor_stop = threading.Event()
         self._tunnel_url_fn = None
+        self._e2e = {}
 
     def configure(self, key_id=None, api_token=None, sync_url=None, sync_secret=None,
                   custom_url=None, custom_user=None, custom_pass=None):
@@ -514,6 +515,28 @@ class CloudflareTurnManager:
     def stop_latency_monitor(self):
         self._monitor_stop.set()
 
+    def record_e2e_rtt(self, rtt_ms, transport='', link='', target=''):
+        """Record real Phone-to-Game end-to-end RTT from live receiver feedback or room_ping."""
+        try:
+            val = float(rtt_ms)
+        except (TypeError, ValueError):
+            return
+        if val <= 0.1 or val >= 5000.0:
+            return
+        now = time.monotonic()
+        with self._lock:
+            prev = self._e2e or {}
+            prev_ewma = prev.get('ewma_ms')
+            ewma = val if prev_ewma is None else (0.7 * float(prev_ewma) + 0.3 * val)
+            self._e2e = {
+                'last_ms': round(val, 1),
+                'ewma_ms': round(ewma, 1),
+                'transport': str(transport or prev.get('transport') or ''),
+                'link': str(link or prev.get('link') or ''),
+                'target': str(target or prev.get('target') or ''),
+                'updated_at': now,
+            }
+
     def latency_snapshot(self):
         now = time.monotonic()
         with self._lock:
@@ -527,11 +550,22 @@ class CloudflareTurnManager:
                     'failures': int(v.get('failures') or 0),
                     'age_sec': round(max(0.0, now - float(v.get('checked_at') or now)), 1),
                 }
+            e2e_out = None
+            if self._e2e and (now - float(self._e2e.get('updated_at') or 0.0)) <= 60.0:
+                e2e_out = {
+                    'last_ms': self._e2e.get('last_ms'),
+                    'ewma_ms': self._e2e.get('ewma_ms'),
+                    'transport': self._e2e.get('transport', ''),
+                    'link': self._e2e.get('link', ''),
+                    'target': self._e2e.get('target', ''),
+                    'age_sec': round(max(0.0, now - float(self._e2e.get('updated_at') or now)), 1),
+                }
             return {
                 'best_wan_path': self._best_wan_path,
                 'best_relay_source': self._best_relay_source or self._cached_source,
                 'active_source': self._cached_source,
                 'last_probe_age_sec': round(max(0.0, now - self._last_probe_at), 1) if self._last_probe_at > 0 else None,
+                'e2e': e2e_out,
                 'paths': paths,
             }
 

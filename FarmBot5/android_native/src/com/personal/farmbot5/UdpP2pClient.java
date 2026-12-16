@@ -67,6 +67,25 @@ public class UdpP2pClient {
     private volatile boolean handshakeDone = false;
     private volatile boolean notifiedConnected = false;
     private volatile String pendingInfoJson = "";
+    private volatile String activeTransportLabel = "udp-p2p";
+    private volatile String activeRouteMode = "auto";
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> candidateRttsMs = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public String getActiveTransportLabel() {
+        return activeTransportLabel;
+    }
+
+    public String getActiveRouteMode() {
+        return activeRouteMode;
+    }
+
+    public JSONObject getCandidateRttsJson() {
+        JSONObject out = new JSONObject();
+        for (Map.Entry<String, Long> e : candidateRttsMs.entrySet()) {
+            try { out.put(e.getKey(), e.getValue()); } catch (Exception ignored) {}
+        }
+        return out;
+    }
     private final java.util.ArrayDeque<Long> lossEpisodeTimestamps = new java.util.ArrayDeque<>();
     private final java.util.TreeMap<Long, byte[]> reorderPending = new java.util.TreeMap<>();
     private int reorderedRepaired = 0;
@@ -132,11 +151,17 @@ public class UdpP2pClient {
     }
 
     public void startAsync(String target, String quality, int fps, String codec, boolean gaming) {
-        startAsync(target, quality, fps, codec, gaming, false, "");
+        startAsync(target, quality, fps, codec, gaming, false, "", "auto");
     }
 
     public void startAsync(String target, String quality, int fps, String codec, boolean gaming, boolean preferLan, String runId) {
-        new Thread(() -> runSession(target, quality, fps, codec, gaming, preferLan, runId), "FarmBot7-UdpP2P").start();
+        startAsync(target, quality, fps, codec, gaming, preferLan, runId, "auto");
+    }
+
+    public void startAsync(String target, String quality, int fps, String codec, boolean gaming, boolean preferLan, String runId, String routeMode) {
+        final String mode = (routeMode != null && !routeMode.isEmpty()) ? routeMode.trim().toLowerCase() : "auto";
+        this.activeRouteMode = mode;
+        new Thread(() -> runSession(target, quality, fps, codec, gaming, preferLan, runId, mode), "FarmBot7-UdpP2P").start();
     }
 
     public boolean sendControlJson(String jsonText) {
@@ -188,6 +213,21 @@ public class UdpP2pClient {
         System.arraycopy(tokenPrefix, 0, pkt, 5, 8);
         if (blen > 0) System.arraycopy(body, 0, pkt, HEADER_LEN, blen);
         return pkt;
+    }
+
+    private static boolean isPrivateLanIp(String ip) {
+        if (ip == null) return false;
+        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("127.")) return true;
+        if (ip.startsWith("172.")) {
+            String[] p = ip.split("\\.");
+            if (p.length == 4) {
+                try {
+                    int b = Integer.parseInt(p[1]);
+                    return b >= 16 && b <= 31;
+                } catch (Exception ignored) {}
+            }
+        }
+        return false;
     }
 
     private static String getLocalIpv4() {
@@ -278,16 +318,18 @@ public class UdpP2pClient {
         return out;
     }
 
-    private void runSession(String target, String quality, int fps, String codec, boolean gaming, boolean preferLan, String runId) {
+    private void runSession(String target, String quality, int fps, String codec, boolean gaming, boolean preferLan, String runId, String routeMode) {
         try {
+            if ("cloudflare".equals(routeMode)) return;
             DatagramSocket s = new DatagramSocket();
             s.setReceiveBufferSize(512 * 1024);
             s.setSendBufferSize(256 * 1024);
             this.sock = s;
 
+            boolean skipStun = preferLan && !"wan_direct".equals(routeMode) && !"azure".equals(routeMode);
             String localIp = getLocalIpv4();
             int localPort = s.getLocalPort();
-            String[] stun = preferLan ? new String[]{"", "0"} : stunDiscover(s, rng);
+            String[] stun = skipStun ? new String[]{"", "0"} : stunDiscover(s, rng);
             if (closed.get()) return;
 
             JSONObject req = new JSONObject();
@@ -296,7 +338,8 @@ public class UdpP2pClient {
             req.put("fps", fps);
             req.put("codec", codec);
             req.put("gaming", gaming);
-            req.put("prefer_lan", preferLan);
+            req.put("prefer_lan", "lan".equals(routeMode) || (preferLan && "auto".equals(routeMode)));
+            req.put("route_mode", routeMode);
             if (runId != null && !runId.isEmpty()) req.put("run_id", runId);
             req.put("client_local_ip", localIp);
             req.put("client_local_port", localPort);
@@ -311,16 +354,26 @@ public class UdpP2pClient {
             if (tokenBytes == null || tokenBytes.length < 16) return;
             tokenPrefix = Arrays.copyOf(tokenBytes, 8);
 
+            final String turnSource = resp.optString("turn_source", "");
+            final String relayLabel = "custom_turn".equals(turnSource) ? "udp-azure-turn" : "udp-cf-turn";
             final List<Object[]> lanCandidates = new ArrayList<>();
             final List<Object[]> stunCandidates = new ArrayList<>();
             final List<Object[]> relayCandidates = new ArrayList<>();
+            final java.util.concurrent.ConcurrentHashMap<String, String> endpointLabels = new java.util.concurrent.ConcurrentHashMap<>();
+            final java.util.concurrent.ConcurrentHashMap<String, Long> firstSentMs = new java.util.concurrent.ConcurrentHashMap<>();
+            candidateRttsMs.clear();
+
             int hostLocalPort = resp.optInt("host_port", 0);
             JSONArray lanArr = resp.optJSONArray("host_lan_ips");
-            if (lanArr != null && hostLocalPort > 0) {
+            if (lanArr != null && hostLocalPort > 0 && !"wan_direct".equals(routeMode) && !"azure".equals(routeMode)) {
                 for (int i = 0; i < lanArr.length(); i++) {
                     String lip = lanArr.optString(i, "");
                     if (!lip.isEmpty()) {
-                        try { lanCandidates.add(new Object[]{InetAddress.getByName(lip), hostLocalPort}); } catch (Exception ignored) {}
+                        try {
+                            InetAddress ia = InetAddress.getByName(lip);
+                            lanCandidates.add(new Object[]{ia, hostLocalPort});
+                            endpointLabels.put(ia.getHostAddress() + ":" + hostLocalPort, "udp-lan");
+                        } catch (Exception ignored) {}
                     }
                 }
             }
@@ -330,40 +383,63 @@ public class UdpP2pClient {
             int relayPort = resp.optInt("host_relay_port", 0);
             String pubIp = resp.optString("host_public_ip", "");
             int pubPort = resp.optInt("host_public_port", 0);
-            if (!stunIp.isEmpty() && stunPort > 0) {
-                try { stunCandidates.add(new Object[]{InetAddress.getByName(stunIp), stunPort}); } catch (Exception ignored) {}
+            if (!"lan".equals(routeMode) && !"azure".equals(routeMode) && !stunIp.isEmpty() && stunPort > 0) {
+                try {
+                    InetAddress ia = InetAddress.getByName(stunIp);
+                    stunCandidates.add(new Object[]{ia, stunPort});
+                    endpointLabels.put(ia.getHostAddress() + ":" + stunPort, "udp-direct-wan");
+                } catch (Exception ignored) {}
             }
-            if (!relayIp.isEmpty() && relayPort > 0) {
-                try { relayCandidates.add(new Object[]{InetAddress.getByName(relayIp), relayPort}); } catch (Exception ignored) {}
+            if (!"lan".equals(routeMode) && !"wan_direct".equals(routeMode) && !relayIp.isEmpty() && relayPort > 0) {
+                try {
+                    InetAddress ia = InetAddress.getByName(relayIp);
+                    relayCandidates.add(new Object[]{ia, relayPort});
+                    endpointLabels.put(ia.getHostAddress() + ":" + relayPort, relayLabel);
+                } catch (Exception ignored) {}
             }
             // Backwards compatibility with older hosts that only send host_public_ip/port
-            if (stunCandidates.isEmpty() && relayCandidates.isEmpty() && !pubIp.isEmpty() && pubPort > 0) {
-                try { stunCandidates.add(new Object[]{InetAddress.getByName(pubIp), pubPort}); } catch (Exception ignored) {}
+            if (!"lan".equals(routeMode) && stunCandidates.isEmpty() && relayCandidates.isEmpty() && !pubIp.isEmpty() && pubPort > 0) {
+                try {
+                    InetAddress ia = InetAddress.getByName(pubIp);
+                    boolean isRelay = resp.optBoolean("turn_relay", false) || "azure".equals(routeMode);
+                    if (isRelay) {
+                        relayCandidates.add(new Object[]{ia, pubPort});
+                        endpointLabels.put(ia.getHostAddress() + ":" + pubPort, relayLabel);
+                    } else {
+                        stunCandidates.add(new Object[]{ia, pubPort});
+                        endpointLabels.put(ia.getHostAddress() + ":" + pubPort, "udp-direct-wan");
+                    }
+                } catch (Exception ignored) {}
             }
             if (lanCandidates.isEmpty() && stunCandidates.isEmpty() && relayCandidates.isEmpty()) return;
 
+            final boolean raceWanBestRtt = "auto".equals(routeMode) && !stunCandidates.isEmpty() && !relayCandidates.isEmpty();
             final byte[] helloPkt = buildPacket(PKT_HELLO, tokenBytes);
             Thread puncher = new Thread(() -> {
                 long startPunch = System.currentTimeMillis();
                 long endPunch = startPunch + 3000L;
                 while (!closed.get() && !handshakeDone && !active.get() && System.currentTimeMillis() < endPunch) {
-                    long elapsed = System.currentTimeMillis() - startPunch;
+                    long nowP = System.currentTimeMillis();
+                    long elapsed = nowP - startPunch;
                     // Tier 1 (0ms): Direct LAN UDP (~2-5ms, 0 relay cost)
                     for (Object[] c : lanCandidates) {
-                        sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
+                        InetAddress ia = (InetAddress) c[0]; int pt = (Integer) c[1];
+                        firstSentMs.putIfAbsent(ia.getHostAddress() + ":" + pt, nowP);
+                        sendRaw(helloPkt, ia, pt);
                     }
-                    // Tier 2 (350ms): Direct Public STUN P2P UDP (~15-40ms, 0 relay hop if NAT allows)
-                    long stunDelay = lanCandidates.isEmpty() ? 0L : 350L;
-                    if (elapsed >= stunDelay) {
+                    // Tier 2 & 3 (after 220ms LAN head-start): punch Direct STUN & Best TURN Relay in parallel
+                    // so we compare actual measured RTT instead of blindly taking the first responder!
+                    long wanDelay = lanCandidates.isEmpty() ? 0L : 220L;
+                    if (elapsed >= wanDelay) {
                         for (Object[] c : stunCandidates) {
-                            sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
+                            InetAddress ia = (InetAddress) c[0]; int pt = (Integer) c[1];
+                            firstSentMs.putIfAbsent(ia.getHostAddress() + ":" + pt, nowP);
+                            sendRaw(helloPkt, ia, pt);
                         }
-                    }
-                    // Tier 3 (700ms): Lowest-latency TURN Relay UDP (Azure Hyderabad / Cloudflare, punches Symmetric 5G CG-NAT)
-                    long relayDelay = (lanCandidates.isEmpty() ? 0L : 350L) + (stunCandidates.isEmpty() ? 0L : 350L);
-                    if (elapsed >= relayDelay) {
                         for (Object[] c : relayCandidates) {
-                            sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
+                            InetAddress ia = (InetAddress) c[0]; int pt = (Integer) c[1];
+                            firstSentMs.putIfAbsent(ia.getHostAddress() + ":" + pt, nowP);
+                            sendRaw(helloPkt, ia, pt);
                         }
                     }
                     try { Thread.sleep(100); } catch (InterruptedException ignored) { break; }
@@ -371,11 +447,16 @@ public class UdpP2pClient {
             }, "FarmBot6-UdpPunch");
             puncher.start();
 
-            s.setSoTimeout(300);
+            s.setSoTimeout(200);
             byte[] buf = new byte[2048];
             DatagramPacket dp = new DatagramPacket(buf, buf.length);
             long startWaitMs = System.currentTimeMillis();
             long lastKeepaliveMs = startWaitMs;
+            long bestPickDeadlineMs = 0L;
+            InetAddress bestAddr = null;
+            int bestPort = 0;
+            String bestLabel = "udp-p2p";
+            long bestRttMs = Long.MAX_VALUE;
             notifiedConnected = false;
             handshakeDone = false;
             pendingInfoJson = "";
@@ -384,8 +465,17 @@ public class UdpP2pClient {
 
             while (!closed.get()) {
                 long now = System.currentTimeMillis();
+                // Commit lowest-RTT WAN winner once the 200ms comparison window expires
+                if (!handshakeDone && bestAddr != null && bestPickDeadlineMs > 0L && now >= bestPickDeadlineMs) {
+                    peerAddr = bestAddr;
+                    peerPort = bestPort;
+                    activeTransportLabel = bestLabel;
+                    handshakeDone = true;
+                    // Re-confirm winning path so farmbot7_nvenc.exe locks onto the lowest-latency peer
+                    sendRaw(helloPkt, peerAddr, peerPort);
+                }
                 // N2: Stay on WebSocket if UDP fails to deliver a verified keyframe within 3.5s of start!
-                if (!active.get() && (now - startWaitMs) > (handshakeDone ? 3500L : 2800L)) {
+                if (!active.get() && (now - startWaitMs) > (handshakeDone ? 3500L : 3000L)) {
                     break;
                 }
                 // N4: Video-progress watchdog runs independently of control/keepalive packets!
@@ -426,17 +516,62 @@ public class UdpP2pClient {
                 if (!tokOk) continue;
 
                 int ptype = buf[4] & 0xFF;
-                lastRxMs = System.currentTimeMillis();
+                long rxNow = System.currentTimeMillis();
+                lastRxMs = rxNow;
 
                 if (ptype == PKT_HELLO_ACK) {
-                    peerAddr = dp.getAddress();
-                    peerPort = dp.getPort();
-                    handshakeDone = true;
+                    InetAddress fromAddr = dp.getAddress();
+                    int fromPort = dp.getPort();
+                    String epKey = fromAddr.getHostAddress() + ":" + fromPort;
+                    String candLabel = endpointLabels.get(epKey);
+                    if (candLabel == null) {
+                        candLabel = isPrivateLanIp(fromAddr.getHostAddress()) ? "udp-lan" : "udp-direct-wan";
+                    }
+                    Long sentAt = firstSentMs.get(epKey);
+                    long candRtt = (sentAt != null && rxNow >= sentAt) ? (rxNow - sentAt) : 50L;
+                    candidateRttsMs.put(candLabel, candRtt);
                     if (len > HEADER_LEN + 16) {
                         String infoJson = new String(buf, HEADER_LEN + 16, len - (HEADER_LEN + 16), StandardCharsets.UTF_8);
                         if (!infoJson.isEmpty()) pendingInfoJson = infoJson;
                     }
+                    if (!handshakeDone) {
+                        if ("udp-lan".equals(candLabel) || !raceWanBestRtt) {
+                            peerAddr = fromAddr;
+                            peerPort = fromPort;
+                            activeTransportLabel = candLabel;
+                            handshakeDone = true;
+                        } else {
+                            // Compare WAN Direct STUN vs TURN Relay RTT (prefer direct WAN if within 12ms tie!)
+                            boolean better = (bestAddr == null)
+                                || ("udp-direct-wan".equals(candLabel) && candRtt <= bestRttMs + 12L)
+                                || (!"udp-direct-wan".equals(bestLabel) && candRtt < bestRttMs)
+                                || ("udp-direct-wan".equals(bestLabel) && candRtt + 12L < bestRttMs);
+                            if (better) {
+                                bestAddr = fromAddr;
+                                bestPort = fromPort;
+                                bestLabel = candLabel;
+                                bestRttMs = candRtt;
+                            }
+                            if (bestPickDeadlineMs == 0L) {
+                                bestPickDeadlineMs = rxNow + 200L;
+                            }
+                            // If both direct WAN and TURN relay answered, commit winner immediately!
+                            if (candidateRttsMs.containsKey("udp-direct-wan") && candidateRttsMs.containsKey(relayLabel)) {
+                                peerAddr = bestAddr;
+                                peerPort = bestPort;
+                                activeTransportLabel = bestLabel;
+                                handshakeDone = true;
+                                sendRaw(helloPkt, peerAddr, peerPort);
+                            }
+                        }
+                    }
                 } else if (ptype == PKT_VIDEO_CHUNK) {
+                    if (!handshakeDone && bestAddr != null) {
+                        peerAddr = bestAddr;
+                        peerPort = bestPort;
+                        activeTransportLabel = bestLabel;
+                        handshakeDone = true;
+                    }
                     if (len < HEADER_LEN + 11) continue;
                     handleVideoChunk(buf, HEADER_LEN, len - HEADER_LEN);
                 } else if (ptype == PKT_FEC_PARITY) {

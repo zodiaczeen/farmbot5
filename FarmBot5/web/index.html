@@ -803,11 +803,25 @@
             </div>
           </section>
         </div>
-        <section class="panel stack">
+        <section class="panel stack" id="networkRoutingPanel">
           <div class="heading">
-            <h2>Network</h2>
-            <button type="button" data-connection class="secondary small-btn">Test connection</button>
+            <div>
+              <h2>Network &amp; Routing</h2>
+              <small>Choose how your phone and PC connect, or let Auto pick the lowest-latency route.</small>
+            </div>
+            <div class="actions">
+              <button type="button" id="refreshRouteLatencyBtn" class="secondary small-btn">Probe latency</button>
+              <button type="button" data-connection class="secondary small-btn">Test connection</button>
+            </div>
           </div>
+          <div id="networkRouteButtons" class="route-grid"></div>
+          <div id="networkLatencyGrid" class="route-metrics">
+            <article class="live-card"><small>Phone → Game RTT</small><strong id="routeE2eVal">—</strong><span id="routeE2eNote">No active stream</span></article>
+            <article class="live-card"><small>Azure UDP Relay</small><strong id="routeAzVal">—</strong><span id="routeAzNote">Probing…</span></article>
+            <article class="live-card"><small>Direct STUN / CF Edge</small><strong id="routeStunVal">—</strong><span id="routeStunNote">Probing…</span></article>
+            <article class="live-card"><small>Signalling</small><strong id="routeSigVal">—</strong><span id="routeSigNote">LAN / Cloudflare</span></article>
+          </div>
+          <small id="routeSignallingNote" class="small-note"></small>
           <div id="streamHistory" tabindex="-1">
             <div class="actions" id="chartMode">
               <button type="button" class="secondary small-btn" data-history="saved">Recent sessions</button>

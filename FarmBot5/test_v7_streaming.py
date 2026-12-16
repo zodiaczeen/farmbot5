@@ -888,6 +888,34 @@ class CloudflareTurnTests(unittest.TestCase):
         for sym in ('md5_digest', 'hmac_sha1', 'turn_allocate_and_permit', 'send_turn_channel_bind', 'send_peer_packet'):
             self.assertIn(sym, cpp)
 
+    def test_manual_route_selector_e2e_rtt_and_accurate_transport_labels(self):
+        import cloudflare_turn as cft
+
+        mgr = cft.CloudflareTurnManager(custom_url='172.198.51.73:3478', custom_user='farmbot', custom_pass='pw')
+        mgr.record_e2e_rtt(34.5, transport='udp-azure-turn', link='wan', target='vm:gaming')
+        mgr.record_e2e_rtt(30.5, transport='udp-azure-turn', link='wan', target='vm:gaming')
+        snap = mgr.latency_snapshot()
+        self.assertIsNotNone(snap['e2e'])
+        self.assertEqual(snap['e2e']['transport'], 'udp-azure-turn')
+        self.assertEqual(snap['e2e']['last_ms'], 30.5)
+        self.assertGreater(snap['e2e']['ewma_ms'], 30.0)
+
+        # Android UDP client compares WAN RTTs & emits distinct transport labels (never lumping all under udp-p2p)
+        u2p_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'UdpP2pClient.java').read_text(encoding='utf-8')
+        for label in ('udp-lan', 'udp-direct-wan', 'udp-azure-turn', 'udp-cf-turn', 'bestPickDeadlineMs', 'route_mode'):
+            self.assertIn(label, u2p_java)
+        nca_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'NativeConsoleActivity.java').read_text(encoding='utf-8')
+        for sym in ('openRoutePickerDialog', 'route_candidates_ms', 'ws-cloudflare', 'quickRoute'):
+            self.assertIn(sym, nca_java)
+        # Windows/Android shared Settings UI exposes all 5 route options and live latency cards
+        idx_html = (HERE / 'web' / 'index.html').read_text(encoding='utf-8')
+        self.assertIn('id="networkRoutingPanel"', idx_html)
+        self.assertIn('id="networkRouteButtons"', idx_html)
+        self.assertIn('id="routeE2eVal"', idx_html)
+        app_js = (HERE / 'web' / 'app.js').read_text(encoding='utf-8')
+        for sym in ('NETWORK_ROUTE_OPTIONS', 'selectNetworkRouteMode', '/api/network/route', '/api/network/latency'):
+            self.assertIn(sym, app_js)
+
 
 if __name__ == '__main__':
     unittest.main()
