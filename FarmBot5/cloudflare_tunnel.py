@@ -194,6 +194,8 @@ class CloudflareTunnelManager:
         self._publish_fail_streak = 0
         self._publish_refresh_sec = 8 * 60.0  # Refresh directory heartbeat every 8 min (well inside 30 min TTL)
         self._last_tick_wall = time.time()
+        self._retry_after = 0.0
+        self._rate_limit_streak = 0
         atexit.register(self.stop)
 
     def available(self):
@@ -244,6 +246,8 @@ class CloudflareTunnelManager:
             self._publish_ok = False
             self._publish_fail_streak = 0
             self._last_tick_wall = time.time()
+            self._retry_after = 0.0
+            self._rate_limit_streak = 0
             self._spawn_unlocked(exe)
             if self._mode == 'named' and self._url and self.on_url:
                 self._trigger_publish_async(self._url)
@@ -267,10 +271,10 @@ class CloudflareTunnelManager:
 
     def _spawn_unlocked(self, exe):
         if self._mode == 'named':
-            cmd = [exe, 'tunnel', '--no-autoupdate', 'run', '--token', self._token]
+            cmd = [exe, 'tunnel', '--no-autoupdate', '--protocol', 'http2', 'run', '--token', self._token]
         else:
             cmd = [
-                exe, 'tunnel', '--no-autoupdate',
+                exe, 'tunnel', '--no-autoupdate', '--protocol', 'http2',
                 '--url', f'http://127.0.0.1:{self.port}',
             ]
         self._proc = subprocess.Popen(
@@ -304,10 +308,20 @@ class CloudflareTunnelManager:
                                 self._quick_pending = True
                                 self._publish_ok = False
                                 self._publish_fail_streak = 0
+                            self._rate_limit_streak = 0
+                            self._retry_after = 0.0
                         self._trigger_publish_async(new_url)
+                    elif 'status 429' in line.lower() or 'too many requests' in line.lower():
+                        with self._lock:
+                            if proc is not self._proc:
+                                return
+                            self._rate_limit_streak = min(4, self._rate_limit_streak + 1)
+                            wait_s = min(300.0, 60.0 * (2 ** (self._rate_limit_streak - 1)))
+                            self._retry_after = time.monotonic() + wait_s
+                            self._error = f'Cloudflare quick tunnel rate-limited (429); retrying in {int(wait_s)}s (LAN QR/URL works now)'
                     elif 'ERR ' in line or 'failed to' in line.lower():
                         with self._lock:
-                            if not self._url:
+                            if not self._url and not self._error:
                                 self._error = line.strip()[:220]
             except Exception:
                 pass
@@ -430,11 +444,16 @@ class CloudflareTunnelManager:
                 self._last_publish_attempt_at = 0.0
         if not exe:
             return False
-        # 1. Process crashed/exited unexpectedly -> respawn immediately!
+        # 1. Process crashed/exited unexpectedly -> respawn with backoff (never hammer Cloudflare 429!)
         if proc is None or proc.poll() is not None:
             named_url = ''
             with self._lock:
                 if self._stop_ev.is_set():
+                    return False
+                if now_m < self._retry_after:
+                    return False
+                if (now_w - started_at) < 10.0 and self._retry_after <= 0.0:
+                    self._retry_after = now_m + 10.0
                     return False
                 self._error = 'Tunnel exited; restarting...'
                 self._url = self._hostname if self._mode == 'named' else ''
