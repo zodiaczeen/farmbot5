@@ -11,6 +11,7 @@ Features:
 import ctypes
 import ctypes.wintypes as wt
 from datetime import datetime
+import logging
 import os
 import secrets
 import subprocess
@@ -452,6 +453,7 @@ class GamingRoomManager:
 
     def __init__(self, root_path, read_json, write_json, gamepad_pool, list_monitors_fn):
         self.root = Path(root_path)
+        self._play_session = None
         self.lib_path = self.root / 'gaming_library.json'
         self.icon_cache_dir = self.root / 'game_icons'
         self._read = read_json
@@ -636,6 +638,38 @@ class GamingRoomManager:
             threading.Thread(target=_pulse, daemon=True).start()
         return {'ok': True, 'seat': seat, 'vibrating': sink is not None}
 
+    # Called with self.lock held. Keep the original item ID even if room
+    # settings or the selected game change before the session closes.
+    def track_play(self, path=''):
+        previous = self._play_session
+        self._play_session = None
+        now = time.monotonic()
+        changed = False
+        for item in self.library:
+            if previous and item.get('id') == previous[0]:
+                item['play_seconds'] = self._elapsed_play(item, previous, now)
+                changed = True
+            if path and os.path.normcase(item.get('path', '')) == os.path.normcase(path):
+                self._play_session = (item['id'], now)
+                item['last_played'] = time.time()
+                changed = True
+        if changed:
+            try:
+                self._write(self.lib_path, self.library)
+            except OSError:
+                logging.exception('Unable to save gaming session time')
+
+    @staticmethod
+    def _elapsed_play(item, session, now):
+        return int(item.get('play_seconds') or 0) + max(0, int(now - session[1]))
+
+    def _library_snapshot(self):
+        session = self._play_session
+        now = time.monotonic()
+        return [dict(item, play_seconds=self._elapsed_play(item, session, now))
+                if session and session[0] == item.get('id') else dict(item)
+                for item in self.library]
+
     def list_library(self):
         with self.lock:
             return list(self.library)
@@ -701,6 +735,7 @@ class GamingRoomManager:
             self.room_id = secrets.token_hex(4).upper()
             self.active = True
             self.mode = 'single' if str(mode).lower() == 'single' else 'multiplayer'
+            self.track_play()
             self.state = 'lobby'
             self.max_slots = 1 if self.mode == 'single' else max(2, min(4, int(max_slots or 2)))
             self.monitor = str(monitor or '').strip() or self._pick_default_monitor()
@@ -1253,6 +1288,7 @@ class GamingRoomManager:
                                     self._tracked_procs.clear()
                                     self._tracked_hwnds.clear()
                                     if self.active and self.state == 'playing':
+                                        self.track_play()
                                         self.state = 'lobby'
                                     snap_after = self.snapshot()
                                 self._broadcast_event({'type': 'gaming_room_update', 'room': snap_after})
@@ -1262,6 +1298,7 @@ class GamingRoomManager:
                     threading.Thread(target=_watch_game_exit, daemon=True).start()
 
             with self.lock:
+                self.track_play(gp if launched else '')
                 self.state = 'playing'
                 snap = self.snapshot()
             self._broadcast_event({'type': 'gaming_room_start', 'room': snap})
@@ -1476,6 +1513,7 @@ class GamingRoomManager:
 
         with self.lock:
             if self.active and self.state == 'playing':
+                self.track_play()
                 self.state = 'lobby'
             snap = self.snapshot()
         self._broadcast_event({'type': 'gaming_room_update', 'room': snap})
@@ -1497,6 +1535,7 @@ class GamingRoomManager:
         with self.lock:
             self._tearing_down = True
             self.active = False
+            self.track_play()
             self.state = 'idle'
             self.monitor = self._pick_default_monitor()
             self.controllers_ready = False
@@ -1702,6 +1741,6 @@ class GamingRoomManager:
                 'controllers': self.pool.status(),
                 'players': [dict(p) for p in plist],
                 'my_seat': my_seat,
-                'library': list(self.library),
+                'library': self._library_snapshot(),
                 'primary_swapped': primary_swapped,
             }

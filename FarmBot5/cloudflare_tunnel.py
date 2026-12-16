@@ -185,6 +185,7 @@ class CloudflareTunnelManager:
         self._started_at = 0.0
         self._health_fail_streak = 0
         self._last_probe_at = 0.0
+        self._quick_pending = False
         self._last_publish_at = 0.0
         self._last_publish_wall = 0.0
         self._last_publish_attempt_at = 0.0
@@ -205,7 +206,8 @@ class CloudflareTunnelManager:
                 'available': self.available(),
                 'running': alive,
                 'mode': self._mode,
-                'url': self._url if alive else '',
+                'url': self._url if alive and not self._quick_pending else '',
+                'checking_route': alive and self._quick_pending,
                 'hostname': self._hostname,
                 'token_configured': bool(self._token),
                 'error': self._error,
@@ -230,6 +232,7 @@ class CloudflareTunnelManager:
             self._token = token
             self._hostname = hostname
             self._mode = 'named' if token else 'quick'
+            self._quick_pending = not token
             self._url = hostname if token else ''
             self._error = ''
             self._started_at = time.time()
@@ -292,10 +295,13 @@ class CloudflareTunnelManager:
                     if m:
                         new_url = m.group(0).rstrip('/')
                         with self._lock:
+                            if proc is not self._proc or self._mode != 'quick':
+                                return
                             changed = (new_url != self._url)
                             self._url = new_url
                             self._error = ''
                             if changed:
+                                self._quick_pending = True
                                 self._publish_ok = False
                                 self._publish_fail_streak = 0
                         self._trigger_publish_async(new_url)
@@ -333,10 +339,39 @@ class CloudflareTunnelManager:
                     return False
             return False
 
+    def _matches_local_host(self, url):
+        """Do not share a pairing link until the public route reaches this PC."""
+        try:
+            def identity(base):
+                target = base.rstrip('/') + '/api/health'
+                req = urllib.request.Request(target, headers={'User-Agent': 'FarmBot/8'})
+                try:
+                    with urllib.request.urlopen(req, timeout=5, context=_tls_context()) as response:
+                        info = json.loads(response.read(8192))
+                        if info.get('ok') and info.get('service') == 'farmbot':
+                            return info.get('host_id')
+                except Exception:
+                    if target.startswith('https://'):
+                        curl = shutil.which('curl.exe') or shutil.which('curl')
+                        if curl:
+                            r = subprocess.run(
+                                [curl, '-fsS', '--max-time', '5', '-H', 'User-Agent: FarmBot/8', target],
+                                capture_output=True, text=True, timeout=7, creationflags=CREATE_NO_WINDOW,
+                            )
+                            if r.returncode == 0 and r.stdout:
+                                info = json.loads(r.stdout[:8192])
+                                if info.get('ok') and info.get('service') == 'farmbot':
+                                    return info.get('host_id')
+                return None
+            local = identity('http://127.0.0.1:' + str(self.port))
+            return bool(local and identity(url) == local)
+        except (OSError, ValueError, AttributeError):
+            return False
+
     def _trigger_publish_async(self, url):
         """Invoke on_url(url) asynchronously and record _publish_ok ONLY when publish actually succeeds."""
         cb = self.on_url
-        if not cb or not url:
+        if not url or (not cb and not self._quick_pending):
             return False
         with self._lock:
             if self._publish_inflight:
@@ -347,7 +382,15 @@ class CloudflareTunnelManager:
         def _run():
             ok = False
             try:
-                res = cb(url)
+                if self._quick_pending:
+                    if not self._matches_local_host(url):
+                        raise OSError('Pending public route')
+                    with self._lock:
+                        if url != self._url or self._stop_ev.is_set():
+                            raise OSError('Route changed')
+                        self._quick_pending = False
+                        self._health_fail_streak = 0
+                res = cb(url) if cb else True
                 # Legacy callbacks returning None are treated as success if they did not raise
                 ok = True if res is None else bool(res)
             except Exception:
@@ -408,7 +451,7 @@ class CloudflareTunnelManager:
         # 1b. Guaranteed directory publish & heartbeat refresh (< 30 min TTL):
         #     - If publish hasn't succeeded yet (e.g. Wi-Fi still reconnecting after wake), retry every 15-60s!
         #     - Otherwise refresh every 8 min by BOTH monotonic and wall-clock time (survives sleep!).
-        if url and self.on_url:
+        if url and (self.on_url or self._quick_pending):
             with self._lock:
                 pub_ok = self._publish_ok
                 last_pub_m = self._last_publish_at
@@ -417,7 +460,7 @@ class CloudflareTunnelManager:
                 fail_streak = self._publish_fail_streak
             need_publish = False
             if not pub_ok:
-                retry_wait = min(60.0, 15.0 * max(1, fail_streak))
+                retry_wait = 10.0 if self._quick_pending else min(60.0, 15.0 * max(1, fail_streak))
                 if (now_m - last_try_m) >= retry_wait or last_try_m <= 0.0:
                     need_publish = True
             elif (now_m - last_pub_m) >= self._publish_refresh_sec or (now_w - last_pub_w) >= self._publish_refresh_sec:
@@ -427,6 +470,10 @@ class CloudflareTunnelManager:
         # 2. Quick tunnel edge route check (every ~30s when healthy, 10s re-check after failure,
         #    with a 60s DNS propagation grace period after fresh tunnel start so mobile/ISP DNS lag
         #    never triggers a premature kill-and-rotate loop!).
+        # Replacing the hostname too early restarts DNS propagation. Keep the
+        # first candidate while its verified publication retries independently.
+        if self._quick_pending and now_w - started_at < 300:
+            return False
         probe_interval = 10.0 if self._health_fail_streak >= 1 else 30.0
         if mode == 'quick' and url and (woke_from_sleep or (now_w - started_at) >= 60.0) and (now_m - self._last_probe_at) >= probe_interval:
             self._last_probe_at = now_m
@@ -474,6 +521,7 @@ class CloudflareTunnelManager:
                     pass
             self._proc = None
         self._url = ''
+        self._quick_pending = False
 
     def stop(self):
         with self._lock:

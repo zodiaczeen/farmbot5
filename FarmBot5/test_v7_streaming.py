@@ -402,14 +402,14 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 802)
-        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha3')
+        self.assertEqual(host.APK_VERSION_CODE, 805)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha6')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="802"', manifest)
-        self.assertIn('android:versionName="8.0.0-alpha3"', manifest)
+        self.assertIn('android:versionCode="805"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha6"', manifest)
         self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=8.0.0-alpha3', iss)
+        self.assertIn('AppVersion=8.0.0-alpha6', iss)
 
 
 class TestV8MidnightVioletUiRedesign(unittest.TestCase):
@@ -588,10 +588,10 @@ class TestV8MidnightVioletUiRedesign(unittest.TestCase):
 
             # 1. RAM recommender scales smoothly up to 8 GB without starving Elden Ring at 3 GB
             self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(2.5), 0)
-            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(5.5), 4096)
-            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(7.2), 5120)
-            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(8.5), 6144)
-            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(10.5), 8192)
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(5.5), 0)
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(7.2), 4608)
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(8.5), 5632)
+            self.assertEqual(rna.RamManagerAgent.recommend_vm_ram_mb(10.5), 7680)
             # Protected processes must never be in reclaimable list
             self.assertFalse(rna.PROTECTED_PROCS & rna.RECLAIMABLE_BG_PROCS)
 
@@ -777,8 +777,36 @@ class CloudflareTurnTests(unittest.TestCase):
         self.assertTrue(rc['turn_enabled'])
         self.assertEqual(rc['source'], 'custom_turn')
         udp_cc = mgr_c.get_turn_udp_creds()
-        self.assertEqual(udp_cc, {'host': '20.193.10.20', 'port': 3478, 'username': 'farmbot', 'credential': 's3cr3t_turn'})
+        self.assertEqual(udp_cc['host'], '20.193.10.20')
+        self.assertEqual(udp_cc['port'], 3478)
+        self.assertEqual(udp_cc['username'], 'farmbot')
+        self.assertEqual(udp_cc['credential'], 's3cr3t_turn')
+        self.assertEqual(udp_cc['source'], 'custom_turn')
         self.assertNotIn('s3cr3t_turn', json.dumps(mgr_c.status()))
+
+        # Continuous latency selector picks lowest-RTT healthy relay (Azure vs Cloudflare) and fails over cleanly
+        mgr_dual = cft.CloudflareTurnManager(
+            key_id='kid1', api_token='tok_cf',
+            custom_url='172.198.51.73:3478', custom_user='farmbot', custom_pass='az_pass',
+        )
+        with mock.patch.object(cft, '_http_json', side_effect=fake_http):
+            # Case 1: Azure faster (28ms vs 55ms) -> chooses custom_turn
+            with mock.patch.object(cft, 'probe_udp_stun_rtt', side_effect=lambda h, p=3478, timeout=1.2: 28.0 if '172.198' in h else 55.0):
+                snap1 = mgr_dual.probe_paths(force=True)
+            self.assertEqual(snap1['best_relay_source'], 'custom_turn')
+            self.assertEqual(mgr_dual.get_ice_servers()['source'], 'custom_turn')
+            # Case 2: Cloudflare becomes >8ms faster (22ms vs 68ms) -> switches to Cloudflare direct
+            with mock.patch.object(cft, 'probe_udp_stun_rtt', side_effect=lambda h, p=3478, timeout=1.2: 68.0 if '172.198' in h else 22.0):
+                snap2 = mgr_dual.probe_paths(force=True)
+                snap2 = mgr_dual.probe_paths(force=True)
+                snap2 = mgr_dual.probe_paths(force=True)
+            self.assertEqual(snap2['best_relay_source'], 'direct')
+            self.assertEqual(mgr_dual.get_ice_servers()['source'], 'direct')
+            # Case 3: Cloudflare unreachable -> fails over immediately back to Azure
+            with mock.patch.object(cft, 'probe_udp_stun_rtt', side_effect=lambda h, p=3478, timeout=1.2: 32.0 if '172.198' in h else None):
+                snap3 = mgr_dual.probe_paths(force=True)
+            self.assertEqual(snap3['best_relay_source'], 'custom_turn')
+            self.assertEqual(mgr_dual.get_ice_servers()['source'], 'custom_turn')
 
     def test_webrtc_yaml_includes_cloudflare_turn_ice_servers(self):
         import webrtc_media as wm

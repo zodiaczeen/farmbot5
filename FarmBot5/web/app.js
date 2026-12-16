@@ -124,8 +124,15 @@ function msg(text) {
 
 function setConnection(status, label) {
   const el = $('connection');
-  el.className = 'tag' + (status === 'ok' ? ' ok' : status === 'err' ? ' err' : '');
+  const slow = status === 'ok' && (linkInfo().slow || linkFailed);
+  if (slow) label = linkFailed ? 'PC connected · Ping unavailable' : 'Variable link';
+  el.className = 'tag' + (status === 'ok' ? ' ok' : status === 'err' ? ' err' : '') + (slow ? ' link-warn' : '');
+  if (nativeStatus) {
+    const value = label === 'Pairing required' ? 4 : slow ? 2 : status === 'ok' ? 1 : status === 'err' ? 3 : 0;
+    try { window.FarmBotNative.dashboardState(value); } catch (_) {}
+  }
   el.innerHTML = `<span class="dot"></span>${esc(label)}`;
+  if ($('linkState')) $('linkState').textContent = label;
 }
 
 // Custom in-app modal (works reliably in Qt WebEngine and Android WebView)
@@ -162,7 +169,7 @@ function openModal({ title, message = '', bodyHtml = '', confirmText = 'Confirm'
 }
 
 // API helpers
-async function api(path, body) {
+async function api(path, body, signal) {
   const opts =
     body === undefined
       ? { cache: 'no-store' }
@@ -171,8 +178,10 @@ async function api(path, body) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify(body),
         };
+  if (signal) opts.signal = signal;
   const res = await fetch(path, opts);
   if (res.status === 401) {
+    $('pcWait').hidden = true;
     $('pair').hidden = false;
     $('app').hidden = true;
     setConnection('err', 'Pairing required');
@@ -2254,7 +2263,6 @@ $('pairedDevices').addEventListener('click', async ev => {
 
 // Diagnostics Tab
 async function loadDiagnostics(forceProbe = false) {
-  refreshSessionReportsPanel().catch(() => {});
   loadStreamDiagnostics().catch(e => { $('streamHealth').textContent = e.message; });
   try {
     const d = await api('/api/diagnostics' + (forceProbe ? '?refresh=1' : ''));
@@ -2285,7 +2293,7 @@ async function loadDiagnostics(forceProbe = false) {
       $('toggleCfTunnelBtn').className = cf.running ? 'danger-outline' : '';
     }
     if ($('cfStatusLine')) {
-      $('cfStatusLine').textContent = cf.running
+      $('cfStatusLine').textContent = cf.checking_route ? 'Waiting for the public address to reach this PC.' : cf.running
         ? `Cloudflare Tunnel ACTIVE (${cf.mode}): ${cf.url || 'connected'} · Live in Global PC Sidebar & QR`
         : (cf.available ? 'Cloudflare Tunnel ready.' : 'cloudflared.exe not found in FarmBot5/bin/');
     }
@@ -2327,6 +2335,10 @@ async function loadDiagnostics(forceProbe = false) {
     // Load 1-Scan QR code when viewing Diagnostics locally on PC
     try {
       const pi = await api('/api/pair-info');
+      lastMagicLink = '';
+      if (pi?.lan_urls?.length && $('cfStatusLine')) {
+        $('cfStatusLine').textContent += ' · On trusted Wi-Fi use ' + pi.lan_urls[0];
+      }
       if (pi && pi.qr_svg) {
         lastMagicLink = pi.magic_url || '';
         $('pairQrSvg').innerHTML = pi.qr_svg;
@@ -3330,10 +3342,19 @@ async function refreshSessionReportsPanel() {
         return `<div class="stack" style="gap:6px;padding:8px 10px;background:rgba(255,255,255,0.03);border:1px solid ${it.pinned ? 'var(--accent)' : 'var(--line)'};border-radius:8px;">
           <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
             <div style="min-width:0;flex:1;">
+              <strong>${esc([it.game, it.target === 'vm:gaming' ? 'Gaming VM' : it.target, it.timestamp].filter(Boolean).join(' · ') || 'Session')}</strong>
+              <div class="small-note">${esc([
+                it.source, it.transport, it.duration_sec > 0 && it.duration_sec + 's',
+                it.fps > 0 && it.fps + (it.source === 'pc-host' ? ' encoded FPS' : ' FPS'),
+                it.rtt_ms > 0 && it.rtt_ms + ' ms input RTT',
+                it.jitter_ms > 0 && it.jitter_ms + ' ms frame jitter'
+              ].filter(Boolean).join(' · '))}</div>
               <div style="font:600 12px monospace;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${it.pinned ? '📌 ' : ''}${esc(it.file)}</div>
               <div class="tag ${cls}" style="margin-top:3px;display:inline-block;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(it.summary || 'Saved')}</div>
             </div>
             <div style="display:flex;gap:5px;flex-wrap:wrap;">
+              ${resourceAdmin() ? (it.has_data ? ['pdf','txt','json'] : ['txt']).map(fmt =>
+                `<button type="button" class="${fmt === 'pdf' ? 'primary' : 'secondary'} small-btn" data-export="${fmt}" data-report="${esc(it.file)}">${fmt === 'pdf' ? 'Save PDF' : fmt.toUpperCase()}</button>`).join('') : ''}
               <button type="button" class="secondary small-btn" data-view-report="${esc(it.file)}">View</button>
               <button type="button" class="secondary small-btn" data-copy-report="${esc(it.file)}">Copy</button>
               <button type="button" class="secondary small-btn" data-share-diag="${esc(it.file)}">Share diagnostic report</button>
@@ -3389,6 +3410,26 @@ async function refreshSessionReportsPanel() {
         }
       });
     });
+    listEl.querySelectorAll('[data-export]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const fmt = btn.dataset.export;
+        btn.disabled = true;
+        try {
+          const params = new URLSearchParams({ name: btn.dataset.report, format: fmt });
+          const res = await fetch('/api/session-reports/export?' + params, { cache: 'no-store' });
+          const cd = res.headers.get('Content-Disposition') || '';
+          if (!res.ok || !cd.includes('attachment')) throw new Error('Check admin access and host version, then refresh reports.');
+          const a = document.createElement('a');
+          a.download = cd.match(/filename="([^"]+)"/)?.[1] || ('FarmBot-session.' + fmt);
+          a.href = URL.createObjectURL(await res.blob());
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+        } catch (e) { msg('Export failed. ' + e.message); }
+        finally { btn.disabled = false; }
+      });
+    });
     listEl.querySelectorAll('[data-share-diag]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         const fname = btn.getAttribute('data-share-diag');
@@ -3411,8 +3452,7 @@ async function refreshSessionReportsPanel() {
             } catch (_) {}
           }
           window.location.href = '/api/session-reports/diagnostic?name=' + encodeURIComponent(fname);
-          try { if (dtext) await navigator.clipboard.writeText(dtext); } catch (_) {}
-          msg(`Downloaded & copied redacted diagnostic report (${r?.file || fname})!`);
+          msg('Requested a redacted text download.');
         } catch (e) {
           msg('Share diagnostic failed: ' + e.message);
         }
@@ -4151,7 +4191,7 @@ if ($('openPhoneVaultBtn')) {
     if (window.FarmBotNative && typeof window.FarmBotNative.openPhoneVault === 'function') {
       window.FarmBotNative.openPhoneVault('vault');
     } else {
-      toast('Phone Vault is available inside the Android APK (permanent offline storage).');
+      msg('Phone Vault is available inside the Android APK (permanent offline storage).');
     }
   });
 }
@@ -4174,13 +4214,13 @@ if ($('pcGrabSelBtn')) {
       const res = await api('/api/pc/selection');
       const items = res.items || [];
       if (!items.length) {
-        toast('No file/folder selected in Windows Explorer (or press Ctrl+C on PC).');
+        msg('No file/folder selected in Windows Explorer (or press Ctrl+C on PC).');
         return;
       }
       items.forEach((it) => triggerCopyPcPathToPhone(it.path, it.name));
-      toast(`Copying ${items.length} selected item(s) to Phone!`);
+      msg(`Copying ${items.length} selected item(s) to Phone!`);
     } catch (err) {
-      toast('Selection check failed: ' + err.message);
+      msg('Selection check failed: ' + err.message);
     }
   });
 }
@@ -4206,7 +4246,10 @@ async function loadPcOverview() {
       <div class="metric"><small>RAM Memory</small><strong>${esc(ramVal)}</strong></div>
       <div class="metric"><small>Displays (${mons.length})</small><strong>${esc(monVal)}</strong></div>`;
     const img = $('pcOverviewMonitorImg');
-    if (img) img.src = `/api/desktop?monitor=0&quality=720&t=${Date.now()}`;
+    if (img && page === 'pcoverview' && img.complete && !document.hidden &&
+        img.getBoundingClientRect().top < innerHeight && img.getBoundingClientRect().bottom > 0) {
+      img.src = `/api/desktop?monitor=0&quality=720&t=${Date.now()}`;
+    }
     const list = $('pcOpenWindowsList');
     if (list) {
       const wins = d.open_windows || [];
@@ -4224,7 +4267,6 @@ if ($('pcOverviewRefresh')) $('pcOverviewRefresh').addEventListener('click', () 
 if ($('pcOverviewOpenMon1')) $('pcOverviewOpenMon1').addEventListener('click', () => openScreenInConsole('monitor:0', true));
 if ($('pcOverviewMon2Btn')) $('pcOverviewMon2Btn').addEventListener('click', () => openScreenInConsole('monitor:1', true));
 if ($('pcOverviewMonitorImg')) $('pcOverviewMonitorImg').addEventListener('click', () => openScreenInConsole('monitor:0', true));
-if ($('pcOverviewOpenFiles')) $('pcOverviewOpenFiles').addEventListener('click', () => switchPage('pcfiles'));
 if ($('pcOpenWindowsList')) {
   $('pcOpenWindowsList').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('[data-focus-hwnd]');
@@ -4245,6 +4287,10 @@ const V8_PAGE_GROUP = {
   strategy: 'farm',
   analytics: 'farm',
   pcfiles: 'more',
+  more: 'more',
+  settingsHub: 'more',
+  resources: 'more',
+  reports: 'more',
   diagnostics: 'more',
 };
 
@@ -4253,11 +4299,12 @@ function syncV8Navigation(activePage, groupHint) {
   if (!grp) grp = (v8LastNavGroup === 'more' ? 'more' : 'farm');
   v8LastNavGroup = grp;
   document.querySelectorAll('#nav [data-v8-group]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.v8Group === grp);
+    const railPage = ['resources','settingsHub','pcfiles'].includes(activePage) && window.matchMedia('(min-width:769px)').matches;
+    btn.classList.toggle('active', !railPage && btn.dataset.v8Group === grp);
   });
   const subnav = $('v8Subnav');
   if (subnav) {
-    const showSub = grp === 'pc' || grp === 'farm' || grp === 'more';
+    const showSub = grp === 'pc' || grp === 'farm' || (grp === 'more' && activePage !== 'more');
     subnav.hidden = !showSub;
     subnav.querySelectorAll('button[data-sub-group]').forEach((btn) => {
       const matchGrp = btn.dataset.subGroup === grp;
@@ -4276,6 +4323,11 @@ function switchPage(nextPage, groupHint) {
   }
   if (page === 'previews' && nextPage !== 'previews') {
     stopAllPreviewStreams();
+  }
+  if (nextPage === 'resources' && !resourceAdmin()) return msg('PC resources require admin access');
+  if (page === 'resources' && nextPage !== page) {
+    $('resourceApps').replaceChildren();
+    $('scanNote').textContent = 'Check the six largest private working sets. This leaves all apps running.';
   }
   page = nextPage;
   document.querySelectorAll('.page').forEach((p) => (p.hidden = p.id !== page));
@@ -4311,6 +4363,17 @@ function switchPage(nextPage, groupHint) {
   if (page === 'pcfiles') loadPcFiles(pcFilesCurrentPath);
   if (page === 'logs') refreshCaptureGallery(false);
   if (page === 'diagnostics') loadDiagnostics(false);
+  if (page === 'reports') refreshSessionReportsPanel();
+  if (page === 'more') checkLink();
+  if (page === 'resources') {
+    window.scrollTo(0,0);
+    renderResourcePanel(null, null);
+    refreshResources();
+  }
+  if (page === 'settingsHub') {
+    window.scrollTo(0, 0);
+    loadStreamSettings();
+  }
   refresh();
 }
 
@@ -4499,8 +4562,8 @@ $('pairForm').addEventListener('submit', async (e) => {
     if (window.FarmBotNative && typeof window.FarmBotNative.onPaired === 'function') {
       try { window.FarmBotNative.onPaired(); } catch (_) {}
     }
+    $('pair').hidden = true;
     await refresh();
-    msg('Connected to FarmBot 5 PC host');
   } catch (err) {
     msg(err.message);
   }
@@ -4529,16 +4592,45 @@ $('scope').addEventListener('change', async () => {
 });
 $('logSelect').addEventListener('change', refresh);
 
+// Bound the entire read, including JSON decoding. A stalled poll otherwise
+// holds busy forever and suppresses every subsequent refresh.
+async function pollDashboard(path) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8000);
+  try {
+    return await api(path, undefined, controller.signal);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+$('pcRetry').addEventListener('click', refresh);
+
 // Main Polling Loop
 async function refresh() {
   if (busy) return;
   busy = true;
+  const waiting = $('app').hidden && $('pair').hidden && $('handoff').hidden;
+  if (waiting) {
+    $('pcWait').hidden = false;
+    $('pcRetry').disabled = true;
+    $('pcRetry').textContent = 'Retrying...';
+  }
+  let receivedStatus = false;
   try {
     const scope = $('scope').value || 'Current reset period';
-    data = await api('/api/status?scope=' + encodeURIComponent(scope));
+    const live = !document.hidden && ['pcoverview','gamingroom','settingsHub','resources'].includes(page);
+    data = await pollDashboard('/api/status?scope=' + encodeURIComponent(scope) + (live ? '&live=1' : ''));
+    receivedStatus = true;
+    $('pcWait').hidden = true;
     setConnection('ok', 'PC connected');
     $('pair').hidden = true;
     $('app').hidden = false;
+    if (live) {
+      lastLiveAt = Date.now();
+      renderLiveCards(data.live);
+    }
+    if (!linkSamples.length && !linkFailed) checkLink();
     const heldAccounts = data.accounts.filter((a) => a.running && a.human_hold > 0);
     $('humanHoldBanner').hidden = heldAccounts.length === 0;
     $('fsResumeBotBtn').hidden = heldAccounts.length === 0;
@@ -4557,6 +4649,7 @@ async function refresh() {
     document.body.classList.toggle('guest-no-files', !isAdmin && !perms.files);
     document.body.classList.toggle('guest-no-bot', !isAdmin && !perms.bot_control);
     document.body.classList.toggle('guest-no-pc', !isAdmin && !perms.pc_control);
+    if (!isAdmin && page === 'resources') switchPage(isGamingBuddyOnly ? 'gamingroom' : 'more');
     if (isGamingBuddyOnly && page !== 'gamingroom') {
       switchPage('gamingroom');
     } else {
@@ -4578,7 +4671,6 @@ async function refresh() {
         vb.textContent = `Guest Access (${list}) — managed by Main Admin.`;
       }
     }
-    if (page === 'gamingroom') loadGamingRoom(true);
     renderLiveAccessPrompt(isAdmin ? (data.pending_requests || []) : []);
     if (!isAdmin && !perms.pc_control) desktopManual = false;
     $('footerText').textContent = `FarmBot ${data.version} · Verified ledger accounting`;
@@ -4590,12 +4682,13 @@ async function refresh() {
     syncSelect('logSelect', [...labels, 'Host System Log (PC)'], [...serials, '__host__']);
     syncSelect('scope', data.periods);
 
-    if (page === 'pcoverview') {
+    if (!document.hidden && page === 'pcoverview') {
       loadPcOverview();
       updateV8HomeHub(false);
     }
-  if (page === 'gamingroom') loadGamingRoom();
-  if (page === 'overview') {
+    if (!document.hidden && page === 'gamingroom') loadGamingRoom();
+    if (!document.hidden && page === 'resources') refreshResources();
+    if (page === 'overview') {
       renderOverview();
       refreshLdplayer(false);
     }
@@ -4620,17 +4713,30 @@ async function refresh() {
     if (page === 'logs') {
       const sel = $('logSelect').value;
       const logRes = sel === '__host__'
-        ? await api('/api/host-log?lines=400')
-        : await api('/api/log?serial=' + encodeURIComponent(sel));
+        ? await pollDashboard('/api/host-log?lines=400')
+        : await pollDashboard('/api/log?serial=' + encodeURIComponent(sel));
       lastLogLines = logRes.lines || [];
       renderLogs();
       refreshCaptureGallery(false);
     }
   } catch (e) {
-    if (e.message !== 'Pair with PC') {
-      setConnection('err', 'Disconnected · retrying');
+    if (e.message === 'Pair with PC') return;
+    if (receivedStatus) {
+      console.error('Dashboard refresh failed', e);
+      msg('Could not refresh this view. Retrying automatically.');
+      return;
+    }
+    setConnection('err', e.name === 'AbortError' ? 'PC timed out' : 'Disconnected');
+    renderLiveCards(null);
+    if (page === 'resources') renderResourcePanel(null, null);
+    if (waiting && $('pair').hidden) {
+      $('pcWaitTitle').textContent = 'PC status unavailable';
+      $('pcWaitDetail').textContent = 'Retrying automatically. Check that FarmBot is running on your PC.';
+      $('pcRetry').hidden = false;
     }
   } finally {
+    $('pcRetry').disabled = false;
+    $('pcRetry').textContent = 'Retry now';
     busy = false;
   }
 }
@@ -4662,7 +4768,7 @@ async function completeAutoPair(autoToken) {
     if (window.FarmBotNative && typeof window.FarmBotNative.onPaired === 'function') {
       window.FarmBotNative.onPaired();
     }
-    msg('Auto-paired with your PC!');
+    $('pair').hidden = true;
   } catch (e) {
     if ($('handoff')) $('handoff').hidden = true;
     // If already paired with a valid session cookie, silently continue instead of showing an error
@@ -4715,7 +4821,7 @@ async function bootstrap() {
 let gamingRoomState = null;
 let gamingBrowseCurPath = '';
 let latestBuddyInvite = null;
-let gamingAutoJoined = false;
+let gamingJoinedRoom = '';
 let gamingDraftGame = { path: '', name: '' };
 let gamingUserPickedTarget = false;
 let grRemoteGpuBoostDirty = false;
@@ -4858,14 +4964,21 @@ async function loadGamingRoom(silent = false) {
     const rm = await api('/api/gaming/room');
     gamingRoomState = rm;
     const isAdmin = !!(data && (data.access_role === 'control' || (data.access_perms && data.access_perms.admin)));
-    if (rm.active && !gamingAutoJoined) {
-      gamingAutoJoined = true;
+    if (!rm.active) gamingJoinedRoom = '';
+    if (rm.active && rm.room_id && gamingJoinedRoom !== rm.room_id &&
+        (isAdmin || data?.access_perms?.gaming_buddy || data?.access_perms?.pc_control)) {
       const gp = detectBrowserGamepadInfo();
-      try { await api('/api/gaming/join', { method: 'POST', body: JSON.stringify({ controller_type: gp.type, controller_name: gp.name }) }); } catch (_) {}
-      const rm2 = await api('/api/gaming/room');
-      gamingRoomState = rm2;
+      gamingJoinedRoom = rm.room_id;
+      try {
+        await api('/api/gaming/join', { controller_type: gp.type, controller_name: gp.name });
+      } catch (e) {
+        if (gamingJoinedRoom === rm.room_id) gamingJoinedRoom = '';
+        if (!silent) msg(e.message);
+      }
+      if (gamingJoinedRoom === rm.room_id) gamingRoomState = await api('/api/gaming/room');
     }
     renderGamingRoom(gamingRoomState, isAdmin);
+    return gamingRoomState;
   } catch (e) {
     if (!silent) msg(e.message);
   }
@@ -4878,7 +4991,11 @@ function renderGamingRoom(rm, isAdmin) {
     tag.textContent = !rm.active ? 'Idle' : (rm.state === 'playing' ? `LIVE · ${rm.game_name || rm.monitor}` : `Lobby · ${rm.room_id}`);
     tag.className = 'tag ' + (!rm.active ? '' : (rm.state === 'playing' ? 'ok' : 'warn'));
   }
-  if ($('grEnterFsBtn')) $('grEnterFsBtn').hidden = !rm.active;
+  $('playSession').hidden = !rm.active || !isAdmin;
+  $('playNow').textContent = rm.game_name || 'Gaming room';
+  $('grEnterFsBtn').hidden = !rm.active;
+  $('grEnterFsBtn').textContent = rm.state === 'playing' ? 'Resume Game' : rm.game_path ? 'Launch Game' : 'Enter Stream';
+  renderLiveCards(Date.now() - lastLiveAt < 6000 ? data?.live : null);
   if ($('grStartGameBtn')) $('grStartGameBtn').hidden = !rm.active;
   if ($('grEndRoomBtn')) $('grEndRoomBtn').hidden = !rm.active;
   if ($('grCloseGameBtn')) $('grCloseGameBtn').hidden = !(rm.active && rm.state === 'playing');
@@ -4922,17 +5039,15 @@ function renderGamingRoom(rm, isAdmin) {
       vmLine.hidden = false;
       vmBtn.hidden = false;
       const orch = vmInfo.orchestrator || {};
-      const orchTag = (running && orch.active && orch.mode)
-        ? ` · Auto-Scheduler: ${orch.mode} (VM CPU ${orch.vm_cpu_max || 70}%, ${orch.eco_parked_count || 0} bg EcoQoS)`
-        : '';
-      vmLine.textContent = running
-        ? `🖥 Headless Gaming VM: RUNNING (${vmInfo.ram_gb || '?'} GB · ${vmInfo.farmbot_ready ? 'RTX 3050 Ready' : 'Starting FarmBot...'}${orchTag}) — Host 2 monitors stay 100% free`
-        : '🖥 Headless Gaming VM: OFF (0 MB RAM used · auto-boots on Play, auto-stops on End Session)';
-      vmBtn.textContent = running ? '⏹ Stop VM (Free RAM)' : '⚡ Pre-Warm VM';
+      const cap = orch.applied_mode && orch.vm_cpu_max > 0 ? ' · CPU limit ' + orch.vm_cpu_max + '%' : '';
+      vmLine.textContent = resourceSummary(vmInfo) + (running ? ' · ' + gib(vmInfo.ram_gb || null) + cap : '');
+      vmBtn.textContent = running ? 'Stop VM' : 'Pre-warm VM';
       vmBtn.dataset.action = running ? 'stop' : 'start';
-      if (isAdmin && Number.isFinite(vmInfo.host_available_gb)) {
-        vmLine.textContent += ' · PC available ' + vmInfo.host_available_gb + ' GB';
-        if (!running && vmInfo.host_available_gb < 3) vmLine.textContent += ' · Boot requires 3 GB';
+      vmBtn.disabled = !!vmInfo.booting || !['Off', 'Running'].includes(vmInfo.state);
+      if (isAdmin && vmInfo.memory) {
+        const m = vmInfo.memory;
+        vmLine.textContent += ' · PC available ' + gib(m.available_gb);
+        if (!running && !m.can_boot) vmLine.textContent += ' · Startup needs ' + gib(m.required_gb);
       }
     } else {
       vmLine.hidden = true;
@@ -5058,27 +5173,7 @@ function renderGamingRoom(rm, isAdmin) {
         };
       });
       libEl.querySelectorAll('.gr-play-game').forEach((b) => {
-        b.onclick = async () => {
-          gamingDraftGame = { path: b.dataset.path, name: b.dataset.name };
-          if (!gamingRoomState || !gamingRoomState.active) {
-            const opened = await post('/api/gaming/open', {
-              mode: $('grModeSelect')?.value || 'multiplayer',
-              max_slots: Number($('grSlotsSelect')?.value || '2'),
-              monitor: $('grMonitorSelect')?.value || 'monitor:1',
-              locked_no_touch: !!$('grNoTouchLock')?.checked,
-              remote_gpu_boost: !!$('grRemoteGpuBoost')?.checked,
-              game_path: b.dataset.path,
-              game_name: b.dataset.name,
-            }, `Opened Gaming Room for ${b.dataset.name}`);
-            if (!opened) return;
-            grRemoteGpuBoostDirty = false;
-          }
-          const started = await post('/api/gaming/start', { game_path: b.dataset.path, game_name: b.dataset.name }, `Launching ${b.dataset.name}...`);
-          if (started) {
-            await loadGamingRoom(true);
-            openGamingFullscreen();
-          }
-        };
+        b.onclick = () => launchGameAndEnter({game_path: b.dataset.path, game_name: b.dataset.name}, true);
       });
       libEl.querySelectorAll('.gr-del-game').forEach((b) => {
         b.onclick = async () => {
@@ -5161,8 +5256,61 @@ async function loadGamingFileBrowser(dirPath) {
   }
 }
 
+// Home, Play and library buttons share a launch. A second tap must never
+// enter a half-started room or submit a second start request.
+let gamingLaunchInFlight = false;
+async function launchGameAndEnter(game, fromLibrary = false) {
+  if (gamingLaunchInFlight) return;
+  gamingLaunchInFlight = true;
+  const buttons = [$('v8HeroPlayBtn'), $('grEnterFsBtn'), $('grStartGameBtn')];
+  buttons.forEach(button => { button.disabled = true; });
+  try {
+    if (fromLibrary) {
+      gamingDraftGame = { path: game.game_path, name: game.game_name };
+      if (!gamingRoomState?.active) {
+        const opened = await post('/api/gaming/open', {
+          mode: $('grModeSelect')?.value || 'multiplayer',
+          max_slots: Number($('grSlotsSelect')?.value || '2'),
+          monitor: $('grMonitorSelect')?.value || 'monitor:1',
+          locked_no_touch: !!$('grNoTouchLock')?.checked,
+          remote_gpu_boost: !!$('grRemoteGpuBoost')?.checked,
+          ...game,
+        }, '');
+        if (!opened || opened.ok === false) return;
+        grRemoteGpuBoostDirty = false;
+      }
+    }
+    msg('Starting ' + (game.game_name || 'game') + '…');
+    const started = await post('/api/gaming/start', game, '');
+    if (!started) return;
+    if (started.ok !== true || !started.room?.active || started.room.state !== 'playing') {
+      msg(started.error || 'Game launch was not confirmed. Check the room before retrying.');
+      return;
+    }
+    const current = await loadGamingRoom(false);
+    if (!current?.active || current.state !== 'playing' || current.room_id !== started.room.room_id) {
+      msg('The room changed or stopped responding. Refresh Play to reconnect.');
+      return;
+    }
+    if (page === 'gamingroom' || page === 'pcoverview') openGamingFullscreen();
+  } finally {
+    gamingLaunchInFlight = false;
+    buttons.forEach(button => { button.disabled = false; });
+  }
+}
+
+function ensureGameStartedAndEnter() {
+  const rm = gamingRoomState;
+  if (gamingLaunchInFlight || !rm?.active) return;
+  if (rm.state !== 'playing' && rm.game_path &&
+      (data?.access_role === 'control' || data?.access_perms?.admin)) {
+    return launchGameAndEnter({game_path: rm.game_path, game_name: rm.game_name || ''});
+  }
+  openGamingFullscreen();
+}
+
 $('grRefreshBtn')?.addEventListener('click', () => loadGamingRoom(false));
-$('grEnterFsBtn')?.addEventListener('click', openGamingFullscreen);
+$('grEnterFsBtn')?.addEventListener('click', () => { ensureGameStartedAndEnter(); });
 $('grBuddyJoinFsBtn')?.addEventListener('click', openGamingFullscreen);
 $('grModeSelect')?.addEventListener('change', () => {
   if ($('grModeSelect').value === 'single' && $('grSlotsSelect')) $('grSlotsSelect').value = '1';
@@ -5185,10 +5333,11 @@ $('grCheckRam')?.addEventListener('click', async () => {
   line.textContent = 'Checking PC memory…';
   try {
     const info = await api('/api/gaming/host-ram', {});
-    const top = info.apps.map(app => app.name + ' ' + app.mb + ' MB').join(' · ');
-    line.textContent = new Date().toLocaleTimeString() + ' · ' + info.available_gb +
-      ' GB available · ' + (info.can_boot ? 'Meets 3 GB minimum' : 'Below 3 GB minimum') +
-      ' · Aim for 6–7 GB before gaming. ' + (top || 'Process details unavailable.');
+    const top = info.apps.map(app => app.name + ' ' + app.mb + ' MiB').join(' · ');
+    line.textContent = new Date().toLocaleTimeString() + ' · ' + gib(info.available_gb) +
+      ' available · ' + (gamingRoomState?.vm?.state === 'Running' ? 'VM already running' :
+        info.can_boot ? gib(info.planned_mb / 1024) + ' planned' : 'Startup needs ' + gib(info.required_gb)) +
+      ' · ' + (top || 'Process details unavailable.');
   } catch (e) {
     line.textContent = e.message;
   } finally {
@@ -5198,7 +5347,8 @@ $('grCheckRam')?.addEventListener('click', async () => {
 $('grVmToggleBtn')?.addEventListener('click', async () => {
   const act = $('grVmToggleBtn')?.dataset?.action || 'start';
   if (act === 'stop') {
-    await post('/api/gaming/vm-stop', {}, 'Shutting down Gaming VM — returning 100% RAM & RTX 3050 to Host...');
+    if (!await openModal({title:'Stop gaming VM?', message:'Save your game first. This disconnects everyone using the VM.', confirmText:'Stop VM', danger:true})) return;
+    await post('/api/gaming/vm-stop', {}, 'VM shutdown requested');
   } else {
     await post('/api/gaming/vm-start', { wait_ready: false }, 'Booting Headless Gaming VM (RTX 3050 GPU-P)...');
   }
@@ -5276,7 +5426,7 @@ $('grScanGamesBtn')?.addEventListener('click', async () => {
   box.hidden = false;
   box.innerHTML = '<p class="small-note" style="grid-column:1/-1;">🔍 Scanning Desktop, Public Desktop, Steam &amp; Epic Games...</p>';
   try {
-    const res = await api('/api/gaming/scan', { method: 'POST', body: '{}' });
+    const res = await api('/api/gaming/scan', {});
     const games = res?.games || [];
     if (!games.length) {
       box.innerHTML = '<p class="small-note" style="grid-column:1/-1;">No games auto-detected. Use "Browse PC Files" → Desktop to pick any shortcut manually.</p>';
@@ -5317,13 +5467,7 @@ $('grPrepPadsBtn')?.addEventListener('click', async () => {
   await post('/api/gaming/prepare-controllers', { slots }, `Plugged ${slots} Xbox 360 controller(s) on PC!`);
   loadGamingRoom(true);
 });
-$('grStartGameBtn')?.addEventListener('click', async () => {
-  const res = await post('/api/gaming/start', {}, 'Game launched on locked fullscreen! Entering 60 FPS Gaming Mode...');
-  if (res) {
-    await loadGamingRoom(true);
-    openGamingFullscreen();
-  }
-});
+$('grStartGameBtn')?.addEventListener('click', () => launchGameAndEnter({}));
 $('grCloseGameBtn')?.addEventListener('click', async () => {
   const gname = (gamingRoomState && gamingRoomState.game_name) || 'the active game';
   const ok = await openModal({
@@ -5345,7 +5489,7 @@ $('grEndRoomBtn')?.addEventListener('click', async () => {
   });
   if (!ok) return;
   await post('/api/gaming/end', {}, 'Gaming Room ended & virtual Xbox controllers unplugged');
-  gamingAutoJoined = false;
+  gamingJoinedRoom = '';
   grRemoteGpuBoostDirty = false;
   loadGamingRoom(true);
 });
@@ -5509,9 +5653,9 @@ const V8_THEMES = [
   { id: 'system', label: 'System' },
 ];
 const V8_PRESETS = {
-  fast: { id: 'fast', label: 'Fast', quality: '720', fps: 60, desc: '720p · 60 FPS — favors lowest latency on busy Wi-Fi or mobile data.' },
-  balanced: { id: 'balanced', label: 'Balanced', quality: '1080', fps: 60, desc: '1080p · 60 FPS — adapts cleanly between detail and smooth pacing.' },
-  sharp: { id: 'sharp', label: 'Sharp', quality: '1080u', fps: 60, desc: '1080p Ultra · 60 FPS — maximum clarity on strong local networks.' },
+  fast: { id: 'fast', label: 'Competitive', quality: '720', fps: 60, desc: '720p · 60 FPS · Lower bandwidth' },
+  balanced: { id: 'balanced', label: 'Balanced', quality: '1080', fps: 60, desc: '1080p · 60 FPS · 900p for remote Android play' },
+  sharp: { id: 'sharp', label: 'Quality', quality: '1080u', fps: 60, desc: '1080p Ultra · 60 FPS · High detail' },
 };
 
 function applyV8Theme(themeId) {
@@ -5533,6 +5677,8 @@ function applyV8StreamPreset(presetId) {
   try { localStorage.setItem('fb_stream_preset', p.id); } catch (_) {}
   if ($('v8HeroPresetBtn')) $('v8HeroPresetBtn').textContent = `${p.label} ▾`;
   if ($('grPresetBtn')) $('grPresetBtn').textContent = `${p.label} ▾`;
+  $('morePreset').textContent = p.label + ' · ' + p.desc.split(' · ').slice(0,2).join(' · ');
+  document.querySelectorAll('[data-profile]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.profile === p.id)));
   if ($('desktopQuality') && $('desktopQuality').querySelector(`option[value="${p.quality}"]`)) {
     $('desktopQuality').value = p.quality;
   }
@@ -5585,7 +5731,11 @@ function openV8QuickSearch() {
     isAdmin && { title: 'Attack Strategy', sub: 'Troop, hero order & spell deployment editor', run: () => switchPage('strategy', 'farm') },
     allowBot && { title: 'Farm Analytics', sub: 'Loot rates, charts & verified ledger totals', run: () => switchPage('analytics', 'farm') },
     allowFiles && { title: 'PC Files & Vault', sub: 'Browse PC drives, preview media & Phone Vault', run: () => switchPage('pcfiles', 'more') },
-    isAdmin && { title: 'Diagnostics & Devices', sub: 'Session reports, pairing, audio & updates', run: () => switchPage('diagnostics', 'more') },
+    !isBuddyOnly && { title: 'Session reports', sub: 'FPS and input latency', run: () => switchPage('reports') },
+    !isBuddyOnly && { title: 'Stream settings', sub: 'Display, audio, network and controller', run: () => switchPage('settingsHub') },
+    { title: 'Connection', sub: 'Ping and jitter', run: openConnectionPanel },
+    isAdmin && { title: 'PC & VM resources', sub: 'Memory, CPU and packet delivery', run: () => switchPage('resources') },
+    isAdmin && { title: 'Diagnostics & Devices', sub: 'Pairing, audio & updates', run: () => switchPage('diagnostics', 'more') },
     isAdmin && { title: 'Logs & Captures', sub: 'Worker logs, host log & error screenshots', run: () => switchPage('logs', 'farm') },
     allowPc && { title: 'Open Monitor 1 Fullscreen', sub: 'Jump straight to main display', run: () => openScreenInConsole('monitor:0', true) },
     allowPc && { title: 'Open Monitor 2 Fullscreen', sub: 'Jump straight to second display', run: () => openScreenInConsole('monitor:1', true) },
@@ -5675,10 +5825,8 @@ function updateV8PlayHealthChecks(rm) {
   if (vm.available) {
     if (vm.state === 'Running') {
       setV8CheckPill('grChkVm', vm.farmbot_ready ? `Ready (${vm.ram_gb || '?'} GB) ✓` : 'Starting…', vm.farmbot_ready ? 'ok' : 'warn');
-    } else if (Number.isFinite(vm.host_available_gb) && vm.host_available_gb < 3) {
-      setV8CheckPill('grChkVm', `Low RAM (${vm.host_available_gb} GB)`, 'warn');
     } else {
-      setV8CheckPill('grChkVm', 'Ready (Auto-Boot) ✓', 'ok');
+      setV8CheckPill('grChkVm', resourceSummary(vm), vm.memory?.can_boot ? 'ok' : 'warn');
     }
     const ss = vm.save_sync || null;
     if (!usingVm) {
@@ -5694,11 +5842,11 @@ function updateV8PlayHealthChecks(rm) {
     setV8CheckPill('grChkVm', 'Direct PC', '');
     setV8CheckPill('grChkSave', 'Local PC', '');
   }
-  const connOk = $('connection')?.classList.contains('ok');
-  setV8CheckPill('grChkNet', connOk ? 'Connected ✓' : 'Checking…', connOk ? 'ok' : 'warn');
+  showRoomLink();
 }
 
 function updateV8HomeHeroFromRoom(rm) {
+  renderRecentGames(rm);
   const titleEl = $('v8HeroTitle');
   if (!titleEl) return;
   const preset = getV8StreamPreset();
@@ -5709,7 +5857,7 @@ function updateV8HomeHeroFromRoom(rm) {
   const activePlaying = !!(rm && rm.active && rm.state === 'playing');
   const activeRoom = !!(rm && rm.active);
   const topGame = (rm && rm.game_name) || (lib[0] && lib[0].name) || '';
-  const targetLbl = (rm && rm.monitor === 'vm:gaming') || (rm && rm.vm && rm.vm.available)
+  const targetLbl = rm?.monitor === 'vm:gaming' || (!rm?.monitor && rm?.vm?.available)
     ? 'Gaming VM'
     : 'Direct PC';
 
@@ -5722,13 +5870,14 @@ function updateV8HomeHeroFromRoom(rm) {
   if (activePlaying) {
     if ($('v8HeroTag')) $('v8HeroTag').textContent = 'Session active';
     titleEl.textContent = topGame || 'Active Game Session';
-    if ($('v8HeroMeta')) $('v8HeroMeta').textContent = `${targetLbl} · ${preset.label} (${preset.quality.toUpperCase()} · ${preset.fps} FPS)`;
-    if ($('v8HeroPlayBtn')) $('v8HeroPlayBtn').textContent = 'Resume';
-  } else if (topGame) {
+    if ($('v8HeroMeta')) $('v8HeroMeta').textContent = `${targetLbl} · ${preset.label} (${preset.desc.split(" · ")[0]} · ${preset.fps} FPS target)`;
+    $('v8HeroPlayBtn').textContent = 'Resume Game';
+  } else if (topGame || activeRoom) {
     if ($('v8HeroTag')) $('v8HeroTag').textContent = activeRoom ? 'Lobby ready' : 'Continue playing';
-    titleEl.textContent = topGame;
+    titleEl.textContent = topGame || 'Gaming room';
     if ($('v8HeroMeta')) $('v8HeroMeta').textContent = `${targetLbl} · ${preset.label} · Click to open or resume`;
-    if ($('v8HeroPlayBtn')) $('v8HeroPlayBtn').textContent = activeRoom ? 'Enter Stream' : 'Open Play';
+    const canStart = data?.access_role === 'control' || data?.access_perms?.admin;
+    $('v8HeroPlayBtn').textContent = !activeRoom ? 'Open Play' : (canStart && rm.game_path ? 'Launch Game' : 'Enter Stream');
   } else {
     if ($('v8HeroTag')) $('v8HeroTag').textContent = 'Game library';
     titleEl.textContent = 'Ready to play';
@@ -5774,15 +5923,17 @@ async function updateV8HomeHub(force) {
     }
   }
 
-  // 2. Gaming Room status for Hero (throttled to every 15s unless forced)
+  // 2. Gaming Room status for Hero (throttled to every 5s unless forced)
   const now = Date.now();
-  if (force || !gamingRoomState || (now - v8LastRoomFetchMs > 15000)) {
+  if (force || !gamingRoomState || (now - v8LastRoomFetchMs > 5000)) {
     v8LastRoomFetchMs = now;
     try {
-      const rm = await api('/api/gaming/status');
+      const rm = await pollDashboard('/api/gaming/room');
+      if (page !== 'pcoverview') return;
       if (rm) {
         gamingRoomState = rm;
         updateV8HomeHeroFromRoom(rm);
+        renderLiveCards(Date.now() - lastLiveAt < 6000 ? data?.live : null);
       }
     } catch (_) {
       updateV8HomeHeroFromRoom(gamingRoomState);
@@ -5796,7 +5947,7 @@ async function updateV8HomeHub(force) {
     v8LastHealthFetchMs = now;
     try {
       const res = await api('/api/session-reports?limit=1');
-      const items = (res && res.items) || [];
+      const items = res?.reports || [];
       if (!items.length) {
         if ($('v8HealthFps')) $('v8HealthFps').textContent = '— FPS';
         if ($('v8HealthRtt')) $('v8HealthRtt').textContent = '— ms RTT';
@@ -5807,31 +5958,21 @@ async function updateV8HomeHub(force) {
       }
       const latest = items[0];
       const summary = String(latest.summary || '');
-      const fpsMatch = summary.match(/(\d+(?:\.\d+)?)\s*FPS/i);
-      const rttMatch = summary.match(/RTT[^0-9]*(\d+(?:\.\d+)?)\s*ms/i) || summary.match(/(\d+(?:\.\d+)?)\s*ms\s*RTT/i);
       const ok = summary.startsWith('OK:');
-      if ($('v8HealthFps')) $('v8HealthFps').textContent = fpsMatch ? `${fpsMatch[1]} FPS` : 'Report saved';
-      if ($('v8HealthRtt')) $('v8HealthRtt').textContent = rttMatch ? `${rttMatch[1]} ms RTT` : (latest.target || 'Measured');
+      $('v8HealthFps').textContent = Number.isFinite(latest.fps) ? latest.fps.toFixed(1) + ' FPS' : 'No FPS sample';
+      $('v8HealthRtt').textContent = latest.rtt_ms > 0 ? Math.round(latest.rtt_ms) + ' ms RTT' : 'No RTT sample';
       if ($('v8HealthLink')) {
         $('v8HealthLink').textContent = ok ? 'Healthy' : 'Check report';
         $('v8HealthLink').className = 'tag ' + (ok ? 'ok' : 'err');
       }
-      if ($('v8HealthCaption')) $('v8HealthCaption').textContent = `${latest.file} · ${summary.slice(0, 72)}`;
+      const capture = Number.isFinite(latest.fresh_fps) && Number.isFinite(latest.repeat_fps)
+        ? latest.fresh_fps.toFixed(1) + ' fresh/s · ' + latest.repeat_fps.toFixed(1) + ' repeated/s · ' : '';
+      $('v8HealthCaption').textContent = capture + summary.slice(0, 100);
 
       if (latest.file && latest.file !== v8LastHealthFile && $('v8HealthChart')) {
         v8LastHealthFile = latest.file;
-        const rf = await api('/api/session-reports/file?name=' + encodeURIComponent(latest.file));
-        const txt = (rf && rf.text) || '';
-        const fpsVals = [];
-        const lines = txt.split(/\r?\n/);
-        for (const ln of lines) {
-          const m = ln.match(/^\+\d+(?:\.\d+)?s\s+\|\s*(\d+(?:\.\d+)?)\s*fps/i);
-          if (m) fpsVals.push(Number(m[1]));
-        }
-        const tail = fpsVals.slice(-24);
+        const tail = (latest.fps_tail || []).filter(Number.isFinite).slice(-24);
         if (tail.length) {
-          const avg = tail.reduce((a, b) => a + b, 0) / tail.length;
-          if (!fpsMatch && $('v8HealthFps')) $('v8HealthFps').textContent = `${avg.toFixed(1)} FPS`;
           $('v8HealthChart').innerHTML = tail.map((n) => {
             const h = Math.max(12, Math.min(100, Math.round((n / 60) * 100)));
             const cls = n < 40 ? 'err' : n < 54 ? 'warn' : '';
@@ -5845,7 +5986,431 @@ async function updateV8HomeHub(force) {
   }
 }
 
-// Wire v8 Theme, Search, Preset & Hero Controls
+// HTTP round trips include WebView, tunnel and host time. Stream input uses separate acknowledgements.
+const linkSamples = [];
+let linkTesting = false;
+let linkFailed = false;
+let lastLiveAt = 0;
+const nativeStatus = typeof window.FarmBotNative?.dashboardState === 'function';
+document.body.classList.toggle('native-status', nativeStatus);
+
+function linkInfo() {
+  const n = linkSamples.length;
+  const ping = n ? linkSamples[n - 1] : null;
+  const jitter = n > 1 ? linkSamples.slice(1).reduce((v, p, i) => v + Math.abs(p - linkSamples[i]), 0) / (n - 1) : null;
+  const slow = ping >= 150 || jitter >= 35;
+  const state = linkFailed ? 'Probe failed' : slow ? 'Variable' : n < 2 ? 'Checking' : 'Stable';
+  return { ping, jitter, slow, state };
+}
+
+function renderLink() {
+  const {ping, jitter, slow, state} = linkInfo();
+  const detail = ping == null ? state : Math.round(ping) + ' ms ping · ' +
+    (jitter == null ? 'sampling jitter' : Math.round(jitter) + ' ms jitter');
+  $('netLoad').textContent = state;
+  $('netDetail').textContent = detail;
+  $('moreConnection').textContent = detail;
+  $('netLoad').className = linkFailed ? 'link-bad' : slow ? 'link-warn' : ping != null ? 'link-ok' : '';
+  if ($('linkReading')) {
+    $('linkReading').textContent = detail;
+    $('linkState').textContent = $('connection').textContent;
+    $('linkCheck').disabled = linkTesting;
+    $('linkCheck').textContent = linkTesting ? 'Checking…' : 'Test now';
+  }
+  if ($('connection').classList.contains('ok')) setConnection('ok', 'PC connected');
+  if (page === 'gamingroom') showRoomLink();
+}
+
+function showRoomLink() {
+  const {ping, slow, state} = linkInfo();
+  const ok = $('connection').classList.contains('ok');
+  setV8CheckPill('grChkNet', !ok ? 'Offline' : ping === null ? state : Math.round(ping) + ' ms ping',
+    !ok || linkFailed ? 'err' : slow ? 'warn' : ping == null ? '' : 'ok');
+}
+
+async function checkLink() {
+  if (linkTesting || document.hidden || ($('app').hidden && !$('linkReading'))) return;
+  linkTesting = true;
+  renderLink();
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 4500);
+  const start = performance.now();
+  try {
+    const res = await fetch('/api/health', {cache:'no-store', signal:ac.signal});
+    if (!res.ok || !(await res.json()).ok) throw new Error('Unavailable');
+    linkSamples.push(performance.now() - start);
+    if (linkSamples.length > 8) linkSamples.shift();
+    linkFailed = false;
+  } catch (_) {
+    linkSamples.length = 0;
+    linkFailed = true;
+  } finally {
+    clearTimeout(timer);
+    linkTesting = false;
+    renderLink();
+  }
+}
+
+async function openConnectionPanel() {
+  if (!$('modalOverlay').hidden) return;
+  const result = openModal({
+    title: 'Connection',
+    message: 'HTTP ping includes the route to your PC. Jitter is the average change between the last eight pings.',
+    bodyHtml: '<div class="stack"><strong id="linkState"></strong><p id="linkReading"></p>' +
+      '<button class="secondary" id="linkCheck" type="button">Test now</button>' +
+      '<small>Reconnect reloads the dashboard. Save any edits first.</small></div>',
+    confirmText: 'Reconnect',
+  });
+  $('linkCheck').onclick = checkLink;
+  renderLink();
+  checkLink();
+  if (await result) location.reload();
+}
+
+function renderLiveCards(live) {
+  const streams = live?.streams || [];
+  const gpu = live?.gpu;
+  const sending = streams.find(s => Number.isFinite(s.enc_fps));
+  $('pcLive').hidden = !(data?.access_role === 'control' || data?.access_perms?.admin);
+  $('gpuLoad').textContent = gpu ? gpu.load + '%' : '—';
+  $('gpuDetail').textContent = gpu?.name || 'No GPU sample';
+  $('encLoad').textContent = sending ? sending.enc_fps.toFixed(1) + ' FPS' : gpu ? gpu.encoder + '%' : '—';
+  $('encDetail').textContent = sending ? (sending.backend || 'Encoder') + (gpu ? ' · ' + gpu.encoder + '% NVENC' : '') :
+    gpu ? 'NVIDIA encoder load' : 'No encoder sample';
+  $('deviceCount').textContent = live ? String(live.devices) : '—';
+  $('deviceDetail').textContent = live ? 'Active in 15 s · ' + streams.length + (streams.length === 1 ? ' stream' : ' streams') : 'No device sample';
+  const target = gamingRoomState?.active ? gamingRoomState.monitor : streams.length === 1 ? streams[0].target : gamingRoomState?.monitor;
+  const stream = streams.filter(s => s.target === target).sort((a,b) => (b.receiver?.at || 0) - (a.receiver?.at || 0))[0];
+  const rx = stream?.receiver;
+  recordHistory(target, rx);
+  const timing = [];
+  if (Number.isFinite(rx?.ren_fps)) timing.push(rx.ren_fps + ' FPS decoded');
+  else if (Number.isFinite(stream?.enc_fps)) timing.push(stream.enc_fps.toFixed(1) + ' FPS encoded');
+  if (Number.isFinite(stream?.fresh_cap_fps)) timing.push(stream.fresh_cap_fps.toFixed(1) + ' fresh/s');
+  if (rx?.rtt_ms > 0) timing.push(Math.round(rx.rtt_ms) + ' ms input RTT');
+  if (Number.isFinite(rx?.jitter_ms)) timing.push(rx.jitter_ms.toFixed(1) + ' ms frame jitter');
+  const text = timing.join(' · ');
+  $('playTiming').textContent = text || 'Live readings appear when a stream reports data';
+  $('heroTiming').textContent = gamingRoomState?.active ? text : '';
+  $('heroTiming').hidden = !$('heroTiming').textContent;
+}
+
+function showSettingsAt(destination, id) {
+  switchPage(destination);
+  requestAnimationFrame(() => {
+    const section = $(id);
+    section.focus({preventScroll:true});
+    section.scrollIntoView({block:'center'});
+  });
+}
+$('connection').onclick = openConnectionPanel;
+document.querySelectorAll('[data-connection]').forEach(el => el.onclick = openConnectionPanel);
+$('deviceCard').onclick = () => showSettingsAt('diagnostics', 'deviceSettings');
+$('moreController').onclick = () => showSettingsAt('gamingroom', 'controllerSettings');
+$('moreDisplay').onclick = openV8PresetPicker;
+$('moreTheme').onclick = () => $('v8ThemeBtn').click();
+$('moreSearch').onclick = openV8QuickSearch;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) linkSamples.length = 0;
+  else checkLink();
+});
+setInterval(checkLink, 4000);
+
+const resourceAdmin = () => data?.access_role === 'control' || !!data?.access_perms?.admin;
+const gib = value => Number.isFinite(value) ? Number(value.toFixed(2)) + ' GiB' : '—';
+function resourceSummary(vm) {
+  const m = vm?.memory;
+  if (!vm?.available) return 'Gaming VM unavailable';
+  if (vm.state === 'Running') return vm.farmbot_ready ? 'VM running' : 'VM starting';
+  if (vm.booting) return 'Booting VM';
+  if (vm.state !== 'Off') return vm.state || 'Checking VM';
+  if (!m || !Number.isFinite(m.available_gb)) return 'RAM unknown';
+  return m.can_boot ? gib(m.planned_mb / 1024) + ' planned' : 'Low PC RAM';
+}
+function renderResourcePanel(room, live) {
+  const vm = room?.vm, m = vm?.memory, gov = vm?.orchestrator;
+  const running = vm?.state === 'Running';
+  const planning = vm?.available && vm.state === 'Off' && !vm.booting;
+  const ready = planning && m?.can_boot && m.planned_mb > 0;
+  const low = planning && m?.can_boot === false && Number.isFinite(m.available_gb);
+  const streams = live?.streams || [];
+  const stream = streams.find(s => s.target === (room?.active ? room.monitor : 'vm:gaming')) ||
+    (!room?.active && streams.length === 1 ? streams[0] : null);
+  const guest = streams.find(s => s.target === 'vm:gaming' && s.ram_pct > 0);
+  $('resourceMode').textContent = !m ? 'NO MEMORY SAMPLE' :
+    (m.manager === 'advanced' ? 'ADVANCED MANAGER' : 'BASIC FALLBACK') + (m.monitoring ? ' · MONITORING' : ' · STANDBY');
+  $('resourceHeadline').textContent = !room ? 'Waiting for PC data' : ready ? 'Enough memory for the VM' :
+    low ? 'Free up PC memory before launch' : resourceSummary(vm);
+  $('resourceHeadline').dataset.low = String(!!low);
+  $('resourceNote').textContent = !room ? 'Refresh to request a new reading.' :
+    !vm?.available ? 'Direct gaming uses a PC monitor. The VM is unavailable.' :
+    running ? 'The game runs on a separate Windows desktop. Your PC keeps keyboard and mouse focus. VM memory stays fixed until shutdown.' :
+    low ? 'Startup needs ' + gib(m.required_gb) + ' available including ' + gib(m.reserve_gb) + ' for Windows. Close unused apps or choose a PC monitor in Play.' :
+    ready ? 'Estimated split of currently available PC memory. FarmBot checks again at launch. RAM stays fixed while the VM runs.' :
+    'Waiting for a valid RAM reading or VM state.';
+  $('memoryBar').hidden = $('memoryLegend').hidden = !ready;
+  if (ready) {
+    const sizes = [m.planned_mb / 1024, m.reserve_gb, Math.max(0, m.remaining_gb - m.reserve_gb)];
+    const parts = ['legendVm','legendHost','legendExtra'].map((id,i) => {
+      $('memoryBar').children[i].style.flex = sizes[i] + ' 1 0px';
+      return $(id).textContent = ['Gaming VM','Windows reserve','Spare'][i] + ' · ' + gib(sizes[i]);
+    });
+    $('memoryBar').setAttribute('aria-label', parts.join(', '));
+  }
+  $('resFree').textContent = gib(m?.available_gb);
+  $('resPressure').textContent = m?.pressure ? 'Memory pressure · ' + m.pressure :
+    m ? 'Windows reserve · ' + gib(m.reserve_gb) : 'Waiting for memory data';
+  $('resVmLabel').textContent = running ? 'VM allocation' : 'Planned VM RAM';
+  $('resVm').textContent = running ? gib(vm.ram_gb || null) : ready ? gib(m.planned_mb / 1024) : '—';
+  $('resGuest').textContent = running && guest ? guest.ram_pct + '% used · ' + guest.ram_avail_mb + ' MiB free' :
+    running ? 'Guest usage unavailable' : vm?.available ? vm.state : 'No VM detected';
+  const applied = running && gov?.active && gov?.applied_mode;
+  $('resCpu').textContent = applied && gov.vm_cpu_max > 0 ? gov.vm_cpu_max + '%' : '—';
+  $('resCpuNote').textContent = applied ? applied.replaceAll('_',' ').toLowerCase() + ' · ' + gov.eco_parked_count + ' background apps in EcoQoS' :
+    running ? 'Waiting for scheduler' : 'Scheduler idle';
+  $('resNet').textContent = stream?.net_state ? stream.net_state[0].toUpperCase() + stream.net_state.slice(1) : '—';
+  const network = [];
+  if (stream?.pacing_kbps > 0) network.push((stream.pacing_kbps / 1000).toFixed(1) + ' Mbps pacing');
+  if (Number.isFinite(stream?.qdelay_ms)) network.push(stream.qdelay_ms.toFixed(1) + ' ms queue');
+  if (stream?.fec_group > 0) network.push('1 parity per ' + stream.fec_group + ' packets');
+  $('resNetNote').textContent = network.join(' · ') || 'Waiting for stream data';
+}
+
+let resourceLoading = false;
+async function refreshResources() {
+  if (resourceLoading || !resourceAdmin() || page !== 'resources') return;
+  resourceLoading = $('resourceRefresh').disabled = true;
+  try {
+    const room = await pollDashboard('/api/gaming/room');
+    if (resourceAdmin() && page === 'resources') renderResourcePanel(room, Date.now()-lastLiveAt < 6000 ? data?.live : null);
+  } catch (_) {
+    renderResourcePanel(null, null);
+  } finally {
+    resourceLoading = $('resourceRefresh').disabled = false;
+  }
+}
+$('resourceRefresh').onclick = refreshResources;
+$('resourceScan').onclick = async () => {
+  if (!resourceAdmin()) return;
+  $('resourceScan').disabled = true;
+  $('resourceApps').replaceChildren();
+  $('scanNote').textContent = 'Checking private working sets…';
+  try {
+    const info = await api('/api/gaming/host-ram', {});
+    if (!resourceAdmin() || page !== 'resources') return;
+    const apps = (info.apps || []).slice(0,6);
+    $('scanNote').textContent = apps.length ? 'Private working sets · ' + new Date().toLocaleTimeString() : 'No process readings available.';
+    apps.forEach(app => {
+      const row = document.createElement('div');
+      const name = document.createElement('span'), amount = document.createElement('strong');
+      name.textContent = app.name;
+      amount.textContent = app.mb + ' MiB';
+      row.append(name,amount);
+      $('resourceApps').append(row);
+    });
+  } catch (err) { $('scanNote').textContent = err.message; }
+  finally { $('resourceScan').disabled = false; }
+};
+$('moreGraphs').onclick = () => showSettingsAt('settingsHub','streamHistory');
+const moreIcons = [
+  'M2 13h5l3-9 4 16 3-7h5', 'M3 3v18h18M6 15l5-6 4 3 6-7',
+  'M3 7h4m5 0h9M3 17h9m5 0h4M7 5h5v4H7zM12 15h5v4h-5z',
+  'M2 8Q12 0 22 8M5 12q7-6 14 0M9 16q3-3 6 0M12 20v-.5',
+  'M5 3h10l4 4v14H5zM9 11h6m-6 5h6M14 3v5h5',
+  'M5 6h14l3 12-3 1-4-4H9l-4 4-3-1zM6 11h4m-2-2v4m7-2h.1m2-2h.1',
+  'M2 4h20v13H2zM12 17v4m-5 0h10',
+  'M5 2h14v20H5zM9 6h6M9 12l2 2 4-4M11 18h2',
+  'M2 4h20v16H2zM6 9l3 3-3 3m6 0h5',
+  'M2 5h7l3 3h10v12H2z',
+  'M20 14A9 9 0 0110 3a9 9 0 1010 11z',
+  'M17 10a7 7 0 11-14 0 7 7 0 0114 0M15 15l6 6'
+];
+document.querySelectorAll('#more .more-grid button').forEach((b,i) => {
+  if (moreIcons[i]) b.insertAdjacentHTML('afterbegin', '<svg aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"><path d="' + moreIcons[i] + '"/></svg>');
+});
+
+function setRailCompact(compact) {
+  $('app').classList.toggle('compact', compact);
+  const toggle = $('railToggle');
+  toggle.title = compact ? 'Expand sidebar' : 'Collapse sidebar';
+  toggle.setAttribute('aria-label', toggle.title);
+  toggle.setAttribute('aria-expanded', String(!compact));
+}
+document.querySelectorAll('#v8Rail [data-page]').forEach(button => {
+  button.title = button.textContent.trim();
+  button.setAttribute('aria-label', button.title);
+});
+try { setRailCompact(localStorage.getItem('fb_compact') === '1'); } catch (_) {}
+$('railToggle').onclick = () => {
+  const compact = !$('app').classList.contains('compact');
+  setRailCompact(compact);
+  try { localStorage.setItem('fb_compact', compact ? '1' : '0'); } catch (_) {}
+};
+
+const recentTrack = $('recentTrack');
+function updateScrollButtons() {
+  const end = recentTrack.scrollWidth - recentTrack.clientWidth;
+  $('recentBack').hidden = $('recentNext').hidden = end <= 1;
+  $('recentBack').disabled = recentTrack.scrollLeft < 1;
+  $('recentNext').disabled = recentTrack.scrollLeft >= end - 1;
+}
+recentTrack.onscroll = updateScrollButtons;
+window.addEventListener('resize', updateScrollButtons);
+window.matchMedia('(min-width:769px)').addEventListener('change', () => syncV8Navigation(page));
+for (const [button, direction] of [['recentBack', -1], ['recentNext', 1]]) {
+  $(button).onclick = () => recentTrack.scrollBy({left: direction * recentTrack.clientWidth, behavior:'smooth'});
+}
+function playDuration(g) {
+  const mins = Math.floor((g.play_seconds || 0) / 60);
+  if (!g.last_played) return 'Play game';
+  if (!mins) return '<1 min played';
+  return (mins >= 60 ? Math.floor(mins / 60) + 'h ' : '') + mins % 60 + 'm played';
+}
+let recentSignature = '';
+function renderRecentGames(rm) {
+  const library = rm?.library || [];
+  $('recentGames').hidden = !library.length || !(data?.access_role === 'control' || data?.access_perms?.admin);
+  if ($('recentGames').hidden) return;
+  const played = library.filter(g => g.last_played > 0).sort((a,b) => b.last_played - a.last_played);
+  $('recentTitle').textContent = played.length ? 'Recent games' : 'Pinned games';
+  const games = (played.length ? played : library).slice(0, 12);
+  const signature = JSON.stringify(games.map(g => [g.id, g.name, g.path, playDuration(g)]));
+  if (recentSignature !== signature) {
+    recentSignature = signature;
+    recentTrack.replaceChildren(...games.map(g => {
+      const card = document.createElement('button');
+      card.type = 'button';
+      card.title = g.name;
+      const art = document.createElement('span');
+      art.className = 'game-art';
+      art.setAttribute('aria-hidden', 'true');
+      const img = new Image();
+      img.alt = '';
+      img.loading = 'lazy';
+      img.onerror = () => { art.textContent = (g.name || '?')[0].toUpperCase(); };
+      img.src = '/api/gaming/icon?id=' + encodeURIComponent(g.id);
+      art.append(img);
+      const title = document.createElement('strong');
+      title.textContent = g.name;
+      const elapsed = document.createElement('small');
+      elapsed.textContent = playDuration(g);
+      card.append(art, title, elapsed);
+      card.onclick = () => {
+        const room = gamingRoomState;
+        if (room?.active && room.state === 'playing') {
+          if (room.game_path === g.path) return ensureGameStartedAndEnter();
+          msg('End the current game in Play before starting another.');
+          return;
+        }
+        launchGameAndEnter({game_path:g.path, game_name:g.name}, true);
+      };
+      return card;
+    }));
+  }
+  requestAnimationFrame(updateScrollButtons);
+}
+
+const liveHistory = [];
+let historyTarget, savedHistory = [], historyMode = 'saved', historyRequest = 0;
+function recordHistory(target, rx) {
+  if (target !== historyTarget) {
+    historyTarget = target;
+    liveHistory.length = 0;
+  }
+  const last = liveHistory[liveHistory.length - 1];
+  if (rx?.at && (!last || rx.at > last.at)) {
+    liveHistory.push({...rx, fps:rx.ren_fps, received:Date.now()});
+    if (liveHistory.length > 60) liveHistory.shift();
+  }
+  if (page === 'settingsHub' && historyMode === 'live') drawHistory();
+}
+function drawHistory() {
+  const live = historyMode === 'live';
+  const rows = live ? liveHistory : savedHistory;
+  document.querySelectorAll('[data-history]').forEach(b => b.setAttribute('aria-pressed', String(historyMode === b.dataset.history)));
+  const last = rows[rows.length - 1];
+  const stale = live && (!last || Date.now() - last.received > 5000);
+  const series = [['fps',live ? 'Decoded FPS' : 'Session FPS',''], ['rtt_ms','Input RTT',' ms'], ['jitter_ms','Frame jitter',' ms']];
+  $('historyGraphs').innerHTML = series.map(([key,label,unit]) => {
+    const valid = n => Number.isFinite(n) && (key !== 'rtt_ms' || n > 0);
+    const values = rows.map(row => row[key]).filter(valid);
+    const max = Math.max(1,...values);
+    const format = n => valid(n) ? n.toFixed(1) + unit : '—';
+    let path = '', dots = '', previous;
+    rows.forEach((row,i) => {
+      const n = row[key];
+      if (!valid(n)) { previous = null; return; }
+      const x = rows.length === 1 ? 100 : 200 * i / (rows.length - 1);
+      const y = 58 - n / max * 52;
+      path += (previous && (!live || row.at - previous.at <= 5) ? 'L' : 'M') + x + ',' + y;
+      const stamp = new Date(1000 * (live ? row.at : row.mtime));
+      const time = Number.isFinite(stamp.getTime()) ? stamp.toLocaleString() : '';
+      dots += `<circle cx="${x}" cy="${y}" r="3"><title>${esc(time)} · ${format(n)}</title></circle>`;
+      previous = row;
+    });
+    const range = values.length ? format(Math.min(...values)) + ' – ' + format(Math.max(...values)) : 'No samples';
+    return `<article><small>${label}</small><strong>${stale ? '—' : format(last?.[key])}</strong>
+      <svg viewBox="0 0 200 64" role="img" aria-label="${label} history, ${range}" fill="currentColor">
+        <path d="M0 58H200 M0 32H200 M0 6H200" stroke="currentColor" opacity=".16"/>
+        <path d="${path}" fill="none" stroke="currentColor" stroke-width="2.5"/>${dots}
+      </svg><small>${range}</small></article>`;
+  }).join('');
+  $('historyInfo').textContent = live
+    ? (stale ? 'Waiting for fresh receiver data. ' : '') + 'Up to 60 receiver samples for ' + (historyTarget || 'the current screen') + ', oldest first.'
+    : rows.length ? rows.length + ' saved sessions, oldest first. Values show the latest session and range.' : 'Finish a stream to see saved results.';
+}
+document.querySelectorAll('[data-history]').forEach(button => button.onclick = () => {
+  historyMode = button.dataset.history;
+  drawHistory();
+});
+function showPadInfo() {
+  const pad = detectBrowserGamepadInfo();
+  $('padSummary').textContent = pad.type === 'physical' ? pad.name : 'No physical controller detected. Press a button, then try Detect.';
+}
+$('padRefresh').onclick = showPadInfo;
+$('padSettings').onclick = () => showSettingsAt('gamingroom', 'controllerSettings');
+document.querySelectorAll('[data-volume]').forEach(button => button.onclick = () =>
+  post('/api/input', {kind:'key', key:button.dataset.volume}, 'PC volume key sent'));
+$('phoneAudio').onchange = () => window.FarmBotNative.setPhoneSound($('phoneAudio').checked);
+
+async function loadStreamSettings() {
+  showPadInfo();
+  const native = window.FarmBotNative;
+  const phone = typeof native?.phoneSound === 'function' && typeof native?.setPhoneSound === 'function';
+  $('phoneAudioLine').hidden = !phone;
+  if (phone) $('phoneAudio').checked = native.phoneSound();
+  $('audioInfo').textContent = document.body.classList.contains('guest-no-pc')
+    ? 'PC volume requires desktop control.' : 'Volume buttons change the PC speakers immediately.';
+  const request = ++historyRequest;
+  savedHistory = [];
+  drawHistory();
+  if (!(data?.access_role === 'control' || data?.access_perms?.admin)) return;
+  try {
+    const res = await api('/api/session-reports?limit=24');
+    if (request !== historyRequest) return;
+    const seen = new Set();
+    savedHistory = (res?.reports || []).filter(row => {
+      if (!row.history_id) return true;
+      if (seen.has(row.history_id)) return false;
+      seen.add(row.history_id);
+      return true;
+    }).slice(0,12).reverse();
+    drawHistory();
+  } catch (_) {
+    if (request === historyRequest && historyMode === 'saved') $('historyInfo').textContent = 'Could not load saved reports.';
+  }
+}
+for (const profile of Object.values(V8_PRESETS)) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary';
+  button.dataset.profile = profile.id;
+  button.innerHTML = '<strong>' + profile.label + '</strong><small>' + profile.desc + '</small>';
+  button.onclick = () => applyV8StreamPreset(profile.id);
+  $('streamProfiles').append(button);
+}
+
+ // Wire v8 Theme, Search, Preset & Hero Controls
 applyV8Theme((() => { try { return localStorage.getItem('fb_theme') || 'midnight'; } catch (_) { return 'midnight'; } })());
 applyV8StreamPreset(getV8StreamPreset().id);
 syncV8Navigation(page, 'home');
@@ -5863,7 +6428,7 @@ $('grPresetBtn')?.addEventListener('click', () => openV8PresetPicker());
 $('grSearchInput')?.addEventListener('input', () => filterV8GameLibrary());
 $('v8HeroPlayBtn')?.addEventListener('click', () => {
   if (gamingRoomState && gamingRoomState.active) {
-    openGamingFullscreen();
+    ensureGameStartedAndEnter();
   } else {
     switchPage('gamingroom', 'play');
   }

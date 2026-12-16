@@ -277,7 +277,11 @@ def _release_monitor_dxgi_unlocked(mon_idx):
             pass
 
 
+_dxcam_missing_logged = False
+
+
 def _refresh_dxcam_factory_unlocked():
+    global _dxcam_missing_logged
     try:
         dxcam = _import_dxcam()
         old_f = getattr(dxcam, '__factory', None)
@@ -299,6 +303,10 @@ def _refresh_dxcam_factory_unlocked():
         if hasattr(dxcam, 'DXFactory'):
             dxcam.__factory = dxcam.DXFactory()
             return dxcam.__factory
+    except ModuleNotFoundError as exc:
+        if not _dxcam_missing_logged:
+            _dxcam_missing_logged = True
+            _log_dxgi(f'DXFactory refresh skipped (dxcam not installed): {_format_dxgi_exc(exc)}')
     except Exception as exc:
         _log_dxgi(f'DXFactory refresh error: {_format_dxgi_exc(exc)}')
     return None
@@ -1950,10 +1958,13 @@ def mouse_scroll_monitor(monitor_index, amount, x_norm=None, y_norm=None):
     ensure_dpi_v2()
     user32 = ctypes.windll.user32
     delta = int(max(-12, min(12, int(amount)))) * 120
+    # list_monitors() takes _WIN32_LOCK, so resolve coordinates before locking input.
+    position = None
+    if x_norm is not None and y_norm is not None:
+        position = monitor_to_abs(monitor_index, x_norm, y_norm)[:2]
     with _WIN32_LOCK:
-        if x_norm is not None and y_norm is not None:
-            px, py, _ = monitor_to_abs(monitor_index, x_norm, y_norm)
-            user32.SetCursorPos(px, py)
+        if position is not None:
+            user32.SetCursorPos(*position)
         user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, ctypes.c_int32(delta), 0)
 
 
@@ -1968,10 +1979,13 @@ def mouse_scroll_smooth_monitor(monitor_index, dy_units, dx_units=0, x_norm=None
     user32 = ctypes.windll.user32
     dy = int(max(-960, min(960, int(dy_units))))
     dx = int(max(-960, min(960, int(dx_units))))
+    # list_monitors() takes _WIN32_LOCK, so resolve coordinates before locking input.
+    position = None
+    if x_norm is not None and y_norm is not None:
+        position = monitor_to_abs(monitor_index, x_norm, y_norm)[:2]
     with _WIN32_LOCK:
-        if x_norm is not None and y_norm is not None:
-            px, py, _ = monitor_to_abs(monitor_index, x_norm, y_norm)
-            user32.SetCursorPos(px, py)
+        if position is not None:
+            user32.SetCursorPos(*position)
         if dy != 0:
             user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, ctypes.c_int32(dy), 0)
         if dx != 0:

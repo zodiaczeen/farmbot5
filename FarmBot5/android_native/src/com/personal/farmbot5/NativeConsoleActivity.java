@@ -81,6 +81,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private SurfaceView surfaceView;
     private volatile Surface activeSurface;
     private TextView hudBadge;
+    private Button quickFps, quickAudio, quickPad, quickQuality;
     private LinearLayout hudBar;
     private ScrollView hudScrollWrap;
     private View leftEdgeHandle;
@@ -161,6 +162,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private volatile int diagInputRttCount = 0;
     private volatile double diagInputRttMaxMs = 0.0;
     private volatile double diagLastInputRttMs = 0.0;
+    private volatile long lastAckAtMs = 0L;
     private volatile int diagInputRttDiscarded = 0;
     private volatile double diagInputRttDiscardedMaxMs = 0.0;
     private volatile int diagInputPingsSent = 0;
@@ -369,6 +371,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 rxFb.put("jitter_ms", Math.round(jitWin * 100.0) / 100.0);
                 rxFb.put("q_age_ms", Math.round(qAgeWin * 100.0) / 100.0);
                 rxFb.put("ren_fps", fCnt);
+                rxFb.put("rtt_fresh", lastAckAtMs > 0L && android.os.SystemClock.elapsedRealtime() - lastAckAtMs < 5000L);
                 rxFb.put("late", lateWin);
                 rxFb.put("rtt_ms", Math.round(rttCur * 10.0) / 10.0);
                 sendJson(rxFb);
@@ -517,8 +520,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             int f = getIntent().getIntExtra(EXTRA_FPS, 60);
             if (t != null && !t.isEmpty()) currentTarget = t;
             if (q != null && !q.isEmpty()) {
-                // Default 1080 requests to crisp 1080u (Ultra HD) on Native GPU console
-                currentQuality = "1080".equals(q) ? "1080u" : q;
+                currentQuality = q;
             }
             if (f >= 15 && f <= 90) currentFps = f;
             gamingMode = getIntent().getBooleanExtra(EXTRA_GAMING_MODE, false);
@@ -537,6 +539,10 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         root.addView(surfaceView, svLp);
 
         buildVirtualGamepadOverlay(root);
+        if (!getSharedPreferences("farmbot5_prefs", MODE_PRIVATE).getBoolean("phone_sound", true)) {
+            audioRouteMode = "pc";
+            audioEnabled = false;
+        }
         buildHudOverlay(root);
         buildDiagOverlay(root);
         buildPhotoshopStrip(root);
@@ -600,6 +606,38 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         return row;
     }
 
+    private void buildQuickBar(FrameLayout root, Button quality) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setBackground(pillBg(Color.parseColor("#D8101521"), Color.parseColor("#4C4567"), 20));
+        bar.setElevation(dp(14));
+        bar.setPadding(dp(3), dp(3), dp(3), dp(3));
+        quickFps = hudBtn("— FPS", Color.parseColor("#30294B"));
+        quickFps.setTextColor(Color.parseColor("#83EDCA"));
+        quickFps.setContentDescription("Show or hide gaming controls");
+        quickAudio = hudBtn("Audio · " + audioRouteMode, Color.parseColor("#242D40"));
+        quickPad = hudBtn("Pad", Color.parseColor("#242D40"));
+        quickQuality = hudBtn(quality.getText().toString(), Color.parseColor("#242D40"));
+        quickAudio.setOnClickListener(v -> audioBtnRef.performClick());
+        quickPad.setOnClickListener(v -> vpadBtnRef.performClick());
+        quickQuality.setOnClickListener(v -> quality.performClick());
+        Button[] options = {quickAudio, quickPad, quickQuality};
+        bar.addView(quickFps, new LinearLayout.LayoutParams(-2, dp(36)));
+        for (Button b : options) {
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-2, dp(36));
+            lp.leftMargin = dp(4);
+            bar.addView(b, lp);
+            b.setVisibility(View.GONE);
+        }
+        quickFps.setOnClickListener(v -> {
+            boolean expand = quickAudio.getVisibility() != View.VISIBLE;
+            for (Button b : options) b.setVisibility(expand ? View.VISIBLE : View.GONE);
+        });
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        lp.topMargin = dp(6);
+        root.addView(bar, lp);
+    }
+
     private void buildHudOverlay(FrameLayout root) {
         hudBar = new LinearLayout(this);
         hudBar.setOrientation(LinearLayout.VERTICAL);
@@ -640,6 +678,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 : ("1080".equals(currentQuality) ? "900"
                 : ("900".equals(currentQuality) ? "720" : "1080u"));
             bQual.setText(qualityLabel(nextQ));
+            if (quickQuality != null) quickQuality.setText(qualityLabel(nextQ));
             switchStream(currentTarget, nextQ);
         });
         fpsBtnRef = hudBtn(currentFps + "Hz", Color.parseColor("#242D40"));
@@ -705,6 +744,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             int aCol = "mute".equals(audioRouteMode) ? Color.parseColor("#3B1F2E")
                 : ("pc".equals(audioRouteMode) ? Color.parseColor("#251D38") : Color.parseColor("#1D4E4A"));
             audioBtnRef.setText(aLbl);
+            if (quickAudio != null) quickAudio.setText("Audio · " + audioRouteMode);
             audioBtnRef.setBackground(pillBg(aCol, Color.parseColor("#4C3B6E"), 8));
             audioEnabled = "both".equals(audioRouteMode) || "phone".equals(audioRouteMode);
             if (audioEnabled) restartAudio();
@@ -717,6 +757,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             } catch (Exception ignored) {}
             Toast.makeText(this, "Audio Output: " + aLbl, Toast.LENGTH_SHORT).show();
         });
+        if (!audioEnabled) audioBtnRef.setText("PC");
         hudBar.addView(audioBtnRef);
 
         copyBtnRef = hudBtn("Copy→Phone", Color.parseColor("#1D4E4A"));
@@ -943,6 +984,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             dp(30), dp(86), Gravity.START | Gravity.CENTER_VERTICAL);
         hlp.leftMargin = dp(4);
         root.addView(leftEdgeHandle, hlp);
+        if (gamingMode) buildQuickBar(root, bQual);
 
         // Exclude strictly <= 160dp vertical strip on left edge (Android 10+ caps exclusion at 200dp total!)
         if (Build.VERSION.SDK_INT >= 29) {
@@ -1930,6 +1972,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         String nice = "vm:gaming".equals(target) ? "Gaming VM"
             : ("monitor:0".equals(target) ? "PC1"
             : ("monitor:1".equals(target) ? "PC2" : target));
+        if (quickFps != null) quickFps.setText("— FPS");
         hudBadge.setText("Switching to " + nice + "...");
         hudBadge.setTextColor(Color.parseColor("#A78BFA"));
         if (targetChanged) {
@@ -2085,6 +2128,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         diagInputRttCount = 0;
         diagInputRttMaxMs = 0.0;
         diagLastInputRttMs = 0.0;
+        lastAckAtMs = 0L;
         diagInputRttDiscarded = 0;
         diagInputRttDiscardedMaxMs = 0.0;
         diagInputPingsSent = 0;
@@ -2665,6 +2709,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 diagInputPongsRecv++;
                 if (rtt < 5000.0) {
                     diagLastInputRttMs = rtt;
+                    lastAckAtMs = android.os.SystemClock.elapsedRealtime();
                     diagInputRttSumMs += rtt;
                     diagInputRttCount += 1;
                     if (rtt > diagInputRttMaxMs) diagInputRttMaxMs = rtt;
@@ -3048,7 +3093,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 // Compute effective quality locally so LAN ALWAYS stays native 1920x1080 (zero resize!)
                 // while WAN Gaming automatically uses crisp 900p anti-bufferbloat preset!
                 final String effQuality = (gamingMode && !usedLan && !userPickedQuality
-                    && ("1080u".equals(currentQuality) || "1080".equals(currentQuality)))
+                    && "1080".equals(currentQuality))
                     ? "900" : currentQuality;
                 Uri u = Uri.parse(base);
                 boolean tls = "https".equalsIgnoreCase(u.getScheme());
@@ -3210,6 +3255,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                             String err = j.optString("error", "");
                             if (!err.isEmpty()) {
                                 uiHandler.post(() -> {
+                                    if (quickFps != null) quickFps.setText("— FPS");
                                     hudBadge.setText("Error: " + err);
                                     hudBadge.setTextColor(Color.parseColor("#F87171"));
                                 });
@@ -3615,8 +3661,14 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                                                 ? (gamingSeat > 0 ? ("🎮 P" + gamingSeat + " · ") : "🎮 SPEC · ")
                                                 : "";
                                             uiHandler.post(() -> {
-                                                hudBadge.setText(String.format(Locale.US, "%s%s · %s · %d FPS · %dx%d", seatPrefix, linkTag, encTag, fps, cw, ch));
+                                                boolean fresh = lastAckAtMs > 0L && android.os.SystemClock.elapsedRealtime() - lastAckAtMs < 5000L;
+                                                String timing = fresh ? String.format(Locale.US, " · %.0f ms RTT", diagLastInputRttMs) : "";
+                                                hudBadge.setText(String.format(Locale.US, "%s%s · %s · %d FPS%s · %dx%d", seatPrefix, linkTag, encTag, fps, timing, cw, ch));
                                                 hudBadge.setTextColor(badgeColor);
+                                                if (quickFps != null) {
+                                                    quickFps.setText(fps + " FPS");
+                                                    quickQuality.setText(qualityLabel(effQuality));
+                                                }
                                                 updateDiagOverlayUi();
                                             });
                                             frames = 0;
@@ -3672,6 +3724,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 if (running && myGen == sessionGen) {
                     final String em = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
                     uiHandler.post(() -> {
+                        if (quickFps != null) quickFps.setText("— FPS");
                         hudBadge.setText("Reconnecting (" + em + ")...");
                         hudBadge.setTextColor(Color.parseColor("#FDE68A"));
                     });
@@ -4626,6 +4679,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             if (virtualPadOverlay != null) {
                 virtualPadOverlay.setVisibility(virtualPadVisible ? View.VISIBLE : View.GONE);
             }
+            if (quickPad != null) quickPad.setText(virtualPadVisible ? "Pad on" : "Pad off");
             if (vpadBtnRef != null) {
                 vpadBtnRef.setBackground(pillBg(
                     Color.parseColor(virtualPadVisible ? "#6D28D9" : "#251D38"),

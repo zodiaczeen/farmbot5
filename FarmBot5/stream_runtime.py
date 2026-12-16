@@ -389,8 +389,10 @@ class AdaptiveBitrateController:
             return
         with self._rx_lock:
             self._rx_fb = dict(fb)
+            if fb.get('rtt_fresh') is False:
+                self._rx_fb.pop('rtt_ms', None)
             self._rx_fb_at = time.monotonic()
-            rtt = float(fb.get('rtt_ms') or 0.0)
+            rtt = float(self._rx_fb.get('rtt_ms') or 0.0)
             if rtt > 0.5:
                 if self._rtt_baseline_ms is None:
                     self._rtt_baseline_ms = rtt
@@ -689,7 +691,6 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
             net_dec = None
             if _agent_orch is not None:
                 try:
-                    _agent_orch.ram.ingest_guest_ram(sys_res['ram_pct'], sys_res['ram_avail_mb'])
                     _rx_pair = abr._fresh_rx_feedback()
                     rx_fb = (_rx_pair[0] if isinstance(_rx_pair, tuple) else _rx_pair) or {}
                     net_dec = _agent_orch.net.observe(
@@ -776,9 +777,10 @@ def _run_native_monitor_segment(ctrl, state, closed, send, w, h, fps, kbps, is_l
                 'cpu_pct': sys_res['cpu_pct'],
                 'ram_pct': sys_res['ram_pct'],
                 'ram_avail_mb': sys_res['ram_avail_mb'],
-                'net_state': (net_dec or {}).get('state', 'steady'),
+                'net_state': (net_dec or {}).get('state', 'unavailable'),
                 'pacing_kbps': int((net_dec or {}).get('pacing_kbps') or 0),
                 'qdelay_ms': float((net_dec or {}).get('qdelay_ms') or 0.0),
+                'qdelay_fresh': bool(net_dec and rx_fb.get('rtt_ms')),
             }
             if on_status:
                 on_status(status)

@@ -508,11 +508,12 @@ class DualOsResourceOrchestrator:
 
     def snapshot(self):
         with self._lock:
-            prof = MODE_PROFILES.get(self._mode, {'count': 6, 'max_pct': 70, 'weight': 50})
+            prof = MODE_PROFILES.get(self._applied_mode, {'count': 6, 'max_pct': None, 'weight': None})
             return {
                 'active': bool(self._active),
                 'gaming_active': bool(self._gaming_active),
                 'mode': self._mode,
+                'applied_mode': self._applied_mode,
                 'vm_cpu_max': prof['max_pct'] if self._active else 0,
                 'vm_cpu_weight': prof['weight'] if self._active else 0,
                 'eco_parked_count': len(self._parked_pids),

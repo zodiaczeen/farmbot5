@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 801
-APK_VERSION_NAME = '8.0.0-alpha2'
+APK_VERSION_CODE = 805
+APK_VERSION_NAME = '8.0.0-alpha6'
 _WOL_CACHE = None
 
 
@@ -513,6 +513,10 @@ class Controller:
         self._held_mods = {}
         self.desktop_touch = None
         self.stream_health = {}
+        self.stream_meta = {}
+        self.gpu_sample = None
+        self.gpu_next_sample = 0.0
+        self.vm_poll_after = 0.0
         self.procs = {}
         self.shutting_down = False
         self.supervised = False
@@ -596,6 +600,16 @@ class Controller:
     def remote_desktop_enabled(self):
         return bool(self.remote)
 
+    def remember_session_game(self, run_id, target):
+        room = self._gaming_room
+        if not run_id or room is None:
+            return
+        with room.lock:
+            if not (room.active and room.state == 'playing' and target == room.monitor):
+                return
+            title = room.game_name
+        self.session_reports().remember_game(run_id, target, title)
+
     def session_reports(self):
         if self._session_reports is None:
             from session_report import SessionReportStore
@@ -616,7 +630,28 @@ class Controller:
                 custom_user=self.turn_custom_user,
                 custom_pass=self.turn_custom_pass,
             )
+            if not os.environ.get('FARMBOT_DISABLE_LATENCY_MONITOR'):
+                def _live_tunnel_url():
+                    try:
+                        return (self._cf_tunnel.status().get('url') or '') if self._cf_tunnel is not None else ''
+                    except Exception:
+                        return ''
+                self._cf_turn.start_latency_monitor(interval_sec=45.0, tunnel_url_fn=_live_tunnel_url)
         return self._cf_turn
+
+    def network_latency(self, refresh=False):
+        mgr = self.turn_manager()
+        t_url = ''
+        try:
+            if self._cf_tunnel is not None:
+                t_url = str(self._cf_tunnel.status().get('url') or '')
+        except Exception:
+            t_url = ''
+        if refresh or mgr.latency_snapshot().get('last_probe_age_sec') is None:
+            snap = mgr.probe_paths(cf_tunnel_url=t_url, force=bool(refresh))
+        else:
+            snap = mgr.latency_snapshot()
+        return {'ok': True, **snap}
 
     def ice_servers(self, force=False):
         try:
@@ -1132,7 +1167,7 @@ class Controller:
                 'scope': scope,
                 'period_info': period_info,
                 'remote_desktop': self.remote,
-                'version': '6.0.0-alpha1 / engine 2.4.19',
+                'version': APK_VERSION_NAME,
                 'heroes': self.heroes,
                 'modes': self.modes,
                 'default_point': self.default_point,
@@ -2123,7 +2158,7 @@ class Controller:
         sync_files = (
             'host.py', 'desktop.py', 'fast_capture.py', 'wgc_capture.py', 'fast_touch.py',
             'stream_runtime.py', 'h264_streamer.py', 'native_nvenc_encoder.py', 'audio_streamer.py',
-            'cloudflare_tunnel.py', 'access_sessions.py', 'gamepad_bridge.py',
+            'cloudflare_tunnel.py', 'cloudflare_turn.py', 'access_sessions.py', 'gamepad_bridge.py',
             'gaming_room.py', 'game_catalog.py', 'pen_injector.py', 'mini_qr.py', 'session_report.py', 'telemetry_journal.py',
             'udp_p2p.py', 'remote_gpu_profile.py', 'benchmark_gaming.py', 'vm_bridge.py', 'vm_governor.py',
             'webrtc_media.py', 'webrtc_source.py',
@@ -2222,6 +2257,113 @@ class Controller:
             self.access.revoke()
         self.close_media_sessions()
         return {'token': token}
+
+    def _sample_dashboard_gpu(self):
+        # Never start a driver query on an HTTP or video thread.
+        sample = None
+        try:
+            from benchmark_gaming import _sample_nvidia_smi
+            result = _sample_nvidia_smi()
+            if result:
+                gpu, encoder, memory, name = result
+                sample = dict(name=name, load=gpu, encoder=encoder, memory_mb=memory)
+        except (ImportError, OSError, ValueError):
+            pass
+        finally:
+            with self.lock:
+                self.gpu_sample = sample
+                self.gpu_next_sample = time.monotonic() + (5 if sample else 60)
+
+    def _sample_guest_stream(self, connections):
+        # Fetch only while a VM video socket is open. Never wake an idle VM.
+        try:
+            code, raw, _ = self.vm().proxy_http(
+                'GET', '/api/pc/stream-samples', timeout=1.5, auto_boot=False)
+            if code != 200:
+                return
+            rows = json.loads(raw).get('streams', [])
+            by_run = {s['run_id']: s for s in rows if s.get('run_id')}
+            for conn, run_id in connections:
+                row = by_run.get(run_id)
+                if not row:
+                    continue
+                if 'enc_fps' in row:
+                    self.record_dashboard_sample(conn, 'vm:gaming', row)
+                if row.get('receiver'):
+                    self.record_dashboard_sample(conn, 'vm:gaming', row['receiver'], receiver=True)
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            return
+
+    def dashboard_health(self, local_only=False):
+        now = time.time()
+        with self.lock:
+            if not local_only and os.name == 'nt' and time.monotonic() >= self.gpu_next_sample:
+                self.gpu_next_sample = time.monotonic() + 60
+                threading.Thread(target=self._sample_dashboard_gpu, daemon=True).start()
+            devices = set()
+            streams = []
+            guest = []
+            for conn, closed in self.stream_sessions.items():
+                meta = self.stream_meta.get(conn)
+                if not meta or closed.is_set():
+                    continue
+                devices.add(meta['dev_key'])
+                if meta.get('control_only'):
+                    continue
+                rx = meta.get('receiver', {})
+                if now - rx.get('at', 0) > 5:
+                    rx = {}
+                st = meta.get('sender', {})
+                if now - st.get('at', 0) > 5:
+                    st = {}
+                row = dict(target=meta.get('target'), **st, receiver=rx)
+                if local_only:
+                    row['run_id'] = meta.get('run_id', '')
+                elif meta.get('vm_proxy') and meta.get('run_id'):
+                    guest.append((conn, meta['run_id']))
+                streams.append(row)
+            if local_only:
+                return {'streams': streams}
+            if guest and time.monotonic() >= self.vm_poll_after:
+                self.vm_poll_after = time.monotonic() + 2
+                threading.Thread(target=self._sample_guest_stream, args=(guest,), daemon=True).start()
+            gpu = self.gpu_sample
+        # Activity includes clients on the dashboard with no video socket.
+        for item in self.access.list_devices():
+            if 0 <= now - item.get('last_seen', 0) <= 15:
+                devices.add(item['id'])
+        return dict(gpu=gpu, devices=len(devices), streams=streams)
+
+    def record_dashboard_sample(self, conn, target, values, receiver=False):
+        keys = ('ren_fps', 'rtt_ms', 'jitter_ms') if receiver else (
+            'enc_fps', 'fresh_cap_fps', 'repeat_fps', 'ram_pct', 'ram_avail_mb', 'qdelay_ms', 'fec_group', 'pacing_kbps')
+        sample = {'at': time.time()}
+        for key in keys:
+            value = values.get(key)
+            if type(value) in (float, int) and 0 <= value <= 60000:
+                sample[key] = value
+        if receiver and values.get('rtt_fresh') is False:
+            sample.pop('rtt_ms', None)
+        if not receiver:
+            sample['backend'] = str(values.get('backend') or '')[:48]
+            if values.get('qdelay_fresh') is False:
+                sample.pop('qdelay_ms', None)
+            if values.get('net_state') in ('steady', 'congested', 'queuing', 'recovering'):
+                sample['net_state'] = values['net_state']
+            if target == 'vm:gaming' and 'ram_pct' in sample and 'ram_avail_mb' in sample:
+                try:
+                    import resource_network_agent as manager
+                    manager.get_orchestrator().ram.ingest_guest_ram(sample['ram_pct'], sample['ram_avail_mb'])
+                except (ImportError, RuntimeError, OSError):
+                    pass
+        with self.lock:
+            meta = self.stream_meta.get(conn)
+            if meta is not None:
+                if meta.get('target') != target:
+                    meta.pop('sender', None)
+                    meta.pop('receiver', None)
+                meta['target'] = target
+                meta['receiver' if receiver else 'sender'] = sample
 
     def record_stream_status(self, status):
         with self.lock:
@@ -3179,6 +3321,8 @@ class Controller:
         qr_svg = mini_qr.to_svg(magic_url, box_px=6, border=4) if magic_url else ''
         return {
             'cloudflare_url': cf_url,
+            'lan_urls': get_lan_urls(getattr(self, '_port', 8765)),
+            'checking_route': bool(cf.get('checking_route')),
             'active_url': primary_url,
             'transport': 'cloudflare' if cf_url else '',
             'token': self.token,
@@ -3915,21 +4059,27 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def _vm_launch_step(self, vm, run_id, stage, payload):
-        """Require explicit guest confirmation before advancing the room state."""
+        """Require explicit guest confirmation before advancing the room state (retries transient 502/503 restarts)."""
         started = time.monotonic()
-        code, raw, _ = vm.proxy_http(
-            'POST', '/api/gaming/' + stage, json.dumps(payload).encode('utf-8'),
-            timeout=35.0, auto_boot=False,
-        )
-        try:
-            result = json.loads(raw) if isinstance(raw, (bytes, bytearray, str)) else raw
-        except ValueError:
-            result = None
-        if not isinstance(result, dict):
-            result = {}
+        code, raw = 502, b''
+        result = {}
         needs_process = stage == 'start' and bool(payload.get('game_path'))
-        confirmed = (code == 200 and result.get('ok') is True
-                     and (not needs_process or result.get('launched') is True))
+        confirmed = False
+        for attempt in range(3):
+            code, raw, _ = vm.proxy_http(
+                'POST', '/api/gaming/' + stage, json.dumps(payload).encode('utf-8'),
+                timeout=35.0, auto_boot=False,
+            )
+            try:
+                parsed = json.loads(raw) if isinstance(raw, (bytes, bytearray, str)) else raw
+            except ValueError:
+                parsed = None
+            result = parsed if isinstance(parsed, dict) else {}
+            confirmed = (code == 200 and result.get('ok') is True
+                         and (not needs_process or result.get('launched') is True))
+            if confirmed or (code not in (0, 502, 504)) or attempt >= 2:
+                break
+            time.sleep(2.0)
         detail = result.get('error') or (
             'No game process was launched' if needs_process and result.get('ok') is True
             else 'Guest did not confirm the request (HTTP %s)' % code
@@ -4041,7 +4191,16 @@ class Handler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
-        timer = None
+        def await_expiration(deadline):
+            # Windows limits the length of one timed wait. Long-lived pairings
+            # should survive that limit and still close at their actual expiry.
+            while not closed.is_set():
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    expire()
+                    return
+                closed.wait(min(remaining, 86400))
+
         with c.lock:
             if not self.auth():
                 self.send(401, {'error': 'Pair with PC'})
@@ -4051,17 +4210,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             c.stream_sessions[self.connection] = closed
             if self.access_expires is not None:
-                timer = threading.Timer(max(0, self.access_expires - time.time()), expire)
-                timer.daemon = True
-                timer.start()
+                threading.Thread(target=await_expiration, args=(self.access_expires,), daemon=True).start()
         try:
             return self._get(closed)
         finally:
-            if timer is not None:
-                timer.cancel()
             closed.set()
             with c.lock:
                 c.stream_sessions.pop(self.connection, None)
+                c.stream_meta.pop(self.connection, None)
 
     def _get(self, closed=None):
         c = self.server.ctrl
@@ -4158,6 +4314,13 @@ class Handler(BaseHTTPRequestHandler):
                         client_ip_vm = self.client_address[0] if self.client_address else ''
                         is_proxied_vm = bool(self.headers.get('CF-Connecting-IP') or self.headers.get('X-Forwarded-For'))
                         client_is_lan_vm = (not is_proxied_vm) and (client_ip_vm in ('127.0.0.1', '::1') or _is_private_ipv4(client_ip_vm))
+                        with c.lock:
+                            c.stream_meta[self.connection] = {
+                                'dev_key': self.device_id or 'admin', 'vm_proxy': True,
+                                'control_only': q.get('mode', [''])[0] == 'control',
+                                'target': 'vm:gaming', 'run_id': q.get('run_id', [''])[0][:64],
+                            }
+                        c.remember_session_game(q.get('run_id', [''])[0][:64], 'vm:gaming')
                         ok_vm, err_vm = c.vm().proxy_websocket(
                             self.connection, path, vm_q, self.headers, client_is_lan=client_is_lan_vm
                         )
@@ -4262,7 +4425,7 @@ class Handler(BaseHTTPRequestHandler):
                     '/api/session-reports/diagnostic', '/api/session-reports/bundle',
                     '/api/apk/version', '/api/apk/download', '/api/pc/overview',
                     '/api/gaming/room', '/api/gaming/icon', '/api/gaming/vdd-status', '/api/gaming/vm-status',
-                    '/api/ice-servers',
+                    '/api/ice-servers', '/api/network/latency',
                 )
                 files_allowed = (
                     '/api/pc/drives', '/api/pc/files', '/api/pc/search',
@@ -4281,13 +4444,19 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     snap['vm'] = c.vm().status()
                     if self.has_perm('admin'):
-                        snap['vm'] = dict(snap['vm'], host_available_gb=round(c.vm()._host_free_ram_gb(), 2))
+                        plan = c.vm().memory_plan()
+                        snap['vm'] = dict(snap['vm'], host_available_gb=plan['available_gb'], memory=plan)
+                    elif 'orchestrator' in snap['vm']:
+                        snap['vm'] = {k: v for k, v in snap['vm'].items() if k != 'orchestrator'}
                 except Exception:
                     snap['vm'] = {'available': False, 'state': 'Unavailable'}
                 self.send(200, snap)
                 return
             if path == '/api/gaming/vm-status':
-                self.send(200, c.vm().status(force=bool(q.get('force', [''])[0] in ('1', 'true'))))
+                vm_info = dict(c.vm().status(force=self.has_perm('admin') and q.get('force', [''])[0] in ('1', 'true')))
+                if not self.has_perm('admin'):
+                    vm_info.pop('orchestrator', None)
+                self.send(200, vm_info)
                 return
             if path == '/api/gaming/icon':
                 png = c.gaming().get_icon_png(
@@ -4340,6 +4509,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/session-reports/file':
                 self.send(200, c.session_reports().read_report(q.get('name', [''])[0]))
                 return
+            if path == '/api/session-reports/export':
+                filename, content, mime = c.session_reports().export_session(
+                    q.get('name', [''])[0], q.get('format', ['pdf'])[0])
+                self.send(200, content, mime, headers={'Content-Disposition': f'attachment; filename="{filename}"'})
+                return
             if path == '/api/session-reports/bundle':
                 bname, zbytes = c.session_reports().export_support_bundle(q.get('name', [''])[0])
                 self.send(200, zbytes, 'application/zip', headers={'Content-Disposition': f'attachment; filename="{bname}"'})
@@ -4381,6 +4555,8 @@ class Handler(BaseHTTPRequestHandler):
                 status['access_perms'] = self.access_perms
                 # Only expose Cloudflare directory write credential & incoming access requests to full Admin sessions!
                 if self.has_perm('admin'):
+                    if q.get('live') == ['1']:
+                        status['live'] = c.dashboard_health()
                     if c.cf_sync_url and c.cf_sync_secret:
                         status['cf_sync'] = {'url': c.cf_sync_url, 'secret': c.cf_sync_secret}
                     status['pending_requests'] = c.access.list_requests()
@@ -4525,6 +4701,9 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == '/api/pc/drives':
                 self.send(200, c.pc_drives())
+                return
+            if path == '/api/pc/stream-samples':
+                self.send(200, c.dashboard_health(local_only=True))
                 return
             if path == '/api/pc/overview':
                 self.send(200, c.pc_overview())
@@ -4704,6 +4883,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/ice-servers':
                 force_ice = bool(q.get('force', [''])[0] in ('1', 'true'))
                 self.send(200, c.ice_servers(force=force_ice))
+                return
+            if path == '/api/network/latency':
+                do_refresh = bool(q.get('refresh', [''])[0] in ('1', 'true'))
+                self.send(200, c.network_latency(refresh=do_refresh))
                 return
             if path == '/api/export':
                 out = io.StringIO()
@@ -4946,9 +5129,9 @@ class Handler(BaseHTTPRequestHandler):
                 if path == '/api/gaming/vm-start':
                     result = c.vm().ensure_running(
                         wait_ready=bool(b.get('wait_ready', False)),
-                        min_gb=float(b.get('min_gb', 5.0)),
-                        max_gb=float(b.get('max_gb', 10.0)),
-                        reserve_host_gb=float(b.get('reserve_host_gb', 5.5)),
+                        min_gb=float(b.get('min_gb', 3.0)),
+                        max_gb=float(b.get('max_gb', 8.0)),
+                        reserve_host_gb=float(b.get('reserve_host_gb', 2.6)),
                     )
                     self.send(200 if result.get('ok') else 503, result)
                     return
@@ -5053,6 +5236,7 @@ class Handler(BaseHTTPRequestHandler):
                         with rm.lock:
                             rm.game_path = raw_gp or rm.game_path
                             rm.game_name = raw_gn or rm.game_name
+                            rm.track_play(raw_gp)
                             rm.state = 'playing'
                         out_obj['run_id'] = run_id
                         out_obj['vm_game_path'] = vm_gp
@@ -5093,6 +5277,7 @@ class Handler(BaseHTTPRequestHandler):
                                 rm.end_room()
                             else:
                                 with rm.lock:
+                                    rm.track_play()
                                     rm.state = 'lobby'
                             self.send(200, {
                                 'ok': True,
@@ -5127,6 +5312,7 @@ class Handler(BaseHTTPRequestHandler):
                             c.vm().schedule_auto_shutdown(delay_sec=6.0)
                         else:
                             with rm.lock:
+                                rm.track_play()
                                 rm.state = 'lobby'
                         self.send(200, {
                             'ok': True,
@@ -5626,6 +5812,7 @@ class Handler(BaseHTTPRequestHandler):
                 'fps': 0 if is_control_only else req_fps,
                 'control_only': is_control_only,
                 'dev_key': dev_key_meta,
+                'run_id': q.get('run_id', [''])[0][:64],
             }
             has_active_hd = any(
                 (oc is not self.connection) and not ocl.is_set()
@@ -5874,6 +6061,7 @@ class Handler(BaseHTTPRequestHandler):
                         elif mtype == 'rx_feedback':
                             try:
                                 from stream_runtime import record_rx_feedback_for_target
+                                c.record_dashboard_sample(self.connection, state['target'], msg, receiver=True)
                                 record_rx_feedback_for_target(state['target'], msg)
                             except Exception:
                                 pass
@@ -5972,6 +6160,7 @@ class Handler(BaseHTTPRequestHandler):
         ws_started_at = time.monotonic()
         req_run_id = str(q.get('run_id', [''])[0] or '').strip()[:64]
         stream_sid = req_run_id or secrets.token_hex(4)
+        c.remember_session_game(stream_sid, state['target'])
         state['session_id'] = stream_sid
         state['run_id'] = stream_sid
         state['attempt_id'] = str(q.get('attempt_id', [''])[0] or '').strip()[:48]
@@ -6012,6 +6201,7 @@ class Handler(BaseHTTPRequestHandler):
 
         def _on_ws_status(status):
             c.record_stream_status(status)
+            c.record_dashboard_sample(self.connection, status['target'], status)
             if isinstance(status, dict):
                 host_last_st.update(status)
                 ws_smax_live = float(status.get('ws_send_ms_max') or 0.0)

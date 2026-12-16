@@ -29,6 +29,7 @@ def _sample_nvidia_smi():
                 '--format=csv,noheader,nounits',
             ],
             stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             timeout=1.5,
             text=True,
         ).strip()

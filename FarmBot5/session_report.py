@@ -107,14 +107,15 @@ def analyze_verdicts(record):
     if ifps >= 30 and afps > 0 and afps < ifps * 0.85:
         issues.append(f'LOW FPS: intended {ifps:.0f} FPS, actual avg {afps:.1f} FPS')
 
+    stage = 'decoder output' if record.get('source') == 'android' else 'client frame'
     jitter = float(actual.get('jitter_avg_ms') or 0)
     if has_client_timing and jitter >= 6.0:
-        issues.append(f'HIGH JITTER: avg frame interval deviation {jitter:.1f} ms')
+        issues.append(f'HIGH JITTER: avg {stage} interval deviation {jitter:.1f} ms')
 
     max_int = float(actual.get('frame_interval_max_ms') or 0)
     freezes = int(actual.get('freezes') or 0)
     if has_client_timing and freezes > 0:
-        issues.append(f'FREEZES DETECTED: {freezes} gaps >= 50ms (max gap {max_int:.0f} ms)')
+        issues.append(f'FREEZES DETECTED: {freezes} {stage} gaps >= 50ms (max gap {max_int:.0f} ms)')
 
     rtt_avg = float(actual.get('input_ack_avg_ms') or 0)
     rtt_max = float(actual.get('input_ack_max_ms') or 0)
@@ -150,7 +151,7 @@ def analyze_verdicts(record):
         [float(actual.get('render_interval_max_ms') or 0.0)]
         + [float(w.get('ren_max_ms') or 0.0) for w in c_tl_v]
     )
-    if render_gap_ms >= 50.0 and not any(s.startswith('FREEZES DETECTED:') for s in issues):
+    if render_gap_ms >= 50.0:
         issues.append(f'PRESENTATION GAP (proxy): {render_gap_ms:.1f} ms')
     if record.get('motion_expected') is True and host_fresh_fps > 0 and host_rep_fps >= host_fresh_fps * 0.5:
         issues.append(f'REPEATED FRAMES DURING MOTION: fresh={host_fresh_fps:.1f} FPS, repeat={host_rep_fps:.1f} FPS')
@@ -269,7 +270,7 @@ def format_report_text(record):
             f'Avg {actual.get("frame_interval_avg_ms", 0)}ms | '
             f'Max {actual.get("frame_interval_max_ms", 0)}ms | '
             f'Jitter {actual.get("jitter_avg_ms", 0)}ms | '
-            f'Freezes(>=50ms): {actual.get("freezes", 0)}'
+            f'{"Decoder output" if record.get("source") == "android" else "Client frame"} gaps (>=50ms): {actual.get("freezes", 0)}'
         )
     else:
         timing_str = 'unavailable (host-only report)'
@@ -601,9 +602,19 @@ class SessionReportStore:
         self._client_sids = {}
         self._host_files_by_sid = {}
         self._files_by_run_id = {}
+        self._upload_receipts = {}
+        self._game_names = {}
         self._events_by_run = {}
         self._guest_status_by_run = {}
         self.journal = tj.TelemetryJournal(self.dir / 'journals', component='host')
+
+    def remember_game(self, run_id, target, title):
+        if not run_id or not title:
+            return
+        with self._lock:
+            self._game_names[(run_id, target)] = str(title)[:100]
+            while len(self._game_names) > 256:
+                self._game_names.pop(next(iter(self._game_names)))
 
     def record_bookmark(self, session_id='', target='', note='Manual stutter mark'):
         """R2: Record a user-triggered stutter bookmark attached to the active session without pausing play."""
@@ -772,7 +783,7 @@ class SessionReportStore:
                         pass
         return ack
 
-    def rebuild_partial_from_journal(self, run_id, build='6.0.0'):
+    def rebuild_partial_from_journal(self, run_id, build='8.0.0-alpha3'):
         """Rebuild a partial v3 report from complete local journal entries after crash/restart; flags torn tails."""
         rid = str(run_id or '').strip()
         if not rid:
@@ -857,7 +868,7 @@ class SessionReportStore:
                     pass
             raise
 
-    def save(self, payload, build='6.0.0', force=False):
+    def save(self, payload, build='8.0.0-alpha3', force=False):
         record = dict(payload or {})
         src_val = str(record.get('source') or '').strip()
         dur_val = float(record.get('duration_sec') or 0)
@@ -883,7 +894,26 @@ class SessionReportStore:
         sid_slug = _safe_slug(full_sid, 'sid')
         tgt = str((record.get('intended') or {}).get('target') or '').strip()
         key = (full_sid, tgt)
+        # A new console can retry the previous upload before its first POST finishes.
+        # Match the whole payload, not just the run ID. Never discard a changed report.
+        receipt = None
+        if not force and (raw_run_id or raw_sid) and not is_pc_host:
+            canonical = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')
+            receipt = hashlib.sha256(canonical).digest()
         with self._lock:
+            title = self._game_names.get((run_id, tgt)) or self._game_names.get(key)
+            if title:
+                record['game_name'] = title
+            if receipt and receipt in self._upload_receipts:
+                prev_txt, prev_json = self._upload_receipts[receipt]
+                if prev_txt.is_file() and prev_json.is_file():
+                    previous = json.loads(prev_json.read_text(encoding='utf-8'))
+                    return {'ok': True, 'duplicate': True, 'file': prev_txt.name,
+                            'path': str(prev_txt), 'session_id': full_sid, 'run_id': run_id,
+                            'report_revision': previous.get('report_revision', 1),
+                            'upload_status': previous.get('upload_status', 'saved'),
+                            'text': prev_txt.read_text(encoding='utf-8'),
+                            'verdicts': previous.get('verdicts', [])}
             # R5: Key strictly by full un-truncated (session_id, target) so long IDs & different monitors never collide!
             if is_pc_host:
                 if key in self._client_sids or (not tgt and any(k[0] == full_sid for k in self._client_sids)):
@@ -959,6 +989,10 @@ class SessionReportStore:
             txt_path = self.dir / f'{base}.txt'
             json_path = self.dir / f'{base}.json'
             self._write_atomic_pair_unlocked(txt_path, json_path, record, text)
+            if receipt:
+                self._upload_receipts[receipt] = (txt_path, json_path)
+                if len(self._upload_receipts) > 128:
+                    self._upload_receipts.pop(next(iter(self._upload_receipts)))
             self._files_by_run_id[run_id] = (txt_path, json_path)
             if len(self._files_by_run_id) > 128:
                 self._files_by_run_id.pop(next(iter(self._files_by_run_id)))
@@ -1045,6 +1079,46 @@ class SessionReportStore:
                 pins.discard(name)
                 self._save_pins_unlocked(pins)
             return {'ok': removed, 'file': name}
+
+    def export_session(self, filename, fmt='pdf'):
+        """Read immutable sidecars outside the stream lock. All exports are local."""
+        import report_book
+        if fmt not in ('pdf', 'txt', 'json'):
+            raise ValueError('Unsupported report format')
+        name = str(filename or '')
+        if name != Path(name).name or not name.startswith('session_') or not name.endswith('.txt'):
+            raise ValueError('Select a saved session')
+        path = self.dir / name
+        if not path.is_file():
+            raise FileNotFoundError('Report no longer available')
+        jp = path.with_suffix('.json')
+        if not jp.is_file():
+            if fmt == 'txt':
+                _, body = self.export_diagnostic_report(name)
+                return 'FarmBot-report.txt', body.encode('utf-8'), 'text/plain; charset=utf-8'
+            raise ValueError('This older report only has text. Choose TXT.')
+        record = json.loads(jp.read_text(encoding='utf-8'))
+        if not isinstance(record, dict):
+            raise ValueError('Report data unavailable')
+        stamp = ''.join(c for c in str(record.get('timestamp', '')) if c in '0123456789')[:14]
+        stem = 'FarmBot-' + (stamp or 'session')
+        red = tj.ReportRedactor()
+        if fmt == 'json':
+            return stem + '.json', json.dumps(red.sanitize(record), ensure_ascii=False, indent=2).encode('utf-8'), 'application/json'
+        history = []
+        for other in self.dir.glob('session_*.json'):
+            if other == jp:
+                continue
+            try:
+                row = json.loads(other.read_text(encoding='utf-8'))
+                if isinstance(row, dict):
+                    history.append(report_book.summary(row))
+            except (OSError, TypeError, ValueError, AttributeError):
+                continue
+        book = report_book.Book(record, history, red.sanitize_text)
+        if fmt == 'txt':
+            return stem + '.txt', book.text().encode('utf-8-sig'), 'text/plain; charset=utf-8'
+        return stem + '.pdf', book.pdf(), 'application/pdf'
 
     def export_diagnostic_report(self, filename):
         """Export one redacted UTF-8 diagnostic text file generated from the canonical JSON (v2 & v3 compatible)."""
@@ -1173,23 +1247,47 @@ class SessionReportStore:
                 sid = ''
                 tgt = ''
                 verdicts_all = ''
+                metrics = {}
                 jp = p.with_suffix('.json')
                 if jp.exists():
                     try:
                         j = json.loads(jp.read_text(encoding='utf-8'))
                         vs = j.get('verdicts') or []
                         summary = vs[0] if vs else ''
+                        actual = j.get('actual') or {}
+                        metrics['game'] = str(j.get('game_name') or (j.get('intended') or {}).get('game_name') or '')[:100]
+                        metrics['duration_sec'] = j.get('duration_sec')
+                        metrics['timestamp'] = str(j.get('timestamp') or '')[:19]
+                        metrics['transport'] = str(actual.get('transport') or '')[:32]
+                        metrics['freezes'] = actual.get('freezes')
+                        metrics['has_data'] = True
+                        for field, key in [('fps_avg','fps'), ('input_ack_avg_ms','rtt_ms'),
+                                           ('jitter_avg_ms','jitter_ms')]:
+                            value = actual.get(field)
+                            if type(value) in (int, float) and 0 <= value < 60000:
+                                metrics[key] = value
+                        for field, key in [('fresh_cap_fps_avg', 'fresh_fps'), ('repeat_fps_avg', 'repeat_fps')]:
+                            value = (j.get('host_metrics') or {}).get(field)
+                            if type(value) in (float, int) and 0 <= value < 1000:
+                                metrics[key] = value
+                        metrics['fps_tail'] = [w['fps'] for w in (j.get('client_timeline') or [])[-24:]
+                                               if isinstance(w, dict) and type(w.get('fps')) in (int, float)
+                                               and 0 <= w['fps'] <= 1000]
                         verdicts_all = ' '.join(str(v) for v in vs).lower()
                         src = str(j.get('source') or '').lower()
                         sid = str(j.get('session_id') or '').strip()
                         tgt = str((j.get('intended') or {}).get('target') or '').strip()
+                        if sid:
+                            # Group retried uploads on graphs while preserving every report in Files.
+                            identity = [sid, tgt, src, j.get('attempt_id')]
+                            metrics['history_id'] = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
                     except Exception:
                         pass
                 if src and src != 'pc-host' and sid:
                     client_keys.add((sid, tgt))
-                parsed.append((p, summary, src, sid, tgt, verdicts_all))
+                parsed.append((p, summary, src, sid, tgt, verdicts_all, metrics))
             out = []
-            for p, summary, src, sid, tgt, verdicts_all in parsed:
+            for p, summary, src, sid, tgt, verdicts_all, metrics in parsed:
                 if src == 'pc-host':
                     if sid and ((sid, tgt) in client_keys or (not tgt and any(k[0] == sid for k in client_keys))):
                         continue
@@ -1207,6 +1305,7 @@ class SessionReportStore:
                     'source': src,
                     'pinned': p.name in pins,
                     'summary': summary,
+                    **metrics,
                 })
             return out[offset:offset + limit]
 

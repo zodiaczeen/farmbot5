@@ -50,7 +50,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
-import android.widget.PopupMenu;
+import android.app.Dialog;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -231,6 +231,29 @@ public class MainActivity extends Activity {
     }
 
     private class NativeBridge {
+        @JavascriptInterface
+        public boolean phoneSound() {
+            return getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("phone_sound", true);
+        }
+
+        @JavascriptInterface
+        public void setPhoneSound(boolean enabled) {
+            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean("phone_sound", enabled).apply();
+        }
+
+        @JavascriptInterface
+        public void dashboardState(int state) {
+            runOnUiThread(() -> {
+                if (pageHadError || statusLabel == null) return;
+                String text = state == 1 ? "Live" : state == 2 ? "Slow" :
+                    state == 3 ? "Offline" : state == 4 ? "Pair" : "Linking";
+                int color = state == 1 ? STATUS_GREEN : state == 3 ? STATUS_RED :
+                    state == 2 ? Color.parseColor("#FFCA78") : PURPLE_LIGHT;
+                statusLabel.setText("● " + text);
+                statusLabel.setTextColor(color);
+            });
+        }
+
         @JavascriptInterface
         public void onPaired() {
             runOnUiThread(() -> {
@@ -765,49 +788,36 @@ public class MainActivity extends Activity {
         topBar.setBackgroundColor(Color.parseColor("#121827"));
         topBar.setPadding(dp(10), dp(8), dp(10), dp(8));
 
-        // Slide-out Global PC Directory Sidebar button (shows all available PCs in system!)
-        Button sidebarBtn = makeCompactButton("☰", Color.parseColor("#242D40"), PANEL_LINE);
-        sidebarBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
-        sidebarBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            openPcSidebar();
-        });
-        LinearLayout.LayoutParams sbLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        sbLp.rightMargin = dp(6);
-        topBar.addView(sidebarBtn, sbLp);
-
-        // Multi-PC Switcher pill (opens slidebar with all available PCs)
+        // The PC selector also opens the directory. Leave room for long PC names.
         pcSwitcherBtn = makeCompactButton(getActivePcName() + " ▾", Color.parseColor("#1F273A"), PANEL_LINE);
         pcSwitcherBtn.setTypeface(Typeface.DEFAULT_BOLD);
         pcSwitcherBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
             openPcSidebar();
         });
-        topBar.addView(pcSwitcherBtn);
+        pcSwitcherBtn.setSingleLine(true);
+        pcSwitcherBtn.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams pcLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        pcLp.setMarginEnd(dp(6));
+        topBar.addView(pcSwitcherBtn, pcLp);
 
         statusLabel = new TextView(this);
         statusLabel.setText("  •  Setup");
         statusLabel.setTextColor(TEXT_MUTED);
         statusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
-        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        topBar.addView(statusLabel, stLp);
-
-        Button reloadBtn = makeCompactButton("Reload", PANEL_BG, PANEL_LINE);
-        reloadBtn.setOnClickListener(v -> {
-            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            if (!currentUrl.isEmpty()) {
-                pageHadError = false;
-                offlineOverlay.setVisibility(View.GONE);
-                statusLabel.setText("  •  Reconnecting...");
-                statusLabel.setTextColor(PURPLE_LIGHT);
-                webView.loadUrl(currentUrl);
-            }
-        });
-        LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+        statusLabel.setSingleLine(true);
+        statusLabel.setMaxWidth(dp(92));
+        statusLabel.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        rLp.setMarginEnd(dp(6));
-        topBar.addView(reloadBtn, rLp);
+        stLp.setMarginEnd(dp(6));
+        statusLabel.setGravity(Gravity.CENTER);
+        statusLabel.setMinHeight(dp(44));
+        statusLabel.setMinWidth(dp(48));
+        statusLabel.setContentDescription("Connection details");
+        statusLabel.setOnClickListener(v -> webView.evaluateJavascript(
+            "if (typeof openConnectionPanel === 'function') openConnectionPanel()", null));
+        topBar.addView(statusLabel, stLp);
 
         // Direct one-tap Vault button (works offline anytime!)
         Button vaultBtn = makeCompactButton("Vault", Color.parseColor("#30294B"), PANEL_LINE);
@@ -824,41 +834,116 @@ public class MainActivity extends Activity {
         Button menuBtn = makeCompactButton("Menu", PURPLE_DEEP, 0);
         menuBtn.setOnClickListener(v -> {
             v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-            PopupMenu pm = new PopupMenu(this, v);
-            boolean bioNow = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
-            pm.getMenu().add(0, 5, 0, "Native 60 FPS Console (Ultra)");
-            pm.getMenu().add(0, 8, 1, "PC Files & Phone Vault");
-            pm.getMenu().add(0, 9, 2, "View Last Session Report");
-            pm.getMenu().add(0, 6, 3, "Wake PC (WoL)");
-            pm.getMenu().add(0, 7, 4, "Wake-on-LAN Settings");
-            pm.getMenu().add(0, 1, 5, "Check for APK Update (v" + getAppVersionName() + ")");
-            pm.getMenu().add(0, 2, 6, bioNow ? "Disable Biometric Lock" : "Enable Biometric Lock");
-            pm.getMenu().add(0, 3, 7, "Available PCs / Change URL");
-            pm.setOnMenuItemClickListener(item -> {
-                int id = item.getItemId();
-                if (id == 5) {
-                    launchNativeConsole("monitor:0", "1080u", 60);
-                } else if (id == 8) {
-                    launchPhoneVault("pc");
-                } else if (id == 9) {
-                    showLatestSessionReportDialog();
-                } else if (id == 6) {
-                    triggerWakePc();
-                } else if (id == 7) {
-                    showWolConfigDialog();
-                } else if (id == 1) {
-                    Toast.makeText(this, "Checking for APK updates...", Toast.LENGTH_SHORT).show();
-                    checkForApkUpdate(true);
-                } else if (id == 2) {
-                    toggleBiometricLock();
-                } else if (id == 3) {
-                    openPcSidebar();
-                }
-                return true;
-            });
-            pm.show();
+            showDashboardMenu();
         });
         topBar.addView(menuBtn);
+        for (Button button : new Button[] {pcSwitcherBtn, vaultBtn, menuBtn}) {
+            button.setMinimumHeight(dp(44));
+        }
+    }
+
+    private void showDashboardMenu() {
+        Dialog sheet = new Dialog(this);
+        sheet.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(16), dp(12), dp(16), dp(22));
+        body.setBackground(roundedBox(PANEL_BG, PANEL_LINE, 20));
+        scroll.addView(body);
+        boolean locked = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean(FarmBotApi.KEY_BIOMETRIC, false);
+        menuHeading(body, "PLAY & STREAM");
+        menuAction(body, sheet, 5, "Open console  ·  Ultra 60 FPS");
+        menuAction(body, sheet, 11, "Stream settings");
+        menuAction(body, sheet, 12, "PC & VM resources");
+        menuAction(body, sheet, 9, "Last session report");
+        menuAction(body, sheet, 8, "PC files & phone vault");
+        menuHeading(body, "CONNECTION");
+        menuAction(body, sheet, 3, "Switch PC or change URL");
+        menuAction(body, sheet, 10, "Reload dashboard");
+        menuAction(body, sheet, 6, "Wake PC");
+        menuAction(body, sheet, 7, "Wake-on-LAN settings");
+        menuHeading(body, "APP  ·  " + getAppVersionName());
+        menuAction(body, sheet, 2, locked ? "Disable biometric lock" : "Enable biometric lock");
+        menuAction(body, sheet, 1, "Check for updates");
+        menuAction(body, sheet, 0, "Close");
+        sheet.setContentView(scroll);
+        sheet.setCanceledOnTouchOutside(true);
+        android.view.Window window = sheet.getWindow();
+        window.setBackgroundDrawableResource(android.R.color.transparent);
+        window.setGravity(Gravity.BOTTOM);
+        window.setDimAmount(0.55f);
+        sheet.show();
+        window.setLayout(Math.min(dp(480), getResources().getDisplayMetrics().widthPixels), ViewGroup.LayoutParams.WRAP_CONTENT);
+        scroll.setTranslationY(dp(140));
+        scroll.setAlpha(0f);
+        scroll.animate().translationY(0).alpha(1f).setDuration(190).start();
+    }
+
+    private void menuHeading(LinearLayout body, String text) {
+        TextView heading = new TextView(this);
+        heading.setText(text);
+        heading.setTextSize(12);
+        heading.setTextColor(PURPLE_LIGHT);
+        heading.setPadding(dp(6), dp(10), 0, dp(4));
+        body.addView(heading);
+    }
+
+    private void menuAction(LinearLayout body, Dialog sheet, int id, String title) {
+        Button action = makeCompactButton(title, id == 5 ? PURPLE_DEEP : Color.parseColor("#22293B"), 0);
+        action.setGravity(id == 0 ? Gravity.CENTER : Gravity.START | Gravity.CENTER_VERTICAL);
+        action.setTextSize(14);
+        action.setPadding(dp(14), dp(6), dp(14), dp(6));
+        action.setMinHeight(dp(48));
+        action.setMinimumHeight(dp(48));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(-1, -2);
+        lp.topMargin = dp(4);
+        body.addView(action, lp);
+        action.setOnClickListener(v -> {
+            sheet.dismiss();
+            runMenuAction(id);
+        });
+    }
+
+    private void runMenuAction(int id) {
+        if (id == 11 || id == 12) {
+            String page = id == 11 ? "settingsHub" : "resources";
+            String action = "(function(){const app=document.getElementById('app');" +
+                "if(!app||app.hidden||!document.getElementById('" + page + "'))return false;" +
+                "if('" + page + "'==='resources' && document.body.classList.contains('guest-restricted'))return null;" +
+                "switchPage('" + page + "');return true;})()";
+            webView.evaluateJavascript(action, result -> {
+                if (!"true".equals(result)) Toast.makeText(this, "null".equals(result) ?
+                    "PC resources require admin access" : "Connect to an updated PC to use this page", Toast.LENGTH_SHORT).show();
+            });
+            return;
+        }
+        if (id == 10) {
+            if (!currentUrl.isEmpty()) {
+                pageHadError = false;
+                offlineOverlay.setVisibility(View.GONE);
+                statusLabel.setText("Linking");
+                statusLabel.setTextColor(PURPLE_LIGHT);
+                webView.loadUrl(currentUrl);
+            }
+        } else if (id == 5) {
+            launchNativeConsole("monitor:0", "1080u", 60);
+        } else if (id == 8) {
+            launchPhoneVault("pc");
+        } else if (id == 9) {
+            showLatestSessionReportDialog();
+        } else if (id == 6) {
+            triggerWakePc();
+        } else if (id == 7) {
+            showWolConfigDialog();
+        } else if (id == 1) {
+            Toast.makeText(this, "Checking for APK updates...", Toast.LENGTH_SHORT).show();
+            checkForApkUpdate(true);
+        } else if (id == 2) {
+            toggleBiometricLock();
+        } else if (id == 3) {
+            openPcSidebar();
+        }
     }
 
     private void buildUpdateBanner() {
@@ -957,8 +1042,6 @@ public class MainActivity extends Activity {
                 super.onPageCommitVisible(view, url);
                 if (!pageHadError && url != null && url.startsWith("http")) {
                     offlineOverlay.setVisibility(View.GONE);
-                    statusLabel.setText("  •  Connected");
-                    statusLabel.setTextColor(STATUS_GREEN);
                 }
             }
 
@@ -967,8 +1050,6 @@ public class MainActivity extends Activity {
                 CookieManager.getInstance().flush();
                 if (!pageHadError && url != null && url.startsWith("http")) {
                     offlineOverlay.setVisibility(View.GONE);
-                    statusLabel.setText("  •  Connected");
-                    statusLabel.setTextColor(STATUS_GREEN);
                     syncAlertServiceCookie(url);
                 }
             }

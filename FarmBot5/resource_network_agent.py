@@ -8,17 +8,8 @@ optimize the two primary bottlenecks in 16 GB GPU-P VM remote gaming over shared
 1. RamManagerAgent (Memory Orchestrator — 2.0s cadence)
    - Tracks Host physical RAM, commit ratio, and Guest VM memory pressure (`ram_pct`,
      `ram_avail_mb`) independently.
-   - Pre-boot safe host reclamation (`prepare_for_vm_boot`):
-     Uses idle-weighted soft working-set trimming (`SetProcessWorkingSetSizeEx` /
-     `EmptyWorkingSet`) + Windows 11 EcoQoS ONLY on non-foreground, non-critical
-     background bloat processes (e.g., background Chrome/Edge tabs, OSLink, Revo,
-     Widgets, SearchHost). Strictly protects foreground app, Hyper-V (`vmwp`, `vmmem`),
-     FarmBot host/encoder, DWM, Explorer, and audio/GPU drivers.
-     Never runs aggressive trimming in a loop during active gameplay (zero thrashing).
-   - One-time Guest VM tuning (`optimize_guest_vm_memory`):
-     Enables Windows 11 `MMAgent` Memory Compression (`Enable-MMAgent -mc`), stops
-     guest `SysMain` / `DiagTrack` / `WSearch` to reclaim ~400-600 MB inside the VM,
-     and reports guest RAM health.
+   - Before VM startup, may trim idle helpers once. VM RAM stays fixed until shutdown.
+   - The dual OS governor owns EcoQoS while the VM runs. Monitoring here is read-only.
 
 2. NetworkFlowAgent (SCReAM RFC 8298 + GCC Trendline Congestion & Pacing Controller)
    - Designed specifically for shared/lossy Wi-Fi (e.g., campus APs / hotspots) where
@@ -57,15 +48,10 @@ PROTECTED_PROCS = frozenset({
     'eldenring.exe', 'b1-win64-shipping.exe', 're9.exe', 'agy.exe',
 })
 
-# Safe background candidates eligible for EcoQoS / one-time pre-boot soft trim when NOT foreground
+# Only small background helpers. Do not trim interactive multi-process apps,
+# editors, FarmBot, browser renderers, VM components or game launchers.
 RECLAIMABLE_BG_PROCS = frozenset({
-    'chrome.exe', 'msedge.exe', 'msedgewebview2.exe', 'firefox.exe', 'brave.exe',
-    'code.exe', 'cpptools-srv2.exe', 'node.exe', 'discord.exe', 'spotify.exe',
-    'teams.exe', 'ms-teams.exe', 'onedrive.exe', 'phoneexperiencehost.exe',
-    'widgets.exe', 'widgetservice.exe', 'searchhost.exe', 'searchapp.exe',
-    'ldremote.exe', 'ldremoteservice.exe', 'revouninhelper.exe',
-    'googleplaygamesservices.exe', 'farmbot5.exe', 'qtwebengineprocess.exe',
-    'steamwebhelper.exe', 'epicwebhelper.exe', 'yourphone.exe', 'copilot.exe',
+    'widgets.exe', 'widgetservice.exe', 'revouninhelper.exe', 'copilot.exe',
 })
 
 
@@ -73,8 +59,8 @@ def _host_memory_stats():
     """Return accurate physical & commit memory stats on Windows (safe fallback on POSIX)."""
     if os.name != 'nt':
         return {
-            'total_mb': 16384.0, 'avail_mb': 8192.0, 'used_pct': 50.0,
-            'commit_total_mb': 32768.0, 'commit_avail_mb': 16384.0, 'commit_pct': 50.0,
+            'total_mb': 0.0, 'avail_mb': 0.0, 'used_pct': 0.0,
+            'commit_total_mb': 0.0, 'commit_avail_mb': 0.0, 'commit_pct': 0.0,
         }
     try:
         class _MEMSTAT(ctypes.Structure):
@@ -163,51 +149,32 @@ def _list_windows_processes():
     return out
 
 
-def _soft_trim_and_eco_pid(pid, apply_trim=True, apply_eco=True, restore_eco=False):
-    """Apply (or restore) Windows 11 EcoQoS and/or a one-shot working-set soft-trim to a background PID."""
-    if os.name != 'nt' or pid <= 4 or pid == os.getpid():
+def _trim_idle_helper(pid, name):
+    """Check the opened process identity again before requesting a one-time trim."""
+    if os.name != 'nt' or pid <= 4 or pid == os.getpid() or name not in RECLAIMABLE_BG_PROCS:
         return False
-    PROCESS_SET_QUOTA = 0x0100
-    PROCESS_SET_INFORMATION = 0x0200
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    need_info = apply_eco or restore_eco
-    flags = PROCESS_QUERY_LIMITED_INFORMATION | (PROCESS_SET_QUOTA if apply_trim else 0) | (PROCESS_SET_INFORMATION if need_info else 0)
-    h = ctypes.windll.kernel32.OpenProcess(flags, False, int(pid))
-    if not h:
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel.OpenProcess(0x1000 | 0x0400 | 0x0100, False, pid)
+    if not handle:
         return False
-    did = False
+    handle = wintypes.HANDLE(handle)
     try:
-        if need_info:
-            class _PT_STATE(ctypes.Structure):
-                _fields_ = [
-                    ('Version', wintypes.ULONG),
-                    ('ControlMask', wintypes.ULONG),
-                    ('StateMask', wintypes.ULONG),
-                ]
-            st = _PT_STATE(1, 0x1, 0x0 if restore_eco else 0x1)
-            if ctypes.windll.kernel32.SetProcessInformation(h, 4, ctypes.byref(st), ctypes.sizeof(st)):
-                did = True
-        if apply_trim:
-            # Windows K32EmptyWorkingSet asks the OS memory manager to move cold pages to standby
-            # (reclaimable instantaneously for Hyper-V VM static allocation without killing the app).
-            try:
-                if ctypes.windll.kernel32.K32EmptyWorkingSet(h):
-                    did = True
-            except Exception:
-                try:
-                    if ctypes.windll.psapi.EmptyWorkingSet(h):
-                        did = True
-                except Exception:
-                    pass
+        exe = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(exe))
+        if not kernel.QueryFullProcessImageNameW(handle, 0, exe, ctypes.byref(size)):
+            return False
+        if os.path.basename(exe.value).lower() != name or pid == _foreground_pid():
+            return False
+        return bool(kernel.K32EmptyWorkingSet(handle))
     finally:
-        ctypes.windll.kernel32.CloseHandle(h)
-    return did
+        kernel.CloseHandle(handle)
 
 
 class RamManagerAgent:
     """
     Independent Memory Orchestration Agent.
-    Manages Host headroom, pre-boot reclamation, guest VM MMAgent tuning, and pressure telemetry.
+    Tracks host headroom, pre-boot reclamation and guest pressure.
     """
 
     def __init__(self, poll_sec=2.0):
@@ -222,8 +189,6 @@ class RamManagerAgent:
         self._pressure_state = self._evaluate_pressure(self._host_stats, 0.0, 0, False)
         self._last_reclaim_ts = -1e9
         self._last_reclaimed_mb = 0.0
-        self._eco_parked_pids = set()
-        self._guest_optimized_gen = -1
         self._actions = collections.deque(maxlen=25)
 
     def start(self):
@@ -254,36 +219,26 @@ class RamManagerAgent:
             self._vm_last_ts = time.monotonic()
 
     @staticmethod
-    def recommend_vm_ram_mb(avail_gb, reserve_host_gb=2.6):
-        """
-        Compute optimal static RAM (MB) for Hyper-V GPU-P VM given current available host GB.
-        Leaves >= reserve_host_gb for Windows 11 host stability while maximizing Elden Ring headroom
-        (avoids the 3 GB starvation cliff whenever host RAM permits).
-        """
-        free = max(0.0, float(avail_gb or 0.0))
-        if free < 3.0:
-            return 0
-        usable_gb = free - float(reserve_host_gb)
-        if usable_gb >= 7.5:
-            return 8192
-        if usable_gb >= 6.5:
-            return 7168
-        if usable_gb >= 5.5:
-            return 6144
-        if usable_gb >= 4.5:
-            return 5120
-        if usable_gb >= 3.5:
-            return 4608
-        if usable_gb >= 2.7:
-            return 4096
-        if free >= 4.2:
-            return 3584
-        return 3072
+    def recommend_vm_ram_mb(avail_gb, reserve_host_gb=2.6, min_gb=3.0, max_gb=8.0):
+        """Choose fixed RAM in 512 MiB steps, rounding the budget down."""
+        free, reserve, lower, upper = map(float, (avail_gb, reserve_host_gb, min_gb, max_gb))
+        if not all(math.isfinite(x) for x in (free, reserve, lower, upper)):
+            raise ValueError('Invalid RAM limits')
+        if reserve < 0 or lower < 0 or upper < lower:
+            raise ValueError('Invalid RAM limits')
+        # Compare total required against free memory directly. Subtracting
+        # fractional GiB first can round 5.6 - 2.6 just below the 3 GiB step.
+        reserve = max(2.6, reserve)
+        for steps in range(math.floor(min(8.0, upper) * 2), 5, -1):
+            size = steps / 2
+            if size >= lower and size + reserve <= free:
+                return steps * 512
+        return 0
 
     def prepare_for_vm_boot(self, min_target_free_gb=5.5):
         """
         One-shot safe pre-boot host RAM reclamation.
-        Soft-trims cold working sets + applies EcoQoS ONLY to non-foreground background bloat apps
+        Requests a working-set trim for selected background helpers
         when host available RAM is below `min_target_free_gb`.
         Returns {'before_gb', 'after_gb', 'reclaimed_mb', 'trimmed_procs', 'recommended_vm_mb'}.
         """
@@ -295,16 +250,14 @@ class RamManagerAgent:
         # Respect a 20s cooldown so repeated launch clicks never thrash working sets
         with self._lock:
             can_trim = (now - self._last_reclaim_ts) >= 20.0
-        if before_gb < float(min_target_free_gb) and can_trim and os.name == 'nt':
+        if 0 < before_gb < float(min_target_free_gb) and can_trim and os.name == 'nt':
             fg_pid = _foreground_pid()
             for pid, name in _list_windows_processes():
                 if pid == fg_pid or name in PROTECTED_PROCS:
                     continue
                 if name in RECLAIMABLE_BG_PROCS:
-                    if _soft_trim_and_eco_pid(pid, apply_trim=True, apply_eco=True):
+                    if _trim_idle_helper(pid, name):
                         trimmed += 1
-                        with self._lock:
-                            self._eco_parked_pids.add(pid)
             if trimmed > 0:
                 time.sleep(0.35)  # Allow Windows Memory Manager to account newly-freed standby pages
 
@@ -323,48 +276,15 @@ class RamManagerAgent:
                 )
         return {
             'before_gb': round(before_gb, 2),
-            'after_gb': round(after_gb, 2),
+            'after_gb': after_gb,
             'reclaimed_mb': reclaimed_mb,
             'trimmed_procs': trimmed,
             'recommended_vm_mb': rec_vm_mb,
         }
 
-    def optimize_guest_vm_memory(self, vm_bridge, boot_gen=0):
-        """
-        One-time per-boot guest RAM tuning inside FarmBotGamingVM:
-          - Ensures Windows 11 Memory Compression (`Enable-MMAgent -mc`) is active.
-          - Stops non-essential guest services (`SysMain`, `DiagTrack`, `WSearch`) to free ~400-600 MB.
-          - Parks non-game background guest helpers in EcoQoS.
-        Runs asynchronously in a daemon thread so it never adds boot latency.
-        """
-        with self._lock:
-            if self._guest_optimized_gen == boot_gen and boot_gen > 0:
-                return False
-            self._guest_optimized_gen = boot_gen
-
-        def _worker():
-            try:
-                if vm_bridge is None or os.name != 'nt':
-                    return
-                ps_guest = (
-                    "try { Enable-MMAgent -MemoryCompression -ErrorAction SilentlyContinue } catch {}; "
-                    "foreach ($s in @('SysMain','DiagTrack','WSearch','MapsBroker','Fax','Spooler')) { "
-                    "  try { Stop-Service -Name $s -Force -ErrorAction SilentlyContinue; "
-                    "        Set-Service -Name $s -StartupType Disabled -ErrorAction SilentlyContinue } catch {} }; "
-                    "$os = Get-CimInstance Win32_OperatingSystem -ErrorAction SilentlyContinue; "
-                    "if ($os) { Write-Output ([math]::Round($os.FreePhysicalMemory/1024,0)) }"
-                )
-                ok, out = vm_bridge._run_in_vm(ps_guest, timeout=18)
-                with self._lock:
-                    self._log_action('guest_ram_tune', f'ok={ok} guest_free_mb={str(out or "").strip()[:32]}')
-            except Exception as exc:
-                with self._lock:
-                    self._log_action('guest_ram_tune_err', type(exc).__name__)
-
-        threading.Thread(target=_worker, name='FarmBot-GuestRamTune', daemon=True).start()
-        return True
-
     def _evaluate_pressure(self, stats, vm_pct, vm_avail_mb, vm_fresh):
+        if not stats.get('total_mb'):
+            return 'unknown'
         avail_gb = stats['avail_mb'] / 1024.0
         host_crit = (avail_gb < 1.5 or stats['used_pct'] >= 93.0)
         host_elev = (avail_gb < 2.8 or stats['used_pct'] >= 85.0)
@@ -388,32 +308,8 @@ class RamManagerAgent:
                     self._host_stats = st
                     self._pressure_state = next_state
 
-                # On transition into elevated/critical pressure, apply EcoQoS ONLY (never trim in loop!)
-                if next_state in ('elevated', 'critical') and prev_state == 'normal' and os.name == 'nt':
-                    fg = _foreground_pid()
-                    parked = 0
-                    for pid, name in _list_windows_processes():
-                        if pid == fg or name in PROTECTED_PROCS:
-                            continue
-                        if name in RECLAIMABLE_BG_PROCS:
-                            if _soft_trim_and_eco_pid(pid, apply_trim=False, apply_eco=True):
-                                parked += 1
-                                with self._lock:
-                                    self._eco_parked_pids.add(pid)
-                    if parked > 0:
-                        with self._lock:
-                            self._log_action('pressure_eco_park', f'state={next_state}, eco_parked={parked} bg procs')
-                elif next_state == 'normal' and prev_state != 'normal' and os.name == 'nt':
-                    with self._lock:
-                        to_restore = list(self._eco_parked_pids)
-                        self._eco_parked_pids.clear()
-                    restored = 0
-                    for pid in to_restore:
-                        if _soft_trim_and_eco_pid(pid, apply_trim=False, apply_eco=False, restore_eco=True):
-                            restored += 1
-                    if restored > 0:
-                        with self._lock:
-                            self._log_action('pressure_eco_restore', f'restored={restored} bg procs')
+                    if prev_state != next_state:
+                        self._log_action('pressure', next_state)
             except Exception:
                 pass
 
@@ -433,7 +329,6 @@ class RamManagerAgent:
                 'vm_avail_mb': self._vm_avail_mb if vm_fresh else None,
                 'recommended_vm_mb': self.recommend_vm_ram_mb(avail_gb),
                 'last_reclaimed_mb': self._last_reclaimed_mb,
-                'eco_parked_count': len(self._eco_parked_pids),
                 'recent_actions': list(self._actions)[-8:],
             }
 
@@ -486,6 +381,10 @@ class _FlowState:
 
         # 1. Track sliding 60s baseline min_rtt (SCReAM queue delay = srtt - min_rtt)
         rtt = float(rtt_ms or 0.0)
+        if self.rtt_history and now - self.rtt_history[-1][0] > 5.0:
+            self.rtt_history.clear()
+            self.qdelay_window.clear()
+            self.min_rtt_ms = self.srtt_ms = self.qdelay_ms = self.trendline_slope = 0.0
         if 0.1 <= rtt < 4500.0:
             self.rtt_history.append((now, rtt))
             while self.rtt_history and (now - self.rtt_history[0][0]) > 60.0:
@@ -508,7 +407,7 @@ class _FlowState:
 
         q_thresh = 18.0 if self.is_lan else 32.0
         send_thresh = 24.0 if self.is_lan else 42.0
-        inst_qdelay = max(0.0, rtt - self.min_rtt_ms) if (0.1 <= rtt < 4500.0 and self.min_rtt_ms > 0.0) else self.qdelay_ms
+        inst_qdelay = max(0.0, rtt - self.min_rtt_ms) if (0.1 <= rtt < 4500.0 and self.min_rtt_ms > 0.0) else 0.0
         sustained_queue = (
             (inst_qdelay >= q_thresh and self.qdelay_ms >= q_thresh and self.trendline_slope > 0.8)
             or (inst_qdelay >= q_thresh and self.qdelay_ms >= (q_thresh * 2.2))

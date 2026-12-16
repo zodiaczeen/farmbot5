@@ -312,7 +312,8 @@ public class UdpP2pClient {
             tokenPrefix = Arrays.copyOf(tokenBytes, 8);
 
             final List<Object[]> lanCandidates = new ArrayList<>();
-            final List<Object[]> pubCandidates = new ArrayList<>();
+            final List<Object[]> stunCandidates = new ArrayList<>();
+            final List<Object[]> relayCandidates = new ArrayList<>();
             int hostLocalPort = resp.optInt("host_port", 0);
             JSONArray lanArr = resp.optJSONArray("host_lan_ips");
             if (lanArr != null && hostLocalPort > 0) {
@@ -323,25 +324,45 @@ public class UdpP2pClient {
                     }
                 }
             }
+            String stunIp = resp.optString("host_stun_ip", "");
+            int stunPort = resp.optInt("host_stun_port", 0);
+            String relayIp = resp.optString("host_relay_ip", "");
+            int relayPort = resp.optInt("host_relay_port", 0);
             String pubIp = resp.optString("host_public_ip", "");
             int pubPort = resp.optInt("host_public_port", 0);
-            if (!pubIp.isEmpty() && pubPort > 0) {
-                try { pubCandidates.add(new Object[]{InetAddress.getByName(pubIp), pubPort}); } catch (Exception ignored) {}
+            if (!stunIp.isEmpty() && stunPort > 0) {
+                try { stunCandidates.add(new Object[]{InetAddress.getByName(stunIp), stunPort}); } catch (Exception ignored) {}
             }
-            if (lanCandidates.isEmpty() && pubCandidates.isEmpty()) return;
+            if (!relayIp.isEmpty() && relayPort > 0) {
+                try { relayCandidates.add(new Object[]{InetAddress.getByName(relayIp), relayPort}); } catch (Exception ignored) {}
+            }
+            // Backwards compatibility with older hosts that only send host_public_ip/port
+            if (stunCandidates.isEmpty() && relayCandidates.isEmpty() && !pubIp.isEmpty() && pubPort > 0) {
+                try { stunCandidates.add(new Object[]{InetAddress.getByName(pubIp), pubPort}); } catch (Exception ignored) {}
+            }
+            if (lanCandidates.isEmpty() && stunCandidates.isEmpty() && relayCandidates.isEmpty()) return;
 
             final byte[] helloPkt = buildPacket(PKT_HELLO, tokenBytes);
             Thread puncher = new Thread(() -> {
                 long startPunch = System.currentTimeMillis();
-                long endPunch = startPunch + 2600L;
+                long endPunch = startPunch + 3000L;
                 while (!closed.get() && !handshakeDone && !active.get() && System.currentTimeMillis() < endPunch) {
                     long elapsed = System.currentTimeMillis() - startPunch;
+                    // Tier 1 (0ms): Direct LAN UDP (~2-5ms, 0 relay cost)
                     for (Object[] c : lanCandidates) {
                         sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
                     }
-                    // Give direct LAN 350ms head start before punching public IP so LAN never NAT-hairpins via ISP!
-                    if (lanCandidates.isEmpty() || elapsed >= 350L) {
-                        for (Object[] c : pubCandidates) {
+                    // Tier 2 (350ms): Direct Public STUN P2P UDP (~15-40ms, 0 relay hop if NAT allows)
+                    long stunDelay = lanCandidates.isEmpty() ? 0L : 350L;
+                    if (elapsed >= stunDelay) {
+                        for (Object[] c : stunCandidates) {
+                            sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
+                        }
+                    }
+                    // Tier 3 (700ms): Lowest-latency TURN Relay UDP (Azure Hyderabad / Cloudflare, punches Symmetric 5G CG-NAT)
+                    long relayDelay = (lanCandidates.isEmpty() ? 0L : 350L) + (stunCandidates.isEmpty() ? 0L : 350L);
+                    if (elapsed >= relayDelay) {
+                        for (Object[] c : relayCandidates) {
                             sendRaw(helloPkt, (InetAddress) c[0], (Integer) c[1]);
                         }
                     }

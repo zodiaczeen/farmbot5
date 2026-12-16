@@ -827,6 +827,8 @@ class NativeCppUdpSession:
         self.relay_port = 0
         self.stun_public_ip = ''
         self.stun_public_port = 0
+        self.turn_source = str((cfg.get('turn_udp') or {}).get('source') or '') if isinstance(cfg.get('turn_udp'), dict) else ''
+        self.turn_rtt_ms = (cfg.get('turn_udp') or {}).get('rtt_ms') if isinstance(cfg.get('turn_udp'), dict) else None
 
         punch_targets = []
         perm_ips = []
@@ -1111,8 +1113,16 @@ class UdpP2pManager:
         }
         if getattr(sess, 'relay_ip', '') and int(getattr(sess, 'relay_port', 0) or 0) > 0:
             out['turn_relay'] = True
-            out['stun_public_ip'] = getattr(sess, 'stun_public_ip', '')
-            out['stun_public_port'] = int(getattr(sess, 'stun_public_port', 0) or 0)
+            out['host_relay_ip'] = sess.relay_ip
+            out['host_relay_port'] = int(sess.relay_port)
+            out['host_stun_ip'] = getattr(sess, 'stun_public_ip', '')
+            out['host_stun_port'] = int(getattr(sess, 'stun_public_port', 0) or 0)
+            out['stun_public_ip'] = out['host_stun_ip']
+            out['stun_public_port'] = out['host_stun_port']
+            if getattr(sess, 'turn_source', ''):
+                out['turn_source'] = sess.turn_source
+            if getattr(sess, 'turn_rtt_ms', None) is not None:
+                out['turn_rtt_ms'] = sess.turn_rtt_ms
         return out
 
     def close_session(self, session_id):

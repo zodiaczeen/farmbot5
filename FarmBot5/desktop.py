@@ -10,7 +10,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, QUrl
+from PySide6.QtCore import Qt, QTimer, QUrl, QStandardPaths
 from PySide6.QtGui import QColor, QFont, QIcon, QImage, QPainter, QPixmap
 from PySide6.QtNetwork import QNetworkCookie
 from PySide6.QtWebEngineWidgets import QWebEngineView
@@ -186,7 +186,7 @@ class Shell(QMainWindow):
         self.qt = None
         self.cookie_loaded = False
 
-        self.setWindowTitle('FarmBot 5.4 | Control Center')
+        self.setWindowTitle('FarmBot 8 | Control Center')
         self.setMinimumSize(420, 360)
         self._fit_window_on_screen(initial=True)
 
@@ -354,19 +354,35 @@ class Shell(QMainWindow):
             QMessageBox.warning(self, 'Cannot open log', str(exc))
 
     def handle_download(self, download):
-        suggested = download.downloadFileName() or 'farmbot-events.csv'
+        suggested = Path(download.downloadFileName() or download.suggestedFileName() or 'FarmBot-export').name
+        ext = Path(suggested).suffix.lower()
+        labels = {'.pdf':'PDF report', '.txt':'Text report', '.json':'JSON data', '.zip':'Support bundle',
+                  '.csv':'CSV data', '.apk':'Android package'}
+        filters = (labels[ext] + ' (*' + ext + ');;') if ext in labels else ''
+        folder = QStandardPaths.writableLocation(QStandardPaths.DownloadLocation) or str(Path.home())
         target, _ = QFileDialog.getSaveFileName(
-            self,
-            'Save FarmBot export',
-            str(Path.home() / 'Downloads' / suggested),
-            'CSV Files (*.csv);;All Files (*.*)',
-        )
+            self, 'Save FarmBot export', str(Path(folder) / suggested), filters + 'All files (*.*)')
         if not target:
             download.cancel()
             return
-        target_path = Path(target)
-        download.setDownloadDirectory(str(target_path.parent))
-        download.setDownloadFileName(target_path.name)
+        path = Path(target)
+        if ext in labels and not path.suffix:
+            path = path.with_suffix(ext)
+            if path.exists() and QMessageBox.question(self, 'Replace file?', str(path)) != QMessageBox.Yes:
+                download.cancel()
+                return
+        download.setDownloadDirectory(str(path.parent))
+        download.setDownloadFileName(path.name)
+
+        def finished():
+            if not download.isFinished():
+                return
+            state = download.state()
+            if state == type(state).DownloadInterrupted:
+                QMessageBox.warning(self, 'Download interrupted', download.interruptReasonString())
+            elif state == type(state).DownloadCompleted:
+                self.statusBar().showMessage('Saved ' + str(path), 8000)
+        download.isFinishedChanged.connect(finished)
         download.accept()
 
     def start_host(self):
@@ -479,6 +495,7 @@ class Shell(QMainWindow):
             token = self._read_host_settings()['token']
             cf_url = ''
             magic_url = ''
+            lan_urls = []
             try:
                 req = urllib.request.Request(
                     f'http://127.0.0.1:{self.port}/api/pair-info',
@@ -488,6 +505,7 @@ class Shell(QMainWindow):
                     pinfo = json.loads(r.read().decode('utf-8'))
                     cf_url = pinfo.get('active_url', '')
                     magic_url = pinfo.get('magic_url', '')
+                    lan_urls = pinfo.get('lan_urls', [])
             except Exception:
                 pass
 
@@ -496,7 +514,7 @@ class Shell(QMainWindow):
             dlg.setMinimumWidth(440)
             lay = QVBoxLayout(dlg)
 
-            title = QLabel('<b>Scan this QR with your Phone Camera</b>')
+            title = QLabel('<b>Scan this QR with your Phone Camera</b>' if magic_url else '<b>Connect your phone</b>')
             title.setAlignment(Qt.AlignmentFlag.AlignCenter)
             lay.addWidget(title)
 
@@ -524,6 +542,13 @@ class Shell(QMainWindow):
                 lay.addWidget(hint)
                 QApplication.clipboard().setText(token)
 
+            if lan_urls:
+                label = QLabel('On trusted Wi-Fi, enter this PC address and the pairing key in FarmBot.')
+                label.setWordWrap(True)
+                lay.addWidget(label)
+                addr = QLineEdit(lan_urls[0])
+                addr.setReadOnly(True)
+                lay.addWidget(addr)
             key_box = QLineEdit(magic_url or token)
             key_box.setReadOnly(True)
             lay.addWidget(key_box)

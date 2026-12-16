@@ -86,6 +86,57 @@ class HostStep2Tests(unittest.TestCase):
         self.ctrl.stop_all(wait=True, timeout=3.0, force=True)
         self.tmp.cleanup()
 
+    def test_vm_launch_requires_guest_open_and_start_confirmation(self):
+        from unittest.mock import Mock
+        import threading
+        import game_catalog
+        import vm_bridge
+
+        room = Mock(monitor='vm:gaming', max_slots=1, mode='single',
+                    game_path='', game_name='', lock=threading.RLock())
+        room.snapshot.return_value = {}
+        room._catalog.return_value = game_catalog
+        vm = Mock()
+        vm.status.return_value = {'ram_gb': 4}
+        vm.ensure_running.return_value = {'ok': True}
+        vm.translate_for_live_vm.side_effect = vm_bridge.VmGamingBridge.translate_game_path
+        self.ctrl._vm_bridge = vm
+        self.ctrl._gaming_room = room
+        opened = (200, b'{"ok":true}', 'application/json')
+        started = (200, b'{"ok":true,"launched":true}', 'application/json')
+        cases = [
+            ([(503, b'{"error":"guest unavailable"}', '')], 503, 'open'),
+            ([(200, b'{"ok":false}', '')], 502, 'open'),
+            ([opened, (200, b'not json', '')], 502, 'start'),
+            ([opened, (200, b'{"ok":false,"error":"rejected"}', '')], 502, 'start'),
+            ([opened, (200, b'{"ok":true,"launched":false}', '')], 502, 'start'),
+            ([opened, (400, b'{"error":"file missing"}', '')], 400, 'start'),
+            ([opened, started], 200, None),
+        ]
+        for game, exe in [('Black Myth Wukong', 'b1.exe'), ('Resident Evil Requiem', 're9.exe')]:
+            gp = self.root / game / exe
+            gp.parent.mkdir()
+            gp.touch()
+            for replies, expected, stage in cases:
+                with self.subTest(game=game, replies=replies):
+                    room.state = 'lobby'
+                    vm.proxy_http.reset_mock()
+                    vm.proxy_http.side_effect = replies
+                    status, content, _ = dispatch(self.ctrl, 'POST', '/api/gaming/start',
+                        {'game_path': str(gp), 'game_name': game}, self.auth)
+                    result = json.loads(content)
+                    self.assertEqual(status, expected, result)
+                    self.assertEqual(result.get('stage'), stage)
+                    self.assertEqual(room.state, 'playing' if expected == 200 else 'lobby')
+                    self.assertEqual(vm.proxy_http.call_count, len(replies))
+                    if stage is None:
+                        body = json.loads(vm.proxy_http.call_args[0][2])
+                        self.assertEqual(body['game_path'], vm_bridge.VmGamingBridge.translate_game_path(gp))
+                        self.assertEqual(body['working_dir'], vm_bridge.VmGamingBridge.translate_game_path(gp.parent))
+                    else:
+                        self.assertFalse(result['ok'])
+                        self.assertTrue(result['error'])
+
     def test_auto_discover_finds_cv2_python(self):
         found = discover_worker_python(ASTRA)
         info = probe_python(found)

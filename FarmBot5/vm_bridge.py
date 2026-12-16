@@ -2,7 +2,7 @@ r"""FarmBot 7 Headless GPU-P Gaming VM Bridge (Zero-Focus-Loss, Zero-Host-Encode
 
 Manages the Hyper-V GPU-P Gaming VM ('FarmBotGamingVM') on demand:
   - Target ID: 'vm:gaming' (selectable alongside 'monitor:0' and 'monitor:1' from Android APK & PC EXE)
-  - On-demand boot with Pool A (dual-monitor host priority) / Pool B (5-10 GB VM) adaptive memory sizing
+  - On-demand boot with Pool A (dual-monitor host priority) / Pool B (3-8 GiB VM) adaptive memory sizing
   - Zero-decode / zero-encode raw TCP WebSocket tunneling to VM's FarmBot5 (:8765) at <0.4 ms
   - Transparent HTTP proxying for /api/gaming/* & /api/screenshot targeting 'vm:gaming'
   - Automatic host -> VM game path translation (D:\... -> Z:\...) over the 10 Gbps internal vSwitch
@@ -169,6 +169,7 @@ class VmGamingBridge:
             (base_dir / 'cloudflare_turn.py', r'C:\FarmBot5\cloudflare_turn.py', True),
             (base_dir / 'stream_runtime.py', r'C:\FarmBot5\stream_runtime.py', True),
             (base_dir / 'resource_network_agent.py', r'C:\FarmBot5\resource_network_agent.py', True),
+            (base_dir / 'vm_governor.py', r'C:\FarmBot5\vm_governor.py', True),
             (base_dir / 'vm_bridge.py', r'C:\FarmBot5\vm_bridge.py', True),
             (base_dir / 'gaming_room.py', r'C:\FarmBot5\gaming_room.py', True),
         ]
@@ -362,15 +363,53 @@ class VmGamingBridge:
                 ]
             st = _MS()
             st.dwLength = ctypes.sizeof(_MS)
-            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return 0.0
             return st.ullAvailPhys / (1024.0 ** 3)
         except Exception:
-            return 8.0
+            return 0.0
+
+    def memory_plan(self, min_gb=3.0, max_gb=8.0, reserve_host_gb=2.6, prepare=False):
+        """Use the same budget on Play and at launch. Only launch may reclaim memory."""
+        import math
+        if not all(math.isfinite(x) and x >= 0 for x in (min_gb, max_gb, reserve_host_gb)) or max_gb < min_gb:
+            raise ValueError('Invalid VM memory limits')
+        reserve = max(2.6, reserve_host_gb)
+        minimum = max(3.0, math.ceil(min_gb * 2) / 2)
+        if minimum > min(8.0, max_gb):
+            raise ValueError('VM memory limits must allow a 3–8 GiB allocation in 512 MiB steps')
+        agent = None
+        try:
+            import resource_network_agent as manager
+            agent = manager.get_orchestrator(auto_start=prepare).ram
+        except (ImportError, AttributeError, RuntimeError, OSError):
+            pass
+        if agent and prepare:
+            try:
+                agent.prepare_for_vm_boot(min_target_free_gb=max(6.5, minimum + reserve))
+            except (OSError, RuntimeError, AttributeError):
+                pass
+        # Read again after the optional trim. Never round free RAM up before sizing.
+        free = self._host_free_ram_gb()
+        if agent:
+            chosen = agent.recommend_vm_ram_mb(free, reserve, minimum, max_gb)
+        else:
+            chosen = int(minimum * 1024) if free >= minimum + reserve else 0
+        stats = agent.snapshot() if agent else {}
+        return {
+            'manager': 'advanced' if agent else 'fallback',
+            'monitoring': stats.get('running', False),
+            'pressure': stats.get('pressure_state') if stats.get('running') else None,
+            'reclaimed_mb': stats.get('last_reclaimed_mb', 0),
+            'available_gb': round(free, 2) if free > 0 else None,
+            'reserve_gb': reserve, 'required_gb': minimum + reserve,
+            'planned_mb': chosen, 'can_boot': chosen > 0,
+            'remaining_gb': round(free - chosen / 1024, 2) if chosen else None,
+        }
 
     def host_ram_report(self):
         """On-demand admin diagnostic. Never run a process scan in the stream loop."""
-        free = self._host_free_ram_gb()
-        report = {'available_gb': round(free, 2), 'can_boot': free >= 3.0, 'apps': []}
+        report = dict(self.memory_plan(), apps=[])
         ok, raw = self._run_ps(
             "Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -ErrorAction Stop | "
             "Where-Object { $_.IDProcess -gt 0 -and $_.IDProcess -ne $PID } | "
@@ -387,8 +426,8 @@ class VmGamingBridge:
             pass
         return report
 
-    def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=2.0, max_gb=5.0,
-                       reserve_host_gb=5.5, require_save_sync=False, game_hint='',
+    def ensure_running(self, wait_ready=True, timeout_sec=40.0, min_gb=3.0, max_gb=8.0,
+                       reserve_host_gb=2.6, require_save_sync=False, game_hint='',
                        force_host_save_overwrite=False):
         """Boot FarmBotGamingVM safely with strict host-RAM protection (never starves VS Code/Windows).
 
@@ -468,44 +507,26 @@ class VmGamingBridge:
                     }
                 return {'ok': True, 'already_running': True, 'ip': st['ip'], 'save_sync': sr, 'status': st}
             if st.get('state') == 'Off':
-                # Independent RamManagerAgent: safe one-shot pre-boot reclamation on idle background bloat apps
-                # so GPU-P static RAM can boot at 5-8 GB instead of starving at 3 GB!
-                _ram_agent = None
-                try:
-                    import resource_network_agent as _rna
-                    _ram_agent = _rna.get_orchestrator(auto_start=True).ram
-                    _prep = _ram_agent.prepare_for_vm_boot(min_target_free_gb=6.5)
-                    free_gb = float(_prep.get('after_gb') or self._host_free_ram_gb())
-                except Exception:
-                    free_gb = self._host_free_ram_gb()
-                # Strictly preserve >= 2.5 GB free physical RAM for Host Windows + DWM + Audio/Wi-Fi DPCs!
-                if free_gb < 3.0:
-                    self._last_error = f'Not enough free host RAM ({free_gb:.1f} GB free; close a few browser tabs to reach >= 3.0 GB free)'
-                    return {'ok': False, 'error': self._last_error, 'status': st}
+                plan = self.memory_plan(min_gb, max_gb, reserve_host_gb, prepare=True)
+                if not plan['can_boot']:
+                    free = plan['available_gb']
+                    self._last_error = ('Unable to measure available PC RAM' if free is None else
+                        f"Gaming VM needs {plan['required_gb']:.2f} GiB free including the Windows reserve. "
+                        f"{free:.2f} GiB available. Close unused apps or choose a direct monitor.")
+                    return {'ok': False, 'error': self._last_error, 'status': st, 'memory': plan}
                 self._booting = True
                 self._boot_started = time.monotonic()
                 self._boot_gen += 1
                 self._synced_root_ids.clear()
                 self._boot_save_baseline.clear()
                 self._last_error = ''
-                # Microsoft GPU-P requires STATIC RAM (DynamicMemoryEnabled=$false).
-                # Scale static VM RAM smoothly up to 8 GB via RamManagerAgent (eliminating 3 GB Elden Ring paging!)
-                if _ram_agent is not None:
-                    chosen_mb = max(3072, int(_ram_agent.recommend_vm_ram_mb(free_gb) or 3072))
-                elif free_gb >= 8.5:
-                    chosen_mb = 6144
-                elif free_gb >= 6.8:
-                    chosen_mb = 4608
-                elif free_gb >= 5.5:
-                    chosen_mb = 3584
-                else:
-                    chosen_mb = 3072
+                chosen_mb = plan['planned_mb']
                 startup_bytes = int(chosen_mb) * 1024 * 1024
                 ps = (
                     f"Set-VM -Name '{self.vm_name}' -AutomaticStartAction Nothing -ErrorAction SilentlyContinue; "
                     f"Set-VMProcessor -VMName '{self.vm_name}' -Count 6 -Maximum 70 -RelativeWeight 50 -ErrorAction SilentlyContinue; "
-                    f"Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $false -StartupBytes {startup_bytes} -ErrorAction SilentlyContinue; "
-                    f"Start-VM -Name '{self.vm_name}'"
+                    f"Set-VMMemory -VMName '{self.vm_name}' -DynamicMemoryEnabled $false -StartupBytes {startup_bytes} -ErrorAction Stop; "
+                    f"Start-VM -Name '{self.vm_name}' -ErrorAction Stop"
                 )
                 ok, out = self._run_ps(ps, timeout=25)
                 if not ok:
@@ -529,11 +550,6 @@ class VmGamingBridge:
                     self.ensure_guest_games_share()
                     try:
                         self.sync_guest_streaming_runtime()
-                    except Exception:
-                        pass
-                    try:
-                        import resource_network_agent as _rna
-                        _rna.get_orchestrator(auto_start=True).ram.optimize_guest_vm_memory(self, boot_gen=self._boot_gen)
                     except Exception:
                         pass
                     sr = self._ensure_saves_imported(
