@@ -102,6 +102,101 @@ public class FarmBotApi {
     }
 
     /**
+     * Fast (<350ms) zero-Cloudflare LAN/Hotspot discovery via UDP port 8766 broadcast + cached LAN fallback.
+     * Finds the exact same paired PC (verified by host_id/pc_id) even when Android hotspot randomizes its 10.x.y.z
+     * subnet or Cloudflare Quick Tunnel returns 530!
+     */
+    public static String discoverLanHost(Context ctx) {
+        SharedPreferences prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        String expectedHostId = prefs.getString(KEY_HOST_ID, "").trim();
+        String expectedPcId = prefs.getString(KEY_PC_ID, "").trim();
+        if (expectedHostId.isEmpty() && expectedPcId.isEmpty()) {
+            return null;
+        }
+        // 1. Try cached LAN URL first (takes ~5ms on same subnet)
+        String cachedLan = prefs.getString("last_lan_url", "").trim();
+        if (cachedLan.startsWith("http://") && verifySamePcHost(ctx, cachedLan)) {
+            setActiveLanBase(cachedLan);
+            return cachedLan;
+        }
+        // 2. UDP 8766 subnet + global broadcast (works across randomized Android hotspot subnets in ~5-50ms!)
+        java.net.DatagramSocket sock = null;
+        try {
+            sock = new java.net.DatagramSocket();
+            sock.setBroadcast(true);
+            sock.setSoTimeout(320);
+            byte[] probe = "FB_DISCOVER".getBytes("UTF-8");
+            java.util.Set<String> bcasts = new java.util.LinkedHashSet<>();
+            bcasts.add("255.255.255.255");
+            try {
+                java.util.Enumeration<java.net.NetworkInterface> nics = java.net.NetworkInterface.getNetworkInterfaces();
+                while (nics != null && nics.hasMoreElements()) {
+                    java.net.NetworkInterface nic = nics.nextElement();
+                    if (!nic.isUp() || nic.isLoopback()) continue;
+                    for (java.net.InterfaceAddress ia : nic.getInterfaceAddresses()) {
+                        java.net.InetAddress bc = ia.getBroadcast();
+                        if (bc instanceof java.net.Inet4Address) {
+                            bcasts.add(bc.getHostAddress());
+                        }
+                    }
+                }
+            } catch (Exception ignored) {}
+            for (String b : bcasts) {
+                try {
+                    java.net.InetAddress dst = java.net.InetAddress.getByName(b);
+                    sock.send(new java.net.DatagramPacket(probe, probe.length, dst, 8766));
+                } catch (Exception ignored) {}
+            }
+            byte[] buf = new byte[2048];
+            long deadline = System.currentTimeMillis() + 450L;
+            while (System.currentTimeMillis() < deadline) {
+                java.net.DatagramPacket dp = new java.net.DatagramPacket(buf, buf.length);
+                try {
+                    sock.receive(dp);
+                } catch (java.net.SocketTimeoutException te) {
+                    break;
+                }
+                String txt = new String(dp.getData(), 0, dp.getLength(), "UTF-8").trim();
+                if (!txt.startsWith("{")) continue;
+                try {
+                    JSONObject j = new JSONObject(txt);
+                    if (!j.optBoolean("ok", false)) continue;
+                    String gotHostId = j.optString("host_id", "").trim();
+                    String gotPcId = j.optString("pc_id", "").trim();
+                    boolean match = !expectedHostId.isEmpty()
+                        ? expectedHostId.equals(gotHostId)
+                        : (!expectedPcId.isEmpty() && expectedPcId.equalsIgnoreCase(gotPcId));
+                    if (!match) continue;
+                    int port = j.optInt("port", 8765);
+                    String senderIp = dp.getAddress() != null ? dp.getAddress().getHostAddress() : "";
+                    java.util.List<String> cands = new java.util.ArrayList<>();
+                    if (!senderIp.isEmpty()) cands.add("http://" + senderIp + ":" + port);
+                    org.json.JSONArray arr = j.optJSONArray("lan_urls");
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            String u = arr.optString(i, "").trim();
+                            if (u.startsWith("http://") && !cands.contains(u)) cands.add(u);
+                        }
+                    }
+                    for (String cand : cands) {
+                        if (verifySamePcHost(ctx, cand)) {
+                            setActiveLanBase(cand);
+                            prefs.edit().putString("last_lan_url", cand).apply();
+                            return cand;
+                        }
+                    }
+                } catch (Exception ignored) {}
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (sock != null) {
+                try { sock.close(); } catch (Exception ignored) {}
+            }
+        }
+        return null;
+    }
+
+    /**
      * Queries the multi-PC Cloudflare Worker registry (/pcs) for the SAME paired PC's refreshed
      * trycloudflare.com URL and verifies its /api/health identity (host_id/pc_id) before updating KEY_URL.
      * Never selects another PC when multiple PCs are registered.

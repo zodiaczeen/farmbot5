@@ -449,7 +449,7 @@ class CloudflareTunnelManager:
                 self._trigger_publish_async(named_url)
             return True
         # 1b. Guaranteed directory publish & heartbeat refresh (< 30 min TTL):
-        #     - If publish hasn't succeeded yet (e.g. Wi-Fi still reconnecting after wake), retry every 15-60s!
+        #     - If publish hasn't succeeded yet (e.g. Wi-Fi still reconnecting after wake), retry every 5-60s!
         #     - Otherwise refresh every 8 min by BOTH monotonic and wall-clock time (survives sleep!).
         if url and (self.on_url or self._quick_pending):
             with self._lock:
@@ -460,19 +460,30 @@ class CloudflareTunnelManager:
                 fail_streak = self._publish_fail_streak
             need_publish = False
             if not pub_ok:
-                retry_wait = 10.0 if self._quick_pending else min(60.0, 15.0 * max(1, fail_streak))
+                retry_wait = 5.0 if self._quick_pending else min(60.0, 15.0 * max(1, fail_streak))
                 if (now_m - last_try_m) >= retry_wait or last_try_m <= 0.0:
                     need_publish = True
             elif (now_m - last_pub_m) >= self._publish_refresh_sec or (now_w - last_pub_w) >= self._publish_refresh_sec:
                 need_publish = True
             if need_publish:
                 self._trigger_publish_async(url)
-        # 2. Quick tunnel edge route check (every ~30s when healthy, 10s re-check after failure,
-        #    with a 60s DNS propagation grace period after fresh tunnel start so mobile/ISP DNS lag
-        #    never triggers a premature kill-and-rotate loop!).
-        # Replacing the hostname too early restarts DNS propagation. Keep the
-        # first candidate while its verified publication retries independently.
-        if self._quick_pending and now_w - started_at < 300:
+        # 2. Quick tunnel startup & edge route check:
+        #    - If cloudflared failed to obtain ANY trycloudflare.com URL within 30s -> respawn immediately!
+        #    - If a URL was obtained and is waiting for DNS propagation, allow up to 90s before rotating.
+        if mode == 'quick' and (not url) and (now_w - started_at) >= 30.0:
+            with self._lock:
+                if self._stop_ev.is_set():
+                    return False
+                self._error = 'Quick tunnel URL request timed out; restarting...'
+                self._health_fail_streak = 0
+                self._publish_ok = False
+                self._publish_fail_streak = 0
+                self._quick_pending = True
+                self._started_at = time.time()
+                self._kill_proc_unlocked()
+                self._spawn_unlocked(exe)
+            return True
+        if self._quick_pending and now_w - started_at < 90:
             return False
         probe_interval = 10.0 if self._health_fail_streak >= 1 else 30.0
         if mode == 'quick' and url and (woke_from_sleep or (now_w - started_at) >= 60.0) and (now_m - self._last_probe_at) >= probe_interval:

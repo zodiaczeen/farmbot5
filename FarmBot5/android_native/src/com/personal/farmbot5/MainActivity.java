@@ -621,44 +621,57 @@ public class MainActivity extends Activity {
 
     private volatile boolean resolvingUrl = false;
 
+    private void switchToVerifiedSamePcUrl(String fresh, String statusText) {
+        String savedCookie = FarmBotApi.getCookie(MainActivity.this);
+        if (!savedCookie.isEmpty()) {
+            CookieManager cm = CookieManager.getInstance();
+            for (String part : savedCookie.split(";")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) cm.setCookie(fresh, trimmed + "; Path=/");
+            }
+            cm.flush();
+        }
+        currentUrl = fresh;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putString(KEY_URL, fresh).apply();
+        urlInput.setText(fresh);
+        persistCurrentIntoActiveProfile();
+        pageHadError = false;
+        offlineOverlay.setVisibility(View.GONE);
+        statusLabel.setText("  •  " + statusText);
+        statusLabel.setTextColor(fresh.startsWith("http://") ? STATUS_GREEN : PURPLE_LIGHT);
+        webView.loadUrl(fresh);
+    }
+
     private void tryResolveAndReconnect(WebView view) {
         if (resolvingUrl) return;
         resolvingUrl = true;
         new Thread(() -> {
             try {
-            // resolveLatestUrl matches ONLY the active paired PC and verifies /api/health host_id/pc_id with ZERO cookies
-            String fresh = FarmBotApi.resolveLatestUrl(MainActivity.this);
-            boolean verified = (fresh != null && !fresh.isEmpty() && !fresh.equalsIgnoreCase(currentUrl))
-                && FarmBotApi.verifySamePcHost(MainActivity.this, fresh);
-            runOnUiThread(() -> {
-                if (verified) {
-                    // Verified same-PC reboot with fresh Cloudflare Quick Tunnel URL -> carry session cookie safely!
-                    String savedCookie = FarmBotApi.getCookie(MainActivity.this);
-                    if (!savedCookie.isEmpty()) {
-                        CookieManager cm = CookieManager.getInstance();
-                        for (String part : savedCookie.split(";")) {
-                            String trimmed = part.trim();
-                            if (!trimmed.isEmpty()) cm.setCookie(fresh, trimmed + "; Path=/");
-                        }
-                        cm.flush();
+                // 1. Try instant (<350ms) zero-Cloudflare LAN/Hotspot UDP discovery first (unless user forced Cloudflare WS)
+                String rMode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("route_mode", "auto");
+                if (!"cloudflare".equals(rMode)) {
+                    String lanUrl = FarmBotApi.discoverLanHost(MainActivity.this);
+                    if (lanUrl != null && !lanUrl.isEmpty()) {
+                        runOnUiThread(() -> switchToVerifiedSamePcUrl(lanUrl, "Direct LAN"));
+                        return;
                     }
-                    currentUrl = fresh;
-                    urlInput.setText(fresh);
-                    persistCurrentIntoActiveProfile();
-                    pageHadError = false;
-                    offlineOverlay.setVisibility(View.GONE);
-                    statusLabel.setText("  •  Auto-reconnected");
-                    statusLabel.setTextColor(PURPLE_LIGHT);
-                    webView.loadUrl(fresh);
-                    return;
                 }
-                view.postDelayed(() -> {
-                    if (pageHadError && !currentUrl.isEmpty() && setupView.getVisibility() != View.VISIBLE) {
-                        pageHadError = false;
-                        webView.loadUrl(currentUrl);
+                // 2. Resolve fresh Cloudflare Quick Tunnel URL from multi-PC Worker & verify same host_id
+                String fresh = FarmBotApi.resolveLatestUrl(MainActivity.this);
+                boolean verified = (fresh != null && !fresh.isEmpty() && !fresh.equalsIgnoreCase(currentUrl))
+                    && FarmBotApi.verifySamePcHost(MainActivity.this, fresh);
+                runOnUiThread(() -> {
+                    if (verified) {
+                        switchToVerifiedSamePcUrl(fresh, "Auto-reconnected");
+                        return;
                     }
-                }, 5000);
-            });
+                    view.postDelayed(() -> {
+                        if (pageHadError && !currentUrl.isEmpty() && setupView.getVisibility() != View.VISIBLE) {
+                            // Re-run full LAN + Cloudflare resolution instead of hammering a dead URL forever!
+                            tryResolveAndReconnect(view);
+                        }
+                    }, 4000);
+                });
             } finally {
                 resolvingUrl = false;
             }
@@ -1395,13 +1408,9 @@ public class MainActivity extends Activity {
 
         Button retryBtn = makeCompactButton("Retry", BG_DARK, PANEL_LINE);
         retryBtn.setOnClickListener(v -> {
-            if (!currentUrl.isEmpty()) {
-                pageHadError = false;
-                offlineOverlay.setVisibility(View.GONE);
-                statusLabel.setText("  •  Reconnecting...");
-                statusLabel.setTextColor(PURPLE_LIGHT);
-                webView.loadUrl(currentUrl);
-            }
+            statusLabel.setText("  •  Searching LAN & Cloud...");
+            statusLabel.setTextColor(PURPLE_LIGHT);
+            tryResolveAndReconnect(webView);
         });
         LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         btnRow.addView(retryBtn, rLp);
@@ -2222,6 +2231,22 @@ public class MainActivity extends Activity {
         statusLabel.setText("  •  Connecting...");
         statusLabel.setTextColor(PURPLE_LIGHT);
         webView.loadUrl(url);
+        // Opportunistic 350ms Direct LAN upgrade on startup: if phone is on same hotspot/Wi-Fi, switch straight
+        // to 2ms LAN IP so stale/530 Cloudflare Quick Tunnels never cause "Cannot reach PC"!
+        String rMode = getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getString("route_mode", "auto");
+        if (url != null && !url.contains("?pair=") && url.startsWith("https://") && !"cloudflare".equals(rMode)) {
+            final String launchedUrl = baseOnly;
+            new Thread(() -> {
+                String lanUrl = FarmBotApi.discoverLanHost(MainActivity.this);
+                if (lanUrl != null && !lanUrl.isEmpty() && !lanUrl.equalsIgnoreCase(launchedUrl)) {
+                    runOnUiThread(() -> {
+                        if (launchedUrl.equalsIgnoreCase(currentUrl)) {
+                            switchToVerifiedSamePcUrl(lanUrl, "Direct LAN");
+                        }
+                    });
+                }
+            }, "FarmBot8-LanFastStart").start();
+        }
     }
 
     private void enterImmersiveMode() {

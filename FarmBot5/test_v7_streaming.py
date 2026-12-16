@@ -402,14 +402,14 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 806)
-        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha7')
+        self.assertEqual(host.APK_VERSION_CODE, 807)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha8')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="806"', manifest)
-        self.assertIn('android:versionName="8.0.0-alpha7"', manifest)
+        self.assertIn('android:versionCode="807"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha8"', manifest)
         self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=8.0.0-alpha7', iss)
+        self.assertIn('AppVersion=8.0.0-alpha8', iss)
 
 
 class TestV8MidnightVioletUiRedesign(unittest.TestCase):
@@ -952,6 +952,17 @@ class CloudflareTurnTests(unittest.TestCase):
             abr_lan.ingest_receiver_feedback({'jitter_ms': 32.0, 'rtt_ms': 20.0, 'loss_pct': 0.0, 'fec_rec': 0})
             abr_lan.evaluate(eff_send_ms=4.0, enc_fps=60.0, enc_ms_avg=8.0)
         self.assertFalse(abr_lan.cellular_jitter_active)
+
+        # LAN Discovery UDP 8766 responder + Android zero-Cloudflare LAN reconnect hooks
+        host_src = (HERE / 'host.py').read_text(encoding='utf-8')
+        self.assertIn('_lan_discovery_loop', host_src)
+        self.assertIn("b'FB_DISCOVER'", host_src)
+        api_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'FarmBotApi.java').read_text(encoding='utf-8')
+        self.assertIn('discoverLanHost', api_java)
+        self.assertIn('FB_DISCOVER', api_java)
+        main_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'MainActivity.java').read_text(encoding='utf-8')
+        self.assertIn('switchToVerifiedSamePcUrl', main_java)
+        self.assertIn('FarmBotApi.discoverLanHost', main_java)
 
 
 if __name__ == '__main__':

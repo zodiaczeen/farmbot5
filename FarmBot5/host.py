@@ -30,8 +30,8 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
-APK_VERSION_CODE = 806
-APK_VERSION_NAME = '8.0.0-alpha7'
+APK_VERSION_CODE = 807
+APK_VERSION_NAME = '8.0.0-alpha8'
 _WOL_CACHE = None
 
 
@@ -598,6 +598,53 @@ class Controller:
         self.ldconsole = find_ldconsole()
         self._refresh_ld_titles()
         threading.Thread(target=self._watchdog_loop, daemon=True).start()
+        if not os.environ.get('FARMBOT_DISABLE_LAN_DISCOVERY'):
+            threading.Thread(target=self._lan_discovery_loop, daemon=True, name='LanDiscovery8766').start()
+
+    def _lan_discovery_loop(self):
+        """Answer 1ms UDP 'FB_DISCOVER' LAN probes on port 8766 so phones find this PC even when Cloudflare is down or hotspot subnet changes."""
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind(('0.0.0.0', 8766))
+            s.settimeout(1.0)
+        except OSError:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+            return
+        try:
+            while not self.shutting_down:
+                try:
+                    data, addr = s.recvfrom(512)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if not data or not data.startswith(b'FB_DISCOVER'):
+                    continue
+                try:
+                    reply = json.dumps({
+                        'ok': True,
+                        'service': 'farmbot',
+                        'version': APK_VERSION_NAME,
+                        'host_id': self.host_id,
+                        'pc_id': self.pc_id,
+                        'pc_name': self.pc_name,
+                        'port': int(self._port or 8765),
+                        'lan_urls': get_lan_urls(int(self._port or 8765)),
+                    }).encode('utf-8')
+                    s.sendto(reply, addr)
+                except OSError:
+                    pass
+        finally:
+            try:
+                s.close()
+            except OSError:
+                pass
 
     def remote_desktop_enabled(self):
         return bool(self.remote)
