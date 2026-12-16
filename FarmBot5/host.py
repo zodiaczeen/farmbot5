@@ -675,7 +675,7 @@ class Controller:
                 'cloudflare_running': t_running,
                 'cloudflare_checking': t_checking,
                 'cloudflare_url': t_url,
-                'lan_urls': self.get_lan_urls(),
+                'lan_urls': get_lan_urls(self._port),
                 'note': 'Initial UDP negotiation uses LAN (when on same Wi-Fi) or Cloudflare signalling (when remote).',
             },
             **snap,
