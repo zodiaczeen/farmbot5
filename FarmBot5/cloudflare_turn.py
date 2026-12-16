@@ -485,6 +485,12 @@ class CloudflareTurnManager:
                 ranked.append(('cloudflare_ws', float(ws['ewma_ms'])))
             ranked.sort(key=lambda kv: kv[1])
             self._best_wan_path = ranked[0][0] if ranked else ('azure_turn_udp' if custom_ready else 'cloudflare_ws')
+            need_warm = (not self._cached_turn_enabled) and bool(chosen)
+        if need_warm:
+            try:
+                self.get_ice_servers()
+            except Exception:
+                pass
         return self.latency_snapshot()
 
     def start_latency_monitor(self, interval_sec=45.0, tunnel_url_fn=None):

@@ -634,6 +634,11 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback, onDiag)
 
   (async () => {
     try {
+      const rMode = (typeof activeNetworkRouteMode === 'string' && activeNetworkRouteMode) ? activeNetworkRouteMode : 'auto';
+      if (rMode === 'cloudflare') {
+        fail('Route locked to Cloudflare WebSocket');
+        return;
+      }
       const headers = { 'Content-Type': 'application/json' };
       if (typeof token === 'string' && token) headers.Authorization = 'Bearer ' + token;
       let iceServers = [{ urls: ['stun:stun.cloudflare.com:3478', 'stun:stun.l.google.com:19302'] }];
@@ -650,7 +655,11 @@ function createWebRTCPlayer(target, quality, videoEl, onFps, onFallback, onDiag)
       } catch (_) {}
       if (closed) return;
 
-      pc = new RTCPeerConnection({ iceServers });
+      const rtcCfg = { iceServers };
+      if (rMode === 'azure' && turnEnabled) {
+        rtcCfg.iceTransportPolicy = 'relay';
+      }
+      pc = new RTCPeerConnection(rtcCfg);
       pc.addTransceiver('video', { direction: 'recvonly' });
       pc.ontrack = (ev) => {
         if (closed) return;

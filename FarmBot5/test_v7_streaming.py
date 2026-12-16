@@ -882,7 +882,8 @@ class CloudflareTurnTests(unittest.TestCase):
 
         app_js = (HERE / 'web' / 'app.js').read_text(encoding='utf-8')
         self.assertIn("fetch('/api/ice-servers'", app_js)
-        self.assertIn('new RTCPeerConnection({ iceServers })', app_js)
+        self.assertIn('new RTCPeerConnection(rtcCfg)', app_js)
+        self.assertIn("rtcCfg.iceTransportPolicy = 'relay'", app_js)
 
         cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
         for sym in ('md5_digest', 'hmac_sha1', 'turn_allocate_and_permit', 'send_turn_channel_bind', 'send_peer_packet'):
