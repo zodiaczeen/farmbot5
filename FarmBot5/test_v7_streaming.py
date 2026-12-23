@@ -402,14 +402,14 @@ class TestPhase4AndroidAndVersionSync(unittest.TestCase):
         self.assertIn('snapToNextVsync(desiredNs, nowNs)', java_src)
 
     def test_v7_version_alignment_across_host_manifest_and_installer(self):
-        self.assertEqual(host.APK_VERSION_CODE, 809)
-        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha10')
+        self.assertEqual(host.APK_VERSION_CODE, 810)
+        self.assertEqual(host.APK_VERSION_NAME, '8.0.0-alpha11')
         manifest = (HERE / 'android_native' / 'AndroidManifest.xml').read_text(encoding='utf-8')
-        self.assertIn('android:versionCode="809"', manifest)
-        self.assertIn('android:versionName="8.0.0-alpha10"', manifest)
+        self.assertIn('android:versionCode="810"', manifest)
+        self.assertIn('android:versionName="8.0.0-alpha11"', manifest)
         self.assertIn('android:label="FarmBot"', manifest)
         iss = (HERE / 'FarmBot5.iss').read_text(encoding='utf-8')
-        self.assertIn('AppVersion=8.0.0-alpha10', iss)
+        self.assertIn('AppVersion=8.0.0-alpha11', iss)
 
 
 class TestV8MidnightVioletUiRedesign(unittest.TestCase):
@@ -920,12 +920,12 @@ class CloudflareTurnTests(unittest.TestCase):
     def test_dscp_ef_qos_and_wan_cellular_jitter_guard(self):
         import stream_runtime as sr
 
-        # DSCP EF (0xB8) tagged on C++, Python, and Android UDP sockets
+        # DSCP AF41 Video (0x88 -> WMM AC_VI) on high-bitrate PC video senders + DSCP EF (0xB8) on Android input
         cpp = (HERE / 'native_worker' / 'farmbot7_nvenc.cpp').read_text(encoding='utf-8')
         self.assertIn('IP_TOS', cpp)
-        self.assertIn('0xB8', cpp)
+        self.assertIn('0x88', cpp)
         u2p_py = (HERE / 'udp_p2p.py').read_text(encoding='utf-8')
-        self.assertIn('IP_TOS, 0xB8', u2p_py)
+        self.assertIn('IP_TOS, 0x88', u2p_py)
         u2p_java = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'UdpP2pClient.java').read_text(encoding='utf-8')
         self.assertIn('setTrafficClass(0xB8)', u2p_java)
 
@@ -979,9 +979,12 @@ class CloudflareTurnTests(unittest.TestCase):
         vmb = (HERE / 'vm_bridge.py').read_text(encoding='utf-8')
         for mod in ('session_report.py', 'report_book.py', 'telemetry_journal.py'):
             self.assertIn(mod, vmb)
-        # No permanent floating top-center FPS bar cluttering gameplay
+        # No permanent floating top-center FPS bar cluttering gameplay; Gaming Mode sidebar exposes Touch override + Wi-Fi failover
         nca = (HERE / 'android_native' / 'src' / 'com' / 'personal' / 'farmbot5' / 'NativeConsoleActivity.java').read_text(encoding='utf-8')
         self.assertNotIn('if (gamingMode) buildQuickBar(root, bQual);', nca)
+        self.assertIn('gamingTouchOverride', nca)
+        self.assertIn('FarmBotApi.discoverLanHost(this)', nca)
+        self.assertIn('FarmBotApi.resolveLatestUrl(this)', nca)
 
         # 2. Master PDF route & UI button wired cleanly
         host_src = (HERE / 'host.py').read_text(encoding='utf-8')

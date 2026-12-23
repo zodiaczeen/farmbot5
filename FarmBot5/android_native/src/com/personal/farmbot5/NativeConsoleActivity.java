@@ -111,6 +111,9 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     private LinearLayout psStrip, kbBar, vkbRowsBox, kbInputRow;
     private FrameLayout virtualPadOverlay;
     private boolean gamingMode = false;
+    private boolean gamingTouchOverride = false;
+    private boolean vpadBeforeTouchOverride = false;
+    private volatile long lastLanDiscoverAttemptMs = 0L;
     private volatile int gamingSeat = 0;
     private volatile boolean isAdminUser = true;
     private volatile boolean allowGamingBuddy = true;
@@ -759,10 +762,25 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
         });
         hudBar.addView(fitModeBtnRef);
 
-        touchModeBtnRef = hudBtn("Scroll", Color.parseColor("#1D3B4D"));
-        if (gamingMode) touchModeBtnRef.setVisibility(View.GONE);
+        touchModeBtnRef = hudBtn(gamingMode ? "👆 Touch: OFF" : "Scroll", Color.parseColor("#1D3B4D"));
         touchModeBtnRef.setOnClickListener(v -> {
             cancelDirectTouch();
+            if (gamingMode) {
+                gamingTouchOverride = !gamingTouchOverride;
+                if (gamingTouchOverride) {
+                    vpadBeforeTouchOverride = virtualPadVisible;
+                    if (virtualPadVisible) setVirtualPadVisible(false);
+                    touchModeBtnRef.setText("👆 Touch: ON");
+                    touchModeBtnRef.setBackground(pillBg(Color.parseColor("#059669"), Color.parseColor("#69E0B6"), 8));
+                    Toast.makeText(this, "Touchscreen ON — tap screen to close Windows popups, then turn OFF for gamepad", Toast.LENGTH_SHORT).show();
+                } else {
+                    touchModeBtnRef.setText("👆 Touch: OFF");
+                    touchModeBtnRef.setBackground(pillBg(Color.parseColor("#1D3B4D"), Color.parseColor("#333D54"), 8));
+                    if (vpadBeforeTouchOverride) setVirtualPadVisible(true);
+                    Toast.makeText(this, "Touchscreen OFF — gamepad locked", Toast.LENGTH_SHORT).show();
+                }
+                return;
+            }
             if (hostTouchscreen && directTouchMode) {
                 directTouchMode = false;
                 singleFingerScrollMode = true;
@@ -1922,7 +1940,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     if (vaultBtnRef != null) vaultBtnRef.setVisibility(allowFiles && !gamingMode ? View.VISIBLE : View.GONE);
                     if (penModeBtnRef != null) penModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
                     if (psToggleBtnRef != null) psToggleBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
-                    if (touchModeBtnRef != null) touchModeBtnRef.setVisibility(allowPcControl && !gamingMode ? View.VISIBLE : View.GONE);
+                    if (touchModeBtnRef != null) touchModeBtnRef.setVisibility((allowPcControl || (gamingMode && isAdminUser)) ? View.VISIBLE : View.GONE);
                     if (kbToggleBtnRef != null) kbToggleBtnRef.setVisibility((allowPcControl || allowBotControl || gamingMode) ? View.VISIBLE : View.GONE);
                     if (seatsBtnRef != null) seatsBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
                     if (endGameBtnRef != null) endGameBtnRef.setVisibility(gamingMode && isAdminUser ? View.VISIBLE : View.GONE);
@@ -2877,8 +2895,31 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
 
     private String resolveFastStreamBase(String primaryBase) {
         if (primaryBase == null || primaryBase.isEmpty()) return "";
-        if (isPrivateLanUrl(primaryBase)) return primaryBase;
         long now = System.currentTimeMillis();
+        if (isPrivateLanUrl(primaryBase)) {
+            Long primBadUntil = badLanUntilMs.get(primaryBase);
+            if (primBadUntil == null || now >= primBadUntil) {
+                return primaryBase;
+            }
+            // Old LAN IP died (Wi-Fi/hotspot switched!): rediscover new LAN IP in 1ms, else fall back to live Cloudflare URL!
+            String discovered = FarmBotApi.discoverLanHost(this);
+            if (discovered != null && !discovered.isEmpty()) {
+                Long dBad = badLanUntilMs.get(discovered);
+                if (dBad == null || now >= dBad) {
+                    resolvedLanBase = discovered;
+                    resolvedLanCheckedMs = System.currentTimeMillis();
+                    FarmBotApi.setActiveLanBase(discovered);
+                    return discovered;
+                }
+            }
+            String wanFresh = FarmBotApi.resolveLatestUrl(this);
+            if (wanFresh != null && !wanFresh.isEmpty() && !wanFresh.equalsIgnoreCase(primaryBase)) {
+                resolvedLanBase = "";
+                resolvedLanCheckedMs = System.currentTimeMillis();
+                return wanFresh;
+            }
+            return primaryBase;
+        }
         String cached = resolvedLanBase;
         if (!cached.isEmpty() && (now - resolvedLanCheckedMs) < 25000L) {
             Long badUntil = badLanUntilMs.get(cached);
@@ -2912,6 +2953,19 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                     FarmBotApi.setActiveLanBase(cand);
                     return cand;
                 } catch (Exception ignored) {}
+            }
+        }
+        if ((now - lastLanDiscoverAttemptMs) >= 12_000L) {
+            lastLanDiscoverAttemptMs = now;
+            String discovered = FarmBotApi.discoverLanHost(this);
+            if (discovered != null && !discovered.isEmpty()) {
+                Long dBad = badLanUntilMs.get(discovered);
+                if (dBad == null || now >= dBad) {
+                    resolvedLanBase = discovered;
+                    resolvedLanCheckedMs = System.currentTimeMillis();
+                    FarmBotApi.setActiveLanBase(discovered);
+                    return discovered;
+                }
             }
         }
         resolvedLanBase = "";
@@ -3156,6 +3210,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
             boolean usedLan = false;
             String attemptedBase = "";
             try {
+                String livePrimary = FarmBotApi.getCleanBaseUrl(this);
+                if (!livePrimary.isEmpty()) primaryBase = livePrimary;
                 String base = resolveFastStreamBase(primaryBase);
                 attemptedBase = base;
                 usedLan = isPrivateLanUrl(base);
@@ -3196,7 +3252,7 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
                 } else {
                     sock = new Socket();
                     try { sock.setReceiveBufferSize(512 * 1024); } catch (Exception ignored) {}
-                    sock.connect(new InetSocketAddress(host, port), 8000);
+                    sock.connect(new InetSocketAddress(host, port), usedLan ? 2500 : 8000);
                     sock.setTcpNoDelay(true);
                 }
                 sock.setSoTimeout("vm:gaming".equals(currentTarget) ? 45000 : 15000);
@@ -4183,8 +4239,8 @@ public class NativeConsoleActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private boolean handleSurfaceTouch(View v, MotionEvent ev) {
-        // Gaming Mode / Gaming Buddy: locked Fullscreen No-Touch (gamepad only — zero accidental clicks!)
-        if (gamingMode) {
+        // Gaming Mode / Gaming Buddy: locked Fullscreen No-Touch unless Admin toggled 👆 Touch: ON in sidebar
+        if (gamingMode && !gamingTouchOverride) {
             int act = ev.getActionMasked();
             if (act == MotionEvent.ACTION_DOWN && ev.getRawX() < dp(52)) {
                 leftEdgePullActive = true;

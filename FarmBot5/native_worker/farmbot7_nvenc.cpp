@@ -1689,9 +1689,10 @@ struct NativeUdpTransport {
         int rcvBuf = 512 * 1024;
         setsockopt(s, SOL_SOCKET, SO_SNDBUF, reinterpret_cast<const char*>(&sndBuf), sizeof(sndBuf));
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<const char*>(&rcvBuf), sizeof(rcvBuf));
-        // DSCP Expedited Forwarding (EF = 46 -> TOS 0xB8) for Wi-Fi WMM AC_VO / cellular QoS priority
-        int dscpEf = 0xB8;
-        setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&dscpEf), sizeof(dscpEf));
+        // DSCP AF41 (34 -> TOS 0x88) maps to Wi-Fi WMM AC_VI (Video) so consumer Wi-Fi 6 routers
+        // never police/drop sustained 8-12 Mbps 60 FPS video bursts (unlike AC_VO / 0xB8).
+        int dscpVideo = 0x88;
+        setsockopt(s, IPPROTO_IP, IP_TOS, reinterpret_cast<const char*>(&dscpVideo), sizeof(dscpVideo));
         BOOL reuse = TRUE;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
 

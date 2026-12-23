@@ -407,7 +407,7 @@ class UdpP2pSession:
         try:
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024 * 1024)
             self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 512 * 1024)
-            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF (46) QoS priority
+            self.sock.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x88)  # DSCP AF41 (WMM AC_VI Video) for 60 FPS video bursts
         except OSError:
             pass
         self.local_port = self.sock.getsockname()[1]
@@ -1013,7 +1013,7 @@ class RawUdpVmRelaySession:
             try:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 2 * 1024 * 1024)
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2 * 1024 * 1024)
-                s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0xB8)  # DSCP EF (46) QoS priority
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_TOS, 0x88)  # DSCP AF41 (WMM AC_VI Video) for 60 FPS video bursts
                 s.settimeout(0.25)
             except OSError:
                 pass
