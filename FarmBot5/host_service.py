@@ -18,6 +18,45 @@ HERE = Path(__file__).resolve().parent
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 
 
+def _is_pid_alive(pid: int) -> bool:
+    """Return True if a Windows/POSIX process with this PID is currently running."""
+    if not pid or pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == 'nt':
+        try:
+            import ctypes
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            h = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not h:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return code.value == STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _other_supervisor_alive(pid_file: Path) -> bool:
+    try:
+        if pid_file.is_file():
+            raw = pid_file.read_text(encoding='utf-8').strip()
+            if raw.isdigit():
+                return _is_pid_alive(int(raw))
+    except OSError:
+        pass
+    return False
+
+
 def _is_farmbot_running_on_port(port: int) -> bool:
     """Return True ONLY if a genuine FarmBot Host is answering /api/health on this port."""
     try:
@@ -98,9 +137,10 @@ def main():
     except Exception:
         pass
 
-    # Only exit early if a verified FarmBot Host is ALREADY healthy on this port.
-    # If an unrelated process occupies the port, stay alive and wait until the port clears!
-    if _is_farmbot_running_on_port(args.port):
+    # Exit early ONLY if another live host_service.py supervisor is already active.
+    # If FarmBot5.exe currently holds port 8765 without a supervisor, STAY ALIVE and monitor
+    # so we automatically take over the instant the desktop window closes!
+    if _other_supervisor_alive(pid_file):
         return 0
 
     try:
@@ -121,7 +161,8 @@ def main():
 
     try:
         while not stop_flag.exists():
-            # If an unrelated process holds the port, wait cleanly and retry instead of exiting permanently.
+            # If port is busy (either FarmBot5.exe desktop host or another app), keep monitoring
+            # instead of exiting permanently!
             try:
                 with socket.socket() as _s:
                     _s.settimeout(0.4)
@@ -130,7 +171,8 @@ def main():
                 busy = False
             if busy:
                 if _is_farmbot_running_on_port(args.port):
-                    return 0
+                    time.sleep(10.0)
+                    continue
                 try:
                     with open(log_path, 'a', encoding='utf-8') as log_fh:
                         log_fh.write(f'[{time.strftime("%Y-%m-%d %H:%M:%S")}] Port {args.port} occupied by non-FarmBot process; retrying in 5s...\n')
