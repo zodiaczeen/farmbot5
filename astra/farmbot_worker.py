@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 import astra_bot as engine
 from farmbot_core import apply_profile, atomic_json, load_json, validate_profile
-from farmbot_heroes import references, find_heroes, match_face
+from farmbot_heroes import references, find_heroes, match_face, find_siege_card
 from policy import GuardFailure
 from farmbot_stats import Ledger, stats_path, read_result, result_delta, wall_delta, combat_delta
 
@@ -875,6 +875,13 @@ class ProfileBot(engine.Bot):
         if siege:
             self.tap_match(siege,'select siege',.15)
             self.device.tap(*self.xy(self.profile['siege_point']),'deploy siege',.4)
+        else:
+            cyan_siege=find_siege_card(image,troop_box)
+            if cyan_siege:
+                sx,sy,sscore=cyan_siege
+                self.log.info('Universal siege card detected at (%d,%d) score=%.2f', sx, sy, sscore)
+                self.device.tap(sx,sy,'select siege',.15)
+                self.device.tap(*self.xy(self.profile['siege_point']),'deploy siege',.4)
         image=self.snapshot('before_heroes')
         if self.handle_event_reward(image):
             image=self.snapshot('before_heroes')
